@@ -63,6 +63,7 @@ from src.export.hwpx_writer import (
     Table,
     build_report,
 )
+from src.services.export.term_pairs import collapse_term_pairs
 
 # 한국은 DST가 없어 UTC+9 고정 오프셋으로 표시 계층 변환이 정확하다(tzdata 의존 없음).
 _KST = timezone(timedelta(hours=9))
@@ -1031,6 +1032,10 @@ def report_blocks(
     # 표기가 아니라 걷어내지만(2026-08-11), 표 아래 출처 줄로 살릴 것을 먼저 골라내야
     # 하므로 블록 단계(_attach_table_sources → _strip_citation_blocks)에서 처리한다.
     contents = {plan.section_id: drafts[plan.section_id].content for plan in rendered}
+    # 용어 병기 접기 — "한글(원어)"는 문서 전체에서 첫 등장만, 이후는 한글만(2026-09-06
+    # 사용자 결정). 작성 규칙은 파트·절 단위로만 먹어 절마다 다시 병기됐다(term_pairs 참조).
+    folded = collapse_term_pairs([contents[plan.section_id] for plan in rendered])
+    contents = {plan.section_id: text for plan, text in zip(rendered, folded, strict=True)}
     # 표 밑 출처 줄도 참고문헌과 같은 서지 표기를 쓴다 - "제목.pdf; About RE100 - RE100"
     # 이 아니라 "제목, 발행기관, 2024년 17호"(2026-08-27 지시).
     source_titles = {i: _bib_label(src) for i, src in enumerate(state.sources, start=1)}
