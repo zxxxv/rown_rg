@@ -184,3 +184,23 @@ class TestSteelLeftovers2026_09:
         body = "ㅇ 일부 항목은 확보된 자료에 관련 내용이 없어 다루지 못함을 밝힌 바 있음(출처 3)"
         cleaned, _ = scrub_leftovers(body)
         assert cleaned == body
+
+
+class TestPickMemo:
+    """2026-09-06 철강 3.1 재작성 실측: "(출처 13, 17 중 출처 13 적용)"이 HWPX 본문에 그대로."""
+
+    def test_pick_memo_keeps_only_the_chosen_number(self):
+        from src.services.sections.scrub import scrub_leftovers
+
+        text = "- 진단이 요구됨(출처 13, 17 중 출처 13 적용)\n- 다음 문장(출처 2)\n"
+        cleaned, notes = scrub_leftovers(text)
+        assert "(출처 13)" in cleaned
+        assert "적용" not in cleaned
+        assert "(출처 2)" in cleaned
+        assert any("선택 메모" in n for n in notes)
+
+    def test_pick_memo_is_detected_as_leftover(self):
+        from src.services.sections.scrub import LEFTOVER_DETECT_PATTERNS
+
+        text = "요구됨(출처 13, 17 중 출처 13 적용)"
+        assert any(p.search(text) for p, _ in LEFTOVER_DETECT_PATTERNS)

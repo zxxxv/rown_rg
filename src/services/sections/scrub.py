@@ -38,6 +38,9 @@ _CORRUPT_MARKER_RE = re.compile(r"\(출[^\s처()]{1,12}처(?=\s*\d)")
 # 과정의 화살표가 그대로 남은 형태로, 위 _REASSIGN_RE("… → (출처 n))")와 괄호 구조가 다르다.
 _ARROW_RENUMBER_RE = re.compile(r"\(출처\s*[\d,\s]+\s*→\s*([\d,\s]+?)\s*\)")
 # 범위 한정 메모 — "(출처 16, 18에 해당하지 않는 범위로 한정)"(2026-09-06 철강 3.3 실측).
+# 출처 선택 메모 — "(출처 13, 17 중 출처 13 적용)": 후보 중 하나를 골랐다는 작성 메모가 마커
+# 안에 남는다(2026-09-06 철강 3.1 재작성 실측, HWPX 본문에 그대로 노출). 고른 번호만 남긴다.
+_PICK_MEMO_RE = re.compile(r"\(출처\s*[\d,\s]+\s*중\s*출처\s*(\d+)\s*적용\)")
 _SCOPE_MEMO_RE = re.compile(r"[^\S\n]*\(출처\s*[\d,\s]+\s*에\s*해당하지\s*않는[^()]{0,30}\)")
 # 자료 부재 자백 줄 — 작성 안내문이 시키는 검증용 한 줄("(다음 항목은 확보된 자료에 관련
 # 내용이 없어 다루지 못함: …)"). 검증 카드는 커버리지 판정으로 같은 정보를 따로 얻으므로
@@ -58,6 +61,7 @@ LEFTOVER_DETECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_MEMO_RES[3], "출처 배정 메모(해당 없음)"),
     (_CORRUPT_MARKER_RE, "오염된 출처 마커"),
     (_ARROW_RENUMBER_RE, "출처 재지정 화살표 메모('(출처 n → m)')"),
+    (_PICK_MEMO_RE, "출처 선택 메모('(출처 n, m 중 출처 n 적용)')"),
     (_SCOPE_MEMO_RE, "출처 배정 메모(범위 한정)"),
 )
 # 기형 callout 태그 → 정식 펜스. 타입은 (warn)·type="warn" 어느 쪽이든 보존.
@@ -127,6 +131,7 @@ def scrub_leftovers(content: str) -> tuple[str, list[str]]:
     out = _sub(_REASSIGN_RE, r" (출처 \1)", "출처 재지정 메모 정리", out)
     out = _sub(_REPLACE_RE, r" (출처 \1)", "출처 교체 메모 정리", out)
     out = _sub(_ARROW_RENUMBER_RE, r"(출처 \1)", "출처 재지정 화살표 메모 정리", out)
+    out = _sub(_PICK_MEMO_RE, r"(출처 \1)", "출처 선택 메모 정리", out)
     for i, memo in enumerate(_MEMO_RES):
         out = _sub(memo, "", f"출처 배정 메모 제거({i + 1})", out)
     out = _sub(_SCOPE_MEMO_RE, "", "출처 배정 메모 제거(범위 한정)", out)
