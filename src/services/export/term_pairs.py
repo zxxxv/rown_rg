@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 
-from src.services.indexing.terms import _KO_PAREN_RE
+from src.services.indexing.terms import _KO_PAREN_RE, _looks_abbr
 
 # 접지 않는 자리 — 표 머리행·헤딩은 독립적으로 읽히는 자리라 병기가 남아 있는 편이 낫다.
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
@@ -25,8 +25,21 @@ _TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{2,}")
 _CHART_FENCE = "```chart"
 
 
-def _key(ko: str, inner: str) -> tuple[str, str]:
-    return (re.sub(r"\s+", "", ko), re.sub(r"[\s.,]", "", inner).lower())
+def _keys(ko: str, inner: str) -> set[tuple[str, str]]:
+    """쌍의 정규화 키들 — 한글은 괄호 바로 앞 낱말만 쓴다.
+
+    채굴 문법의 ko는 앞말을 최대 3개까지 물고 온다("확인된 고부가 유형 제안은 기술성숙도")
+    — 그대로 키에 쓰면 문장마다 키가 달라져 접히지 않는다(실측: 9회 중 1회만 접힘).
+    원어가 "Technology Readiness Level, TRL"처럼 풀네임+약어면 약어 키도 함께 적립해
+    뒤의 "기술성숙도(TRL)"도 접는다.
+    """
+    head = ko.split()[-1] if ko.split() else ko
+    norm_inner = re.sub(r"[\s.,]", "", inner).lower()
+    keys = {(head, norm_inner)}
+    parts = [x.strip() for x in inner.split(",") if x.strip()]
+    if len(parts) >= 2 and _looks_abbr(parts[-1]):
+        keys.add((head, parts[-1].lower()))
+    return keys
 
 
 def collapse_term_pairs(texts: list[str]) -> list[str]:
@@ -55,14 +68,14 @@ def collapse_term_pairs(texts: list[str]) -> list[str]:
             if _HEADING_RE.match(line) or is_table_header or _TABLE_RULE_RE.match(line):
                 # 머리행·헤딩의 쌍도 '본 것'으로 적립한다 — 그 뒤 본문에서 또 병기하지 않게.
                 for m in _KO_PAREN_RE.finditer(line):
-                    seen.add(_key(m.group("ko"), m.group("inner")))
+                    seen.update(_keys(m.group("ko"), m.group("inner")))
                 continue
 
             def _fold(m: re.Match[str]) -> str:
-                k = _key(m.group("ko"), m.group("inner"))
-                if k in seen:
+                keys = _keys(m.group("ko"), m.group("inner"))
+                if keys & seen:
                     return m.group("ko")
-                seen.add(k)
+                seen.update(keys)
                 return m.group(0)
 
             lines[i] = _KO_PAREN_RE.sub(_fold, line)

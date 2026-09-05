@@ -47,3 +47,18 @@ class TestCollapse:
     def test_citations_and_units_are_not_pairs(self):
         text = "ㅇ 부담액 3,400억 원(출처 3)\n(단위: 백만 원)\n소요예산(안)\n"
         assert collapse_term_pairs([text])[0] == text
+
+
+class TestKeyNormalization:
+    """실측: 채굴 문법의 ko가 앞말을 물고 와 문장마다 키가 달라졌다(9회 중 1회만 접힘)."""
+
+    def test_leading_words_do_not_change_the_key(self):
+        a = "ㅇ 목표 기술성숙도(Technology Readiness Level, TRL) 7 수준\n"
+        b = "- 수요조사에서 확인된 제안은 기술성숙도(Technology Readiness Level, TRL) 3~5 수준\n"
+        got = collapse_term_pairs([a, b])
+        assert got[1] == "- 수요조사에서 확인된 제안은 기술성숙도 3~5 수준\n"
+
+    def test_abbreviation_after_full_form_is_folded(self):
+        a = "ㅇ 기술성숙도(Technology Readiness Level, TRL) 정의\n"
+        b = "ㅇ 목표 기술성숙도(TRL)는 7\n"
+        assert collapse_term_pairs([a, b])[1] == "ㅇ 목표 기술성숙도는 7\n"
