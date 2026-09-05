@@ -311,7 +311,9 @@ _LABEL_PREDICATE_RE = re.compile(r"^(.{3,}?)(?:을|를|은|는|에서|에|으로
 _LABEL_VERB_JOIN_RE = re.compile(
     r"^(.{3,}?)(?:을|를|은|는|에서|에|으로|로)\s+(?:구성|이루어|설계|추진|충족|동시에|각각|모두|통해|위해|따라|정리|구분)"
 )
-_LABEL_BAD_RE = re.compile(r"^\d|[+=]|^[\W\d]+$")
+_LABEL_BAD_RE = re.compile(r"^[\d\-–]|[+=]|^[\W\d]+$")
+# 포인터형 언급 — "내역②는 범용강 중심 …"처럼 원문자 바로 뒤가 조사면 라벨이 아니라 지시다.
+_LABEL_POINTER_RE = re.compile(r"^(?:은|는|이|가|을|를|의|로|으로|와|과|에|도)(?:\s|$)")
 _EMPH_RE = re.compile(r"\*\*|__")
 # 계열 이름 — "…의 4개 내역사업으로"(뒤) · "4개 문제·이슈로 종합하면 ①"(앞) · "문제·이슈 ①~④"(언급)
 _NAME_AFTER_RE = re.compile(r"의\s*\d+\s*(?:개|대|가지)\s*([가-힣A-Za-z·\-]{2,16})")
@@ -334,6 +336,8 @@ _DEF_TOKEN_RE = re.compile(r"[·/\s\-]+")
 
 def _clean_def_label(raw: str, *, prose: bool = False) -> str:
     text = _EMPH_RE.sub("", raw)
+    if _LABEL_POINTER_RE.match(text.lstrip()):
+        return ""
     text = _LABEL_CUT_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip(" .;·-)）]」』")
     if prose:
@@ -716,7 +720,8 @@ def format_injection(entries: list[dict[str, Any]], local_no_by_chunk: dict[str,
             " 때는 번호와 라벨을 함께 쓰라:"
         ]
         for e in defs:
-            def_lines.append(f"- [{e['section_ref']}] {e['metric']}: {e['value']}")
+            # 대괄호 참조("[1.1]")는 쓰지 않는다 — 작성기가 "[1.1]에서 도출한"으로 베꼈다(실측).
+            def_lines.append(f"- {e['section_ref']}절 {e['metric']}: {e['value']}")
         blocks.append("\n".join(def_lines))
     if not entries:
         return "\n\n".join(blocks)

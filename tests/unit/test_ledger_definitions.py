@@ -107,6 +107,20 @@ class TestExtract:
         body = "ㅇ 크게 ①저탄소 전환, ②고부가 개발, ③전략기술 지정으로 나뉨\n"
         assert extract_definitions(body, "1.2") == []
 
+    def test_pointer_mentions_are_not_a_series(self):
+        # "내역②는 …"처럼 원문자 뒤가 조사면 정의가 아니라 지시 — 4.2 재작성 실측 오탐.
+        body = (
+            "ㅇ 내역①은 브릿지 기술, 내역②는 범용강 중심 구조의 탈피, "
+            "내역③은 사업화 연계, 내역④는 지역 혁신생태계 조성을 맡음\n"
+        )
+        assert extract_definitions(body, "1.3") == []
+
+    def test_subtask_numbers_are_not_labels(self):
+        body = (
+            "ㅇ 5개 중과제(①-1 원료·철원, ①-2 제선·제강, ①-3 정련·연주, ①-4 하공정 에너지)로 구성\n"
+        )
+        assert extract_definitions(body, "1.5") == []
+
     def test_extract_entries_carries_definitions(self):
         kinds = {e["source_kind"] for e in extract_entries(DEFINER, "1.1", [])}
         assert "definition" in kinds
@@ -139,7 +153,8 @@ class TestInjection:
         defs = [*extract_definitions(DEFINER, "1.1"), *extract_definitions(FOLLOWER, "1.2")]
         text = format_injection(defs, {})
         assert text.startswith("앞 절에서 확정된 번호·라벨")
-        assert "[1.1] 문제·이슈: ① 통상·탄소규제 압박의 현실화" in text
+        assert "1.1절 문제·이슈: ① 통상·탄소규제 압박의 현실화" in text
+        assert "[1.1]" not in text  # 대괄호 참조는 작성기가 본문에 베낀다
         assert "탄소비용 현실화" not in text  # 같은 이름은 앞 절 것만
 
     def test_format_without_definitions_is_unchanged_shape(self):
