@@ -149,3 +149,38 @@ class TestMarkerLabelCanon:
         out, notes = scrub_leftovers(text)
         assert out == text
         assert notes == []
+
+
+class TestSteelLeftovers2026_09:
+    """2026-09-06 철강 2·3·4장 정독 실측 잔재 3종."""
+
+    def test_arrow_renumber_memo_keeps_final_number(self):
+        body = "ㅇ 탈탄소화 진전은 제한적인 수준에 머물러 있음(출처 24 → 21)"
+        cleaned, notes = scrub_leftovers(body)
+        assert cleaned.endswith("(출처 21)")
+        assert "→" not in cleaned
+        assert any("화살표" in n for n in notes)
+
+    def test_scope_memo_removed(self):
+        body = "- 경계 설정이 중복 방지에 작용함을 보여줌(출처 16, 18에 해당하지 않는 범위로 한정)"
+        cleaned, notes = scrub_leftovers(body)
+        assert cleaned == "- 경계 설정이 중복 방지에 작용함을 보여줌"
+        assert any("범위 한정" in n for n in notes)
+
+    def test_coverage_gap_line_removed_with_following_blank(self):
+        body = (
+            "ㅇ 마지막 서술임(출처 12)\n\n"
+            "(다음 항목은 확보된 자료에 관련 내용이 없어 다루지 못함: "
+            "「철강산업 고도화 방안」(’25.11), 초혁신경제 15대 선도프로젝트)\n\n"
+            "□ 다음 블록"
+        )
+        cleaned, notes = scrub_leftovers(body)
+        assert "다루지 못함" not in cleaned
+        assert cleaned == "ㅇ 마지막 서술임(출처 12)\n\n□ 다음 블록"
+        assert any("자백" in n for n in notes)
+
+    def test_prose_about_coverage_untouched(self):
+        # 문장 속에 같은 말이 있어도 줄 전체가 자백 템플릿일 때만 걷는다.
+        body = "ㅇ 일부 항목은 확보된 자료에 관련 내용이 없어 다루지 못함을 밝힌 바 있음(출처 3)"
+        cleaned, _ = scrub_leftovers(body)
+        assert cleaned == body
