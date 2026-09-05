@@ -33,6 +33,12 @@ from src.services.qa.table_check import _TABLE_LINE_RE, _cells_of, _clean_label
 # 주입 캡 — 절 번호만 지정한 참조("4.1")가 받는 엔트리 상한. 장 전체("4.*")도 절당
 # 이 캡을 적용해 합친다. 값이 열 개를 넘으면 그건 전달이 아니라 요약 대상이다.
 INJECT_CAP_PER_SECTION = 10
+# 정의 대장 — 절이 확정한 번호·라벨 계열("문제·이슈 ①~④")의 주입 상한. 수치와 달리
+# 계열은 절당 몇 개 안 되지만, 뒤 절이 자료의 다른 분류로 번호를 갈아 끼우는 사고
+# (2026-09-06 철강 4장: 1.1의 ①통상·탄소규제 압박이 1.2에서 ①탄소비용 현실화로 바뀜)의
+# 처방이라 캡을 따로 둔다.
+DEFINITION_CAP_PER_SECTION = 8
+DEFINITION_MIN_LABELS = 3
 
 # 인용 마커 (출처 n[, m…]) — 작성 시점 로컬 번호. [n] 직접 인용도 같은 번호 체계.
 _MARKER_RE = re.compile(r"\((?:출처|근거)\s*([0-9,\s]+)\)|\[([0-9]+)\]")
@@ -282,7 +288,329 @@ def extract_entries(
                         source_kind="prose",
                     )
                 )
+    entries.extend(extract_definitions(content, section_ref))
     return entries
+
+
+# ─── 정의 대장(번호·라벨 계열) ─────────────────────────────────────────────
+
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮"
+_CIRCLED_LABEL_RE = re.compile(r"([①-⑮])\s*([^①-⑮\n|]{1,80})")
+# 라벨 끝 — 설명 대시·괄호·쉼표·"의 N개"에서 끊는다("통상·탄소규제 압박의 현실화 — 수출…").
+# 조사(이/가/은/는)로는 안 끊는다 — "고부가 전환"의 '가'가 조사로 보여 '고부'로 잘렸다(실측).
+_LABEL_CUT_RE = re.compile(
+    r"\s*(?:[—–:：(（)）]|의\s*\d+\s*(?:개|대|가지)|\s\d+\s*(?:개|대|가지)|,|、|/|\.\s).*$"
+)
+# 라벨 꼬리 조사 — prose에서 다음 원문자 직전에 붙는 "…제고와"의 '와'. 짧은 라벨은
+# 건드리지 않는다("전기로"의 '로'는 조사가 아니다).
+_LABEL_TAIL_PARTICLE_RE = re.compile(r"(?:으로|로|와|과|및|등|의|은|는|이|가|을|를|도)$")
+# prose 마지막 라벨이 술어까지 끌고 오는 경우("…연동을 동시에 충족하도록 설계됨") — 긴
+# 라벨만 첫 목적격·처격 조사에서 끊는다.
+_LABEL_PREDICATE_RE = re.compile(r"^(.{3,}?)(?:을|를|은|는|에서|에|으로)\s")
+# 길이와 무관하게 끊는 술어 접속 — "…내재화로 구성되며", "…연동을 동시에 충족".
+_LABEL_VERB_JOIN_RE = re.compile(
+    r"^(.{3,}?)(?:을|를|은|는|에서|에|으로|로)\s+(?:구성|이루어|설계|추진|충족|동시에|각각|모두|통해|위해|따라|정리|구분)"
+)
+_LABEL_BAD_RE = re.compile(r"^\d|[+=]|^[\W\d]+$")
+_EMPH_RE = re.compile(r"\*\*|__")
+# 계열 이름 — "…의 4개 내역사업으로"(뒤) · "4개 문제·이슈로 종합하면 ①"(앞) · "문제·이슈 ①~④"(언급)
+_NAME_AFTER_RE = re.compile(r"의\s*\d+\s*(?:개|대|가지)\s*([가-힣A-Za-z·\-]{2,16})")
+_NAME_COUNT_RE = re.compile(r"\d+\s*(?:개|대|가지)(?:의)?\s*([가-힣A-Za-z·\-]{2,16})")
+_NAME_MENTION_RE = re.compile(r"([가-힣A-Za-z·\-]{2,16})\s*[①-⑮]\s*[~∼–-]\s*[①-⑮]")
+_NAME_PREWORD_RE = re.compile(r"([가-힣A-Za-z·\-]{2,16})\s*$")
+_PARTICLE_TAIL_RE = re.compile(r"(?:으로|로|을|를|은|는|이|가|와|과|도|의|에서|에)$")
+# 계열 이름이 될 수 없는 동사형·연결형 꼬리("걸쳐", "통해") — 개수형 패턴이 부사구를 문 경우.
+_NAME_VERBISH_RE = re.compile(
+    r"(?:쳐|여|해|되|서|써|따라|통해|위해|대해|관해|걸쳐|하여|되어|게|히|로서|로써)$"
+)
+# 설명형 라벨(이름이 아니라 내용 요약) — 이보다 길면 이름 비교에서 뺀다. 뒤 절이 번호를
+# 가리키며 내용을 풀어 쓴 것을 "재정의"로 몰면 오탐이다(1.4 "① 전환기 현 공정 기반 … 비용").
+_DEF_NAME_MAX_CHARS = 28
+_HEADER_PREFIX_RE = re.compile(r"^\s*([가-힣A-Za-z·\-]{2,16})?\s*([①-⑮])\s*(.+)$")
+_BULLET_CIRCLED_RE = re.compile(r"^[\s\-ㅇ□o·•*]*([①-⑮])\s*(.+)$")
+_GENERIC_HEADERS = {"구분", "항목", "번호", "no", "no.", "순번", "내용", "유형", "분류"}
+_DEF_TOKEN_RE = re.compile(r"[·/\s\-]+")
+
+
+def _clean_def_label(raw: str, *, prose: bool = False) -> str:
+    text = _EMPH_RE.sub("", raw)
+    text = _LABEL_CUT_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip(" .;·-)）]」』")
+    if prose:
+        m = _LABEL_VERB_JOIN_RE.match(text)
+        if m:
+            text = m.group(1).strip()
+        elif len(text) > 25:
+            m = _LABEL_PREDICATE_RE.match(text)
+            if m:
+                text = m.group(1).strip()
+    if len(text) >= 5:
+        text = _LABEL_TAIL_PARTICLE_RE.sub("", text).strip()
+    if len(text) < 2 or len(text) > 40 or _LABEL_BAD_RE.search(text):
+        return ""
+    return text
+
+
+def _clean_series_name(raw: str) -> str:
+    name = re.sub(r"\s+", " ", _EMPH_RE.sub("", raw)).strip(" :：")
+    name = _PARTICLE_TAIL_RE.sub("", name)
+    if _NAME_VERBISH_RE.search(name):
+        return ""
+    return name if 2 <= len(name) <= 16 else ""
+
+
+def _series_from(pairs: list[tuple[str, str]], *, prose: bool = False) -> list[str] | None:
+    """(원문자, 원시 라벨) 목록 → ①부터 연속인 라벨 목록. 끊기거나 짧으면 None."""
+    labels: list[str] = []
+    for mark, raw in pairs:
+        idx = _CIRCLED.find(mark)
+        if idx != len(labels):
+            break
+        label = _clean_def_label(raw, prose=prose)
+        if not label:
+            break
+        labels.append(label)
+    return labels if len(labels) >= DEFINITION_MIN_LABELS else None
+
+
+def _name_from_context(lines: list[str]) -> str:
+    """앞 줄들(표 제목·리드 문장)에서 계열 이름 — 언급형 > 개수형."""
+    for line in lines:
+        m = _NAME_MENTION_RE.search(line)
+        if m:
+            name = _clean_series_name(m.group(1))
+            if name:
+                return name
+        m = _NAME_COUNT_RE.search(line)
+        if m:
+            name = _clean_series_name(m.group(1))
+            if name:
+                return name
+    return ""
+
+
+def _prior_lines(lines: list[str], i: int, n: int = 3) -> list[str]:
+    out: list[str] = []
+    j = i - 1
+    while j >= 0 and len(out) < n:
+        text = lines[j].strip()
+        if text and not _TABLE_LINE_RE.match(lines[j]):
+            out.append(text)
+        j -= 1
+    return out
+
+
+def extract_definitions(content: str, section_ref: str) -> list[dict[str, Any]]:
+    """절 본문 → 번호·라벨 계열 엔트리(결정적). 표 열 → 표 머리행 → 불릿 → prose 순.
+
+    계열 = ①부터 연속으로 3개 이상 붙은 라벨 묶음과 그 이름("문제·이슈", "내역사업").
+    같은 이름이 여러 번 나오면 라벨 수가 많은 쪽, 같으면 라벨이 긴 쪽(약어보다 정식
+    명칭)을 남긴다. 이름을 못 찾은 계열은 버린다 — 이름 없는 번호는 넘겨도 못 쓴다.
+    """
+    lines = content.split("\n")
+    found: list[tuple[str, list[str]]] = []
+
+    # ── 표: 어느 열이든 셀이 ①②③…로 이어지면 계열, 이름은 열 머리(일반어면 리드 줄)
+    i = 0
+    while i < len(lines):
+        if not _TABLE_LINE_RE.match(lines[i]):
+            i += 1
+            continue
+        start = i
+        block: list[list[str]] = []
+        while i < len(lines) and _TABLE_LINE_RE.match(lines[i]):
+            block.append(_cells_of(lines[i]))
+            i += 1
+        if len(block) < 2:
+            continue
+        header = block[0]
+        rows = [r for r in block[1:] if r and not _is_rule_row(r)]
+        context = _prior_lines(lines, start)
+        n_cols = max(len(r) for r in block)
+        for ci in range(n_cols):
+            pairs: list[tuple[str, str]] = []
+            for r in rows:
+                cell = _EMPH_RE.sub("", r[ci]).strip() if ci < len(r) else ""
+                m = _CIRCLED_LABEL_RE.match(cell)
+                if not m:
+                    break
+                pairs.append((m.group(1), m.group(2)))
+            labels = _series_from(pairs)
+            if not labels:
+                continue
+            head = _clean_series_name(header[ci]) if ci < len(header) else ""
+            name = (
+                head
+                if head and head.lower() not in _GENERIC_HEADERS
+                else _name_from_context(context)
+            )
+            if name:
+                found.append((name, labels))
+        # 머리행이 "내역사업 ① …" 꼴로 이어지는 표 — 공통 접두어가 계열 이름
+        hpairs: list[tuple[str, str]] = []
+        prefixes: set[str] = set()
+        for cell in header[1:]:
+            m = _HEADER_PREFIX_RE.match(_EMPH_RE.sub("", cell))
+            if not m:
+                break
+            prefixes.add((m.group(1) or "").strip())
+            hpairs.append((m.group(2), m.group(3)))
+        labels = _series_from(hpairs)
+        if labels:
+            prefix = next(iter(prefixes)) if len(prefixes) == 1 else ""
+            name = _clean_series_name(prefix) if prefix else _name_from_context(context)
+            if name:
+                found.append((name, labels))
+
+    # ── 불릿: 연속 줄이 ①②③…로 시작하면 계열, 이름은 바로 앞 리드 줄
+    i = 0
+    while i < len(lines):
+        m = _BULLET_CIRCLED_RE.match(lines[i]) if not _TABLE_LINE_RE.match(lines[i]) else None
+        if not m:
+            i += 1
+            continue
+        start = i
+        pairs = []
+        while i < len(lines):
+            m = _BULLET_CIRCLED_RE.match(lines[i]) if not _TABLE_LINE_RE.match(lines[i]) else None
+            if not m:
+                break
+            pairs.append((m.group(1), m.group(2)))
+            i += 1
+        labels = _series_from(pairs)
+        if labels:
+            name = _name_from_context(_prior_lines(lines, start))
+            if name:
+                found.append((name, labels))
+
+    # ── prose: 한 줄 안에 ①②③…가 이어지면 계열, 이름은 "…의 N개 X" > "N개 X" > 언급 > 앞 낱말
+    for line in lines:
+        if _TABLE_LINE_RE.match(line) or line.lstrip().startswith("#"):
+            continue
+        if _BULLET_CIRCLED_RE.match(line):
+            continue
+        matches = list(_CIRCLED_LABEL_RE.finditer(line))
+        if len(matches) < DEFINITION_MIN_LABELS:
+            continue
+        labels = _series_from([(m.group(1), m.group(2)) for m in matches], prose=True)
+        if not labels:
+            continue
+        last = matches[len(labels) - 1]
+        after, before = line[last.start() :], line[: matches[0].start()]
+        name = ""
+        m = _NAME_AFTER_RE.search(after)
+        if m:
+            name = _clean_series_name(m.group(1))
+        if not name:
+            m = _NAME_COUNT_RE.search(before)
+            if m:
+                name = _clean_series_name(m.group(1))
+        if not name:
+            name = _name_from_context([line])
+        if not name:
+            m = _NAME_PREWORD_RE.search(before)
+            if m and not _PARTICLE_TAIL_RE.search(m.group(1)):
+                name = _clean_series_name(m.group(1))
+        if name:
+            found.append((name, labels))
+
+    best: dict[str, tuple[str, list[str]]] = {}
+    for name, labels in found:
+        key = _norm_metric(name)
+        cur = best.get(key)
+        if cur is None or (len(labels), sum(map(len, labels))) > (
+            len(cur[1]),
+            sum(map(len, cur[1])),
+        ):
+            best[key] = (name, labels)
+    out: list[dict[str, Any]] = []
+    for name, labels in list(best.values())[:DEFINITION_CAP_PER_SECTION]:
+        out.append(
+            {
+                "metric": name,
+                "value": " / ".join(f"{_CIRCLED[i]} {label}" for i, label in enumerate(labels)),
+                "unit": None,
+                "qualifiers": {"labels": labels},
+                "section_ref": section_ref,
+                "chunk_ids": [],
+                "source_kind": "definition",
+            }
+        )
+    return out
+
+
+def _def_tokens(label: str) -> set[str]:
+    return {t for t in _DEF_TOKEN_RE.split(label) if len(t) >= 2}
+
+
+def _labels_agree(a: str, b: str) -> bool:
+    """같은 항목인가 — 정규화 일치·포함·앞 3자 일치·낱말 절반 겹침이면 같은 것으로 본다.
+
+    "저탄소 철강 공정·제품 혁신" vs "저탄소 공정·제품 혁신"(약어)은 같고,
+    "통상·탄소규제 압박" vs "탄소비용 현실화"(다른 분류)는 다르다.
+    """
+    na, nb = _norm_metric(a), _norm_metric(b)
+    if not na or not nb:
+        return True
+    if na == nb or na in nb or nb in na or na[:3] == nb[:3]:
+        return True
+    ta, tb = _def_tokens(a), _def_tokens(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) * 2 >= min(len(ta), len(tb))
+
+
+def definition_conflicts(all_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """문서 취합 조인 — 같은 이름의 번호 계열을 두 절이 다른 라벨로 쓴 경우.
+
+    수치 조인(join_conflicts)과 분리한 이유: 값이 아니라 번호 체계의 어긋남이라
+    시점 한정자 논리가 안 맞고, 경고 문구도 "앞 절 정의를 그대로"가 되어야 한다.
+    문서 순서상 뒤 절에 붙인다 — 정의는 앞 절이 세우고 뒤 절이 받는 계약이다.
+    """
+    defs = [e for e in all_entries if e.get("source_kind") == "definition"]
+    findings: list[dict[str, Any]] = []
+    reported: set[tuple[str, str, str]] = set()
+
+    def order(ref: str) -> tuple[int, int]:
+        parts = str(ref).split(".")
+        try:
+            return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+        except ValueError:
+            return (0, 0)
+
+    for i, a in enumerate(defs):
+        for b in defs[i + 1 :]:
+            if a["section_ref"] == b["section_ref"] or not _same_metric(a["metric"], b["metric"]):
+                continue
+            first, second = sorted((a, b), key=lambda e: order(e["section_ref"]))
+            la = list((first.get("qualifiers") or {}).get("labels") or [])
+            lb = list((second.get("qualifiers") or {}).get("labels") or [])
+            diffs = [
+                f"{_CIRCLED[k]} {first['section_ref']}='{x}' vs {second['section_ref']}='{y}'"
+                for k, (x, y) in enumerate(zip(la, lb, strict=False))
+                if len(x) <= _DEF_NAME_MAX_CHARS
+                and len(y) <= _DEF_NAME_MAX_CHARS
+                and not _labels_agree(x, y)
+            ]
+            if not diffs:
+                continue
+            key = (first["section_ref"], second["section_ref"], _norm_metric(a["metric"]))
+            if key in reported:
+                continue
+            reported.add(key)
+            findings.append(
+                {
+                    "severity": "warning",
+                    "category": "절 간 번호·라벨 불일치",
+                    "section_ref": second["section_ref"],
+                    "detail": (
+                        f"{a['metric']} 번호 체계가 앞 절과 다름: {'; '.join(diffs[:3])}"
+                        f" — 뒤 절은 앞 절({first['section_ref']})의 번호·라벨을 그대로 써야 함"
+                    ),
+                    "chunk_ids": [],
+                }
+            )
+    return findings
 
 
 # ─── 주입 ────────────────────────────────────────────────────────────────────
@@ -290,8 +618,9 @@ def extract_entries(
 
 def injectable(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """주입 대상 엔트리 — table·explicit만(절충 확정), 절당 캡."""
+    defs = [e for e in entries if e.get("source_kind") == "definition"]
     picked = [e for e in entries if e.get("source_kind") in ("table", "explicit")]
-    return picked[:INJECT_CAP_PER_SECTION]
+    return defs[:DEFINITION_CAP_PER_SECTION] + picked[:INJECT_CAP_PER_SECTION]
 
 
 def select_for_refs(
@@ -332,6 +661,9 @@ def select_for_refs(
             warnings.append(f"{raw}: 대상 절에 적립된 확정값이 없음")
             continue
         if ref.metric:
+            # 번호·라벨 계열은 지표 필터와 무관하게 받는다 — 지표 하나를 콕 집어 받는
+            # 절도 앞 절의 번호 체계는 그대로 써야 한다.
+            push([e for e in pool if e.get("source_kind") == "definition"])
             want = _norm_metric(ref.metric)
             hit = [
                 e
@@ -348,6 +680,22 @@ def select_for_refs(
     return out, warnings
 
 
+def _first_definitions(defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """같은 이름의 계열은 문서 순서상 앞 절 것 하나만 — 정의는 앞 절이 세운다."""
+
+    def order(ref: str) -> tuple[int, int]:
+        parts = str(ref).split(".")
+        try:
+            return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+        except ValueError:
+            return (0, 0)
+
+    kept: dict[str, dict[str, Any]] = {}
+    for e in sorted(defs, key=lambda e: order(e["section_ref"])):
+        kept.setdefault(_norm_metric(e["metric"]), e)
+    return list(kept.values())
+
+
 def format_injection(entries: list[dict[str, Any]], local_no_by_chunk: dict[str, int]) -> str:
     """주입 guidance 블록 — 서술문 금지, 구조화 값만.
 
@@ -357,6 +705,21 @@ def format_injection(entries: list[dict[str, Any]], local_no_by_chunk: dict[str,
     """
     if not entries:
         return ""
+    defs = _first_definitions([e for e in entries if e.get("source_kind") == "definition"])
+    entries = [e for e in entries if e.get("source_kind") != "definition"]
+    blocks: list[str] = []
+    if defs:
+        # 번호 체계는 값보다 먼저 — 자료에 다른 분류가 있어도 앞 절의 번호를 지키게.
+        def_lines = [
+            "앞 절에서 확정된 번호·라벨 — 아래 번호 체계를 그대로 사용하라. 자료에 다른"
+            " 분류가 있어도 번호를 바꾸거나 다른 이름으로 재정의하지 말고, 항목을 언급할"
+            " 때는 번호와 라벨을 함께 쓰라:"
+        ]
+        for e in defs:
+            def_lines.append(f"- [{e['section_ref']}] {e['metric']}: {e['value']}")
+        blocks.append("\n".join(def_lines))
+    if not entries:
+        return "\n\n".join(blocks)
     lines = [
         "앞 절에서 확정된 값 — 아래 값을 그대로 사용하라. 다른 자료에서 같은 지표를"
         " 다시 찾거나 재계산하지 마라. 값을 쓸 때는 표기된 근거 번호를 인용하라."
@@ -372,7 +735,8 @@ def format_injection(entries: list[dict[str, Any]], local_no_by_chunk: dict[str,
         )
         cite = f" (출처 {', '.join(str(n) for n in nos)})" if nos else ""
         lines.append(f"- [{e['section_ref']}] {e['metric']}: {e['value']}{unit}{tail}{cite}")
-    return "\n".join(lines)
+    blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 # ─── 검출(조인) ──────────────────────────────────────────────────────────────
@@ -458,6 +822,8 @@ def join_conflicts(all_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     findings: list[dict[str, Any]] = []
     reported: set[tuple[str, str, str, str]] = set()
+    # 번호·라벨 계열은 값이 아니다 — definition_conflicts가 따로 본다.
+    all_entries = [e for e in all_entries if e.get("source_kind") != "definition"]
     # 한 절 안에서 여러 값을 갖는 지표명은 식별자가 아니라 목록 범주다("정책과제:
     # 29.2%·16.4%·…" 같은 설문 보기 나열 — 4차 해부에서 짝조합 20건 폭발). 조인 제외.
     values_by_key: dict[tuple[str, str], set[str]] = {}

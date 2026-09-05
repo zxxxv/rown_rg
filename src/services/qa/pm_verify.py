@@ -388,7 +388,7 @@ async def ledger_join_findings(project_id: UUID) -> list[dict[str, Any]]:
     """
     from src.db.models.section import Section
     from src.db.session import async_session_maker
-    from src.services.ledger import join_conflicts
+    from src.services.ledger import definition_conflicts, join_conflicts
 
     async with async_session_maker() as session:
         section_rows = (
@@ -401,7 +401,10 @@ async def ledger_join_findings(project_id: UUID) -> list[dict[str, Any]]:
     sid_by_label = {f"{r.chapter_number}.{r.section_number}": r.id for r in section_rows}
     entries = [e for r in section_rows for e in (r.meta or {}).get("ledger_entries") or []]
     out: list[dict[str, Any]] = []
-    for f in join_conflicts(entries):
+    # 수치 조인 + 번호·라벨 계열 조인 — 뒤 절이 앞 절의 "문제·이슈 ①~④"를 자료의 다른
+    # 분류로 갈아 끼운 사고(2026-09-06 철강 4장 1.2·1.3)는 값이 아니라 정의의 어긋남이라
+    # 별도 조인이 본다. 적립은 같은 extract_entries가 했다(단일 원천 유지).
+    for f in [*join_conflicts(entries), *definition_conflicts(entries)]:
         try:
             chapter = int(str(f["section_ref"]).split(".")[0])
         except (ValueError, IndexError):
