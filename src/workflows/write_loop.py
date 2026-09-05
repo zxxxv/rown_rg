@@ -77,6 +77,15 @@ DraftStore = Callable[[ProjectState, SectionPlan, SectionDraft | None], Awaitabl
 ChunkLoader = Callable[[list[UUID]], Awaitable[list[RetrievedChunk]]]
 
 
+def design_writing_plan(state: ProjectState, section: SectionPlan) -> str:
+    """이 절의 승인된 구성안(writing_plan)만 — 파트 소주제 계획의 입력. 없으면 빈 문자열."""
+    raw = state.options.get("_design_plan") if isinstance(state.options, dict) else None
+    note = raw.get(str(section.section_id)) if isinstance(raw, dict) else None
+    if not isinstance(note, dict):
+        return ""
+    return str(note.get("writing_plan") or "").strip()
+
+
 def design_plan_note(state: ProjectState, section: SectionPlan) -> str:
     """이 절의 승인된 실행 계획 → 작성 guidance 블록. 없으면 빈 문자열.
 
@@ -322,6 +331,9 @@ async def run_write_loop(
                     base_temperature=base_temperature,
                     user_id=state.user_id,
                     project_id=state.project_id,
+                    # 설계 검토에서 본 구성안대로 파트를 나눈다 — 안 넘기면 파트 계획이
+                    # 근거 미리보기만 보고 따로 정해 검토 화면과 결과가 어긋난다.
+                    plan_hint=design_writing_plan(state, section),
                 )
                 if split_draft is not None:
                     return [split_draft]

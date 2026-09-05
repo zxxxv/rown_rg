@@ -45,8 +45,11 @@ async def regenerate_section(
     ledger_chunks: list[Any] | None = None,
     user_id: UUID | None = None,
     project_id: UUID | None = None,
+    plan_hint: str = "",
 ) -> SectionDraft:
     """한 섹션을 검색→생성으로 재작성해 SectionDraft 1개를 반환한다.
+
+    plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 분할이 이를 따른다(작성 루프와 동일).
 
     작성 루프(workflows/write_loop)와 같은 조건으로 쓴다 — 배정된 페르소나·분량 목표를
     얹고, 목표가 단일 호출 한계를 넘으면 분할 생성한다. 조건이 다르면 재작성한 절만
@@ -108,6 +111,7 @@ async def regenerate_section(
             context=ctx,
             user_id=user_id,
             project_id=project_id,
+            plan_hint=plan_hint,
         )
         if split is not None:
             return _scrubbed(split.model_copy(update={"volume_scaled": volume_scaled}))

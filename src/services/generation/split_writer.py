@@ -244,14 +244,29 @@ async def _plan_subtopics(
     *,
     n_parts: int,
     model: str,
+    plan_hint: str = "",
 ) -> list[str]:
-    """파트 소주제 계획 1콜 — 제목 수준 산출이라 전사 오염 리스크가 낮다."""
+    """파트 소주제 계획 1콜 — 제목 수준 산출이라 전사 오염 리스크가 낮다.
+
+    plan_hint: 설계 브리프가 절마다 만들고 설계 검토에서 사람이 본 구성안(writing_plan).
+    이게 없던 동안 파트 계획은 근거 미리보기 8줄만 보고 소주제를 따로 정했고, 검토에서
+    본 구성과 실제 분할이 달랐다(2026-09-06 철강 4장 실측: 4.1.2 후반 80행 절 이탈 등).
+    구성안이 있으면 소주제는 그 순서·단위를 따르되 근거로 못 채우는 항목만 뺀다.
+    """
     previews = "\n".join(f"- {c.content[:80]}" for c in citable[:8])
     key_points = ", ".join(section.key_points) or "(없음)"
+    hint = ""
+    if plan_hint.strip():
+        hint = (
+            f"설계 검토에서 승인된 구성안: {plan_hint.strip()}\n"
+            "소주제는 이 구성안의 순서와 단위를 따르라. 근거 미리보기로 채울 수 없는 항목만 빼고,"
+            " 구성안에 없는 소주제를 새로 만들지 마라.\n"
+        )
     prompt = (
         f"절 제목: {section.prompt_label()}\n"
         f"작성 방향: {section.direction or '(없음)'}\n"
-        f"핵심 포인트: {key_points}\n\n근거 미리보기:\n{previews}"
+        f"핵심 포인트: {key_points}\n"
+        f"{hint}\n근거 미리보기:\n{previews}"
     )
     request = CompletionRequest(
         messages=[Message(role="user", content=prompt)],
@@ -329,8 +344,11 @@ async def generate_section_split(
     user_id: UUID | None = None,
     project_id: UUID | None = None,
     embedder: EmbeddingClient | None = None,
+    plan_hint: str = "",
 ) -> SectionDraft | None:
     """절 1개를 파트로 분할 생성해 결합한 SectionDraft를 돌려준다. 실패 시 None(폴백 신호).
+
+    plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 소주제 계획이 이를 따른다.
 
     파트 호출은 순차다 — 부정 목록이 앞 파트에 의존하고, 프롬프트 캐시도 첫 응답
     이후에야 읽을 수 있다(병렬이면 캐시 미적중). 결합본의 [n]은 전체 근거 풀 번호
@@ -351,8 +369,19 @@ async def generate_section_split(
     operation = f"section_write:{section.chapter_number}.{section.section_number}"
     with token_context(user_id=user_id, project_id=project_id, operation=operation):
         part_titles = await _plan_subtopics(
-            client, section, citable, n_parts=n_parts, model=plan_model or model
+            client,
+            section,
+            citable,
+            n_parts=n_parts,
+            model=plan_model or model,
+            plan_hint=plan_hint,
         )
+    logger.info(
+        "split_writer.plan",
+        section=f"{section.chapter_number}.{section.section_number}",
+        titles=part_titles,
+        hinted=bool(plan_hint.strip()),
+    )
     if len(part_titles) < 2:
         logger.warning(
             "split_writer.plan_failed",

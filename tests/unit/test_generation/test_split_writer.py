@@ -301,3 +301,56 @@ class TestGenerateSectionSplit:
             embedder=FakeEmbedder(),
         )
         assert draft is None
+
+
+class TestPlanHint:
+    """2026-09-06: 설계 검토에서 승인한 구성안(writing_plan)이 파트 계획에 들어간다 —
+    없던 동안 검토 화면의 구성과 실제 분할이 달랐다(철강 4.1.2 후반 80행 절 이탈)."""
+
+    async def test_plan_prompt_carries_the_design_writing_plan(self):
+        from src.services.generation.split_writer import _plan_subtopics
+
+        llm = FakeLLM(['["연표", "논거"]'])
+        titles = await _plan_subtopics(
+            llm,  # type: ignore[arg-type]
+            _plan(),
+            [_chunk("근거") for _ in range(6)],
+            n_parts=2,
+            model="m",
+            plan_hint="통상 조치 연표로 정리한 뒤 논거를 쌓고 매트릭스로 마무리",
+        )
+        assert titles == ["연표", "논거"]
+        prompt = llm.requests[0].messages[0].content
+        assert "승인된 구성안" in prompt
+        assert "연표로 정리한 뒤" in prompt
+
+    async def test_no_hint_keeps_prompt_unchanged_shape(self):
+        from src.services.generation.split_writer import _plan_subtopics
+
+        llm = FakeLLM(['["a", "b"]'])
+        await _plan_subtopics(
+            llm,  # type: ignore[arg-type]
+            _plan(),
+            [_chunk("근거") for _ in range(6)],
+            n_parts=2,
+            model="m",
+        )
+        assert "승인된 구성안" not in llm.requests[0].messages[0].content
+
+
+def test_design_writing_plan_reads_only_the_writing_plan():
+    from src.core.state import ProjectState
+    from src.workflows.write_loop import design_writing_plan
+
+    plan = _plan()
+    state = ProjectState(
+        user_id=uuid4(),
+        topic="t",
+        options={
+            "_design_plan": {
+                str(plan.section_id): {"goal": "g", "writing_plan": " 연표 → 논거 → 매트릭스 "}
+            }
+        },
+    )
+    assert design_writing_plan(state, plan) == "연표 → 논거 → 매트릭스"
+    assert design_writing_plan(ProjectState(user_id=uuid4(), topic="t", options={}), plan) == ""
