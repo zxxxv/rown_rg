@@ -354,3 +354,39 @@ def test_design_writing_plan_reads_only_the_writing_plan():
     )
     assert design_writing_plan(state, plan) == "연표 → 논거 → 매트릭스"
     assert design_writing_plan(ProjectState(user_id=uuid4(), topic="t", options={}), plan) == ""
+
+
+class TestPlanTruncationRetry:
+    """2026-09-06 철강 4.5 실측: 추론형 모델이 계획 콜의 출력 상한(1,200)을 추론으로 다 써
+    content ''·stop=max_tokens로 돌아왔고, 파서는 0개 → 절이 단일 호출로 떨어져 설계
+    구성안이 무시됐다. 잘려서 빈손이면 상한을 넓혀 한 번만 재시도한다."""
+
+    async def test_empty_truncated_plan_is_retried_with_a_wider_cap(self):
+        from src.services.generation.split_writer import PLAN_RETRY_MULTIPLIER, _plan_subtopics
+
+        llm = _FakeLLMWithStops(["", '["연표", "논거"]'], ["max_tokens", "end_turn"])
+        titles = await _plan_subtopics(
+            llm,  # type: ignore[arg-type]
+            _plan(),
+            [_chunk("근거") for _ in range(6)],
+            n_parts=2,
+            model="m",
+        )
+        assert titles == ["연표", "논거"]
+        assert len(llm.requests) == 2
+        first, second = llm.requests
+        assert second.max_tokens == first.max_tokens * PLAN_RETRY_MULTIPLIER
+
+    async def test_complete_but_unparseable_plan_is_not_retried(self):
+        from src.services.generation.split_writer import _plan_subtopics
+
+        llm = _FakeLLMWithStops(["소주제를 정할 수 없음"], ["end_turn"])
+        titles = await _plan_subtopics(
+            llm,  # type: ignore[arg-type]
+            _plan(),
+            [_chunk("근거") for _ in range(6)],
+            n_parts=2,
+            model="m",
+        )
+        assert titles == []
+        assert len(llm.requests) == 1

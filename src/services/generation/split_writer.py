@@ -45,7 +45,11 @@ PART_MAX_TOKENS = 10_000  # 파트 출력 상한 — 실측 파트 산출 2~3.3�
 # 계획 출력 상한 — 600은 Sonnet 기준이었다. Opus는 소제목을 1.7배 길게 써서 6개를
 # 넘기다 상한에 잘렸고, 잘린 JSON은 파서가 통째로 버려 분할이 무너졌다(2026-08-11 실측:
 # 출력 정확히 600 = 상한). 계획은 절당 1콜이라 상한을 올려도 비용이 무의미하다.
-PLAN_MAX_TOKENS = 1_200
+# 계획 응답 자체는 200토큰 안팎이지만, 추론형 모델은 추론 토큰이 같은 상한을 쓴다.
+# 1,200에서 Opus 5가 추론만 하다 본문 0자로 잘렸다(2026-09-06 철강 4.5: stop=max_tokens,
+# output 1,200, content ''). 상한을 넉넉히 두고, 그래도 잘리면 한 번 더 넓혀 재시도한다.
+PLAN_MAX_TOKENS = 4_000
+PLAN_RETRY_MULTIPLIER = 3
 MIN_CHUNKS_PER_PART = 3  # 배정 근거가 이보다 적은 파트는 병합(빈약 파트가 침범 유혹의 원천)
 _NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
 
@@ -276,7 +280,22 @@ async def _plan_subtopics(
         max_tokens=PLAN_MAX_TOKENS,
     )
     response = await client.complete(request)
-    return parse_plan_titles(response.content, n_parts)
+    titles = parse_plan_titles(response.content, n_parts)
+    if not titles and incomplete_stop(response.stop_reason):
+        # 잘려서 빈손이면 상한을 넓혀 한 번만 더 — 계획이 무너지면 절 전체가 단일
+        # 호출로 떨어져 설계 구성안이 통째로 무시된다(재시도 1콜이 훨씬 싸다).
+        logger.warning(
+            "split_writer.plan_truncated",
+            section=section.prompt_label(),
+            stop_reason=response.stop_reason,
+            max_tokens=request.max_tokens,
+        )
+        retry = request.model_copy(
+            update={"max_tokens": int(request.max_tokens) * PLAN_RETRY_MULTIPLIER}
+        )
+        response = await client.complete(retry)
+        titles = parse_plan_titles(response.content, n_parts)
+    return titles
 
 
 # 잘린 JSON에서도 완성된 항목은 건진다 — 닫는 대괄호를 못 찾으면 통째로 버리던 파서가
