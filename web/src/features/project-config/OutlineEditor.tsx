@@ -332,23 +332,108 @@ export function moveChapterTo(chapters: DraftChapter[], from: number, to: number
 }
 
 /** 드래그 중인 것 - 절이면 sectionIndex가 있다. */
-interface DragItem {
+export interface DragItem {
   chapterIndex: number;
   sectionIndex: number | null;
 }
 
-/** 드롭될 자리 표시 - 그 행의 위/아래 어디에 꽂히는지. */
-interface DropHint {
+/** 드롭될 자리 표시 - 그 행의 위/아래 어디에 꽂히는지.
+ *
+ * **표현은 한 자리에 하나뿐이어야 한다**(canonicalHint). 1·2·3이 있을 때 "1과 2 사이"는
+ * 꽂히는 자리로는 하나인데 표현은 둘이다 - {1, after}와 {2, before}. 둘 다 살려 두면
+ * 마우스가 행 경계를 몇 픽셀 넘나들 때마다 표시선이 1 아래와 2 위를 오가고, 사람은
+ * 같은 자리를 두 번 고르는 것처럼 느낀다(2026-09-06 사용자 지적). 그래서 "다음 행의
+ * before"로 통일하고, 마지막 행 뒤(다음 행이 없는 꼬리 자리)만 after로 남긴다. */
+export interface DropHint {
   chapterIndex: number;
-  /** null = 장 사이 */
+  /** null = 장 자체(장 사이 이동, 또는 절을 이 장 끝에 붙이기) */
   sectionIndex: number | null;
   position: "before" | "after";
+}
+
+/** 꽂힐 자리 - 카드 테두리가 아니라 **카드 사이 빈 틈**에 그린다.
+ *
+ * 테두리를 물들이면 "이 카드가 골라졌다"로 읽히고, 위 카드의 아래 테두리와 아래 카드의
+ * 위 테두리가 붙어 있어 같은 자리가 두 군데처럼 보였다. 틈 한가운데 막대 하나면 "여기가
+ * 들어갈 칸"이 그대로 읽힌다. offset은 그 목록의 gap 절반(장 gap-4 → -2, 절 gap-1.5 → -1). */
+function DropLine({ className }: { className: string }) {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "pointer-events-none absolute inset-x-0 z-10 h-[3px] rounded-full bg-accent",
+        className,
+      )}
+    />
+  );
 }
 
 /** 마우스가 행의 위쪽 절반인가 - 위/아래 어디에 꽂을지 정한다. */
 function dropPosition(e: React.DragEvent, el: HTMLElement): "before" | "after" {
   const rect = el.getBoundingClientRect();
   return e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+}
+
+/** 같은 자리를 가리키는 두 표현 중 하나로 접는다 - "i의 after" → "i+1의 before". */
+function canonicalHint(hint: DropHint, count: number): DropHint {
+  const index = hint.sectionIndex ?? hint.chapterIndex;
+  if (hint.position !== "after" || index >= count - 1) return hint; // 꼬리 자리는 그대로
+  return hint.sectionIndex === null
+    ? { ...hint, chapterIndex: index + 1, position: "before" }
+    : { ...hint, sectionIndex: index + 1, position: "before" };
+}
+
+/** 힌트가 가리키는 최종 자리 - 표시 판정과 실제 이동이 같은 계산을 써야 한다. */
+function sectionTarget(hint: DropHint, chapters: DraftChapter[]): { ci: number; si: number } {
+  if (hint.sectionIndex === null) {
+    return { ci: hint.chapterIndex, si: chapters[hint.chapterIndex]?.sections.length ?? 0 };
+  }
+  return {
+    ci: hint.chapterIndex,
+    si: hint.position === "before" ? hint.sectionIndex : hint.sectionIndex + 1,
+  };
+}
+
+function chapterTarget(hint: DropHint): number {
+  return hint.position === "before" ? hint.chapterIndex : hint.chapterIndex + 1;
+}
+
+/** 이 힌트에 놓으면 아무 데도 안 옮겨지는가 - 제자리다. */
+export function isNoopHint(
+  hint: DropHint,
+  drag: DragItem | null,
+  chapters: DraftChapter[],
+): boolean {
+  if (!drag) return true;
+  if (drag.sectionIndex === null) {
+    const to = chapterTarget(hint);
+    return drag.chapterIndex === to || drag.chapterIndex + 1 === to;
+  }
+  const target = sectionTarget(hint, chapters);
+  const from = { ci: drag.chapterIndex, si: drag.sectionIndex };
+  return from.ci === target.ci && (from.si === target.si || from.si + 1 === target.si);
+}
+
+/** 행이 올려 보낸 날 힌트 → 실제로 그릴 자리. 표시의 단일 관문이라 순수 함수로 둔다.
+ *
+ * 두 가지를 한다. ①같은 자리의 두 표현을 하나로 접는다 - 이게 없으면 행 경계에서
+ * 표시선이 두 자리를 오간다. ②놓아도 제자리인 힌트는 null로 지운다 - 끌고 있는 그
+ * 줄의 위아래에 선을 그려 봐야 놓으면 아무 일도 안 일어난다. */
+export function resolveHint(
+  raw: DropHint | null,
+  drag: DragItem | null,
+  chapters: DraftChapter[],
+): DropHint | null {
+  if (!raw || !drag) return raw;
+  // 절을 장 위에 떨어뜨리는 힌트(sectionIndex=null + 절 드래그)는 "이 장 끝에 붙인다"는
+  // 뜻이라 접을 이웃이 없다 - 장 사이 이동일 때만 접는다.
+  const foldable = raw.sectionIndex !== null || drag.sectionIndex === null;
+  const count =
+    raw.sectionIndex === null
+      ? chapters.length
+      : (chapters[raw.chapterIndex]?.sections.length ?? 0);
+  const hint = foldable ? canonicalHint(raw, count) : raw;
+  return isNoopHint(hint, drag, chapters) ? null : hint;
 }
 
 export interface OutlineEditorProps {
@@ -423,34 +508,29 @@ export function OutlineEditor({
     setDropHint(null);
   };
 
+  /** 자리 표시의 단일 관문 - 접고, 제자리면 아예 안 그린다(resolveHint). */
+  const hintAt = (raw: DropHint | null) => setDropHint(resolveHint(raw, drag, chapters));
+
   /** 절을 놓았다 - 힌트가 가리키는 자리에 꽂는다(다른 장으로도 간다). */
   const dropSection = (hint: DropHint) => {
     if (!drag || drag.sectionIndex === null) return;
-    const target =
-      hint.sectionIndex === null
-        ? { ci: hint.chapterIndex, si: chapters[hint.chapterIndex]?.sections.length ?? 0 }
-        : {
-            ci: hint.chapterIndex,
-            si: hint.position === "before" ? hint.sectionIndex : hint.sectionIndex + 1,
-          };
-    const from = { ci: drag.chapterIndex, si: drag.sectionIndex };
-    if (from.ci === target.ci && (from.si === target.si || from.si + 1 === target.si)) {
+    if (isNoopHint(hint, drag, chapters)) {
       endDrag();
       return; // 제자리
     }
-    emit(moveSectionTo(chapters, from, target));
+    const target = sectionTarget(hint, chapters);
+    emit(moveSectionTo(chapters, { ci: drag.chapterIndex, si: drag.sectionIndex }, target));
     endDrag();
   };
 
   /** 장을 놓았다. */
   const dropChapter = (hint: DropHint) => {
     if (!drag || drag.sectionIndex !== null) return;
-    const to = hint.position === "before" ? hint.chapterIndex : hint.chapterIndex + 1;
-    if (drag.chapterIndex === to || drag.chapterIndex + 1 === to) {
+    if (isNoopHint(hint, drag, chapters)) {
       endDrag();
       return;
     }
-    emit(moveChapterTo(chapters, drag.chapterIndex, to));
+    emit(moveChapterTo(chapters, drag.chapterIndex, chapterTarget(hint)));
     endDrag();
   };
 
@@ -567,7 +647,7 @@ export function OutlineEditor({
           dropHint={dropHint}
           onDragItem={setDrag}
           onDragEnd={endDrag}
-          onHint={setDropHint}
+          onHint={hintAt}
           onDropSection={dropSection}
           onDropChapter={dropChapter}
           onExpandChapter={(id) => setExpandedIds((prev) => new Set(prev).add(id))}
@@ -684,11 +764,9 @@ function ChapterEditor({
     // biome-ignore lint/a11y/noStaticElementInteractions: 드롭은 포인터 전용 보강 - 같은 이동이 ↑↓ 단추(키보드 가능)로도 된다
     <section
       className={cn(
-        "flex flex-col gap-3 rounded border bg-bg p-4",
+        "relative flex flex-col gap-3 rounded border bg-bg p-4",
         blockers > 0 ? "border-fg-danger/50" : "border-border",
         dragging && "opacity-50",
-        chapterHintBefore && "border-t-2 border-t-accent",
-        chapterHintAfter && "border-b-2 border-b-accent",
         sectionDropHere && "ring-2 ring-accent",
       )}
       onDragOver={(e) => {
@@ -724,6 +802,8 @@ function ChapterEditor({
             e.dataTransfer.effectAllowed = "move";
             e.dataTransfer.setData("text/plain", `chapter:${index}`);
             onDragItem({ chapterIndex: index, sectionIndex: null });
+      {chapterHintBefore ? <DropLine className="-top-2" /> : null}
+      {chapterHintAfter ? <DropLine className="-bottom-2" /> : null}
           }}
           onDragEnd={onDragEnd}
           title="끌어서 장 순서 바꾸기"
@@ -936,13 +1016,11 @@ function SectionEditor({
     // biome-ignore lint/a11y/noStaticElementInteractions: 드롭은 포인터 전용 보강 - 같은 이동이 ↑↓ 단추(키보드 가능)로도 된다
     <div
       className={cn(
-        "flex flex-col gap-2 rounded border bg-bg-secondary",
+        "relative flex flex-col gap-2 rounded border bg-bg-secondary",
         // 접힌 줄은 촘촘하게 - 35절을 훑는 화면이라 줄 높이가 그대로 스크롤이 된다.
         expanded ? "p-3" : "p-2",
         titleIssue?.level === "blocker" ? "border-fg-danger/50" : "border-border",
         dragging && "opacity-50",
-        hint === "before" && "border-t-2 border-t-accent",
-        hint === "after" && "border-b-2 border-b-accent",
       )}
       onDragOver={(e) => {
         if (!drag || drag.sectionIndex === null) return;
@@ -971,6 +1049,8 @@ function SectionEditor({
             onDragItem({ chapterIndex, sectionIndex: index });
           }}
           onDragEnd={onDragEnd}
+      {hint === "before" ? <DropLine className="-top-1" /> : null}
+      {hint === "after" ? <DropLine className="-bottom-1" /> : null}
           title="끌어서 절 순서 바꾸기 (다른 장으로도 옮길 수 있습니다)"
           aria-label={`${chapterIndex + 1}.${index + 1}절 끌어서 옮기기`}
           className="shrink-0 cursor-grab p-0.5 text-fg-tertiary hover:text-fg active:cursor-grabbing"
