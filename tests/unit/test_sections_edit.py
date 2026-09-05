@@ -84,5 +84,5 @@ class TestRewriteNormalization:
 
     def test_clean_draft_is_returned_as_is(self):
         plan = _plan()
-        draft = self._draft("□ 본문 (출처 3)\n")
+        draft = self._draft("□ 본문(출처 3)\n")
         assert edit._scrubbed(draft, plan) is draft
