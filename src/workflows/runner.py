@@ -177,7 +177,7 @@ async def _commit_design_plan(
     # 내려가고 '순서'는 게이트 뒤 별도 LLM 초안이 정해, 사람이 본 답과 실행되는 답이
     # 갈렸다. 사람·프리셋이 이미 적어 둔 절은 정본이라 손대지 않고 빈 절만 채운다.
     # sanitize가 유령·자기·후방 참조와 절당 상한을 정리하고, 실행 쪽 assign_levels가
-    # 깊이 캡·순환 절단을 한 번 더 지킨다.
+    # 순환 절단을 한 번 더 지킨다.
     merged = _merge_flow_builds_on(plan, flow_deps)
     if merged is not None:
         project.config = config_with_plan(project.config, merged)

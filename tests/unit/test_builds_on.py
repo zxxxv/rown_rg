@@ -1,8 +1,9 @@
 """builds_on 계약 — 표기 파서·정화·위상 정렬·배치 분할.
 
 설계 확정본(2026-08-15)의 계약을 못 박는다: 표기 3형("4.1"·"4.1(총사업비)"·"4.*"),
-깊이 하드캡 2, 절당 상한 2, 순환 절단, 유령 참조 제거. 전부 레벨 0이면 배치 1개
-= 기존 동작 그대로(조사분석 실측 0/0/0 — 코드 분기 없음).
+절당 상한 2, 순환 절단, 유령 참조 제거. 전부 레벨 0이면 배치 1개 = 기존 동작
+그대로(조사분석 실측 0/0/0 — 코드 분기 없음). 깊이 캡은 2026-09-06 폐기
+(캡 강등이 깊은 사슬 후반을 한 배치로 뭉개 주입 공백 4절 — 철강 A팔 실사고).
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 from uuid import uuid4
 
 from src.core.builds_on import (
-    MAX_DEPTH,
     MAX_REFS_PER_SECTION,
     assign_levels,
     batches,
@@ -134,23 +134,27 @@ class TestAssignLevels:
         assert levels["1.1"] == 0 and levels["4.1"] == 1 and levels["4.5"] == 2
         assert warns == []
 
-    def test_depth_cap_demotes(self):
+    def test_deep_chain_keeps_exact_levels(self):
+        """깊은 사슬은 강등 없이 선언 순서 그대로 — 캡 강등이 3.2→3.3→4.1→4.3류
+        사슬 후반을 한 배치로 뭉개 '직전 절 적립값 없음' 주입 공백을 만들었다
+        (2026-09-06 철강 A팔 실사고, 경고 4건)."""
         plan = [
             _plan("1.1"),
             _plan("1.2", ["1.1"]),
             _plan("1.3", ["1.2"]),
-            _plan("1.4", ["1.3"]),  # 레벨 3 → 캡(3)에 걸려 마지막 레벨로 강등
+            _plan("1.4", ["1.3"]),
+            _plan("1.5", ["1.4"]),
         ]
         levels, warns = assign_levels(plan)
-        assert levels["1.4"] == MAX_DEPTH - 1
-        assert any("깊이" in w for w in warns)
+        assert [levels[f"1.{i}"] for i in range(1, 6)] == [0, 1, 2, 3, 4]
+        assert warns == []
 
     def test_cycle_cut_with_warning(self):
         plan = [_plan("1.1", ["1.2"]), _plan("1.2", ["1.1"])]
         levels, warns = assign_levels(plan)
         assert any("순환" in w for w in warns)
         # 순환 참여 절은 절단돼 실행은 계속된다
-        assert all(lv <= MAX_DEPTH - 1 for lv in levels.values())
+        assert levels["1.1"] == 0
 
     def test_metric_ref_still_creates_dependency(self):
         plan = [_plan("4.1"), _plan("6.2", ["4.1(총사업비)"])]
