@@ -86,3 +86,44 @@ class TestRewriteNormalization:
         plan = _plan()
         draft = self._draft("□ 본문(출처 3)\n")
         assert edit._scrubbed(draft, plan) is draft
+
+
+class TestRewriteCharts:
+    """2026-09-06 사용자 지적: 재작성한 절마다 그래프가 0개 — 표→차트 훅이 작성 루프에만 있었다."""
+
+    def test_convertible_table_becomes_a_chart(self, monkeypatch):
+        from types import SimpleNamespace
+
+        plan = _plan()
+        draft = SectionDraft(
+            section_id=plan.section_id,
+            content="□ 본문(출처 3)\n\n| 구분 | 값 |\n|---|---|\n| a | 1 |\n",
+            pool_chunk_ids=[],
+            cited_chunk_ids=[],
+        )
+        monkeypatch.setattr(
+            edit,
+            "convert_tables_to_charts",
+            lambda content: SimpleNamespace(
+                converted=True, content=content + "```chart\n```\n", types=["bar"], skipped=[]
+            ),
+        )
+        out = edit._scrubbed(draft, plan)
+        assert out.content.endswith("```chart\n```\n")
+
+    def test_no_convertible_table_leaves_content_alone(self, monkeypatch):
+        from types import SimpleNamespace
+
+        plan = _plan()
+        draft = SectionDraft(
+            section_id=plan.section_id,
+            content="□ 본문(출처 3)\n",
+            pool_chunk_ids=[],
+            cited_chunk_ids=[],
+        )
+        monkeypatch.setattr(
+            edit,
+            "convert_tables_to_charts",
+            lambda content: SimpleNamespace(converted=False, content=content, types=[], skipped=[]),
+        )
+        assert edit._scrubbed(draft, plan) is draft

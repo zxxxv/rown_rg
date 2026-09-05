@@ -18,6 +18,7 @@ from src.clients.llm.base import CompletionRequest, LLMClient, Message
 from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core import app_settings
+from src.core.table_to_chart import convert_tables_to_charts
 from src.core.types import SectionDraft, SectionPlan
 from src.services.generation.candidates import generate_section_candidates
 from src.services.generation.effort import write_effort
@@ -159,6 +160,18 @@ def _scrubbed(draft: SectionDraft, section: SectionPlan) -> SectionDraft:
     content = fix_heading_numbers(content, section.chapter_number, section.section_number)
     content = normalize_marker_spacing(content)
     cleaned, notes = scrub_leftovers(content)
+    # 표 → 차트 — 작성 루프와 같은 훅(write_loop 참조). 재작성만 빠져 있어 다시 쓴 절마다
+    # 그래프가 0개였다(2026-09-06 철강 재작성 6절 실측, 사용자 지적). 값은 표 셀 그대로이고
+    # 원본 표는 펜스 안에 남는다. 적립(extract_entries)은 펜스를 표로 되돌려 읽으므로 무해.
+    chart_report = convert_tables_to_charts(cleaned)
+    if chart_report.converted:
+        cleaned = chart_report.content
+        logger.info(
+            "rewrite.charts_converted",
+            section_id=str(draft.section_id),
+            types=chart_report.types,
+            skipped=chart_report.skipped,
+        )
     if cleaned == original:
         return draft
     if notes:
