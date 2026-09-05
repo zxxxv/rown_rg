@@ -203,6 +203,7 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
   const noDirection: FormIssue[] = [];
   const noAnalyst: FormIssue[] = [];
   const blankPoints: FormIssue[] = [];
+  const numberedInputs: FormIssue[] = [];
 
   chapters.forEach((ch, ci) => {
     const chLabel = `${ci + 1}장`;
@@ -302,6 +303,39 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
           level: "warning",
           where: label,
           message: `핵심 포인트에 빈 줄이 ${s.key_points.length - filledPoints.length}개 있습니다. 저장할 때 사라집니다.`,
+          target: outlineTarget(ci, si, "keyPoints"),
+        });
+      }
+
+      // 번호 딸린 입력 - 번호는 목차 위치에서 자동으로 붙는다. 손으로 적으면 절을
+      // 옮길 때 어긋나고, 위치와 다른 번호는 본문 제목이 그 번호로 쓰인다(2026-09-04
+      // 실사고: 핵심 포인트 "2.1.1 글로벌…"이 1.1절 본문 헤딩 "# 2.1"로 출력됐다).
+      const posLabel = `${ci + 1}.${si + 1}`;
+      const leadingNumber = (text: string) => /^\d+(?:[.\-]\d+)+/.exec(text)?.[0] ?? null;
+      const isForeign = (num: string) => num !== posLabel && !num.startsWith(`${posLabel}.`);
+      const titleNum = leadingNumber(title);
+      if (titleNum) {
+        numberedInputs.push({
+          id: `sec-${ci}-${si}-numbered-title`,
+          kind: "sec-numbered-title",
+          level: "warning",
+          where: label,
+          message: isForeign(titleNum)
+            ? `절 제목의 번호(${titleNum})가 이 절의 위치(${posLabel})와 다릅니다. 번호는 자동으로 붙으니 빼세요.`
+            : "절 제목에 번호를 적지 마세요. 번호는 자동으로 붙고, 절을 옮기면 어긋납니다.",
+          target: outlineTarget(ci, si, "sectionTitle"),
+        });
+      }
+      const pointNum = filledPoints.map((k) => leadingNumber(k.trim())).find(Boolean) ?? null;
+      if (pointNum) {
+        numberedInputs.push({
+          id: `sec-${ci}-${si}-numbered-point`,
+          kind: "sec-numbered-point",
+          level: "warning",
+          where: label,
+          message: isForeign(pointNum)
+            ? `핵심 포인트의 번호(${pointNum})가 이 절의 위치(${posLabel})와 다릅니다 - 본문 제목이 그 번호로 쓰입니다. 번호 없이 내용만 적으세요.`
+            : "핵심 포인트에 번호를 적지 마세요. 번호는 자동으로 붙고, 절을 옮기면 어긋납니다.",
           target: outlineTarget(ci, si, "keyPoints"),
         });
       }
@@ -456,6 +490,7 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
     ...untitledSections,
     ...droppedChapters,
     ...emptyChapterTitles,
+    ...numberedInputs,
     ...blankPoints,
     ...noDirection,
     ...noAnalyst,
@@ -511,8 +546,8 @@ export function collectFormIssues({
       id: "topic-empty",
       kind: "topic-empty",
       level: "blocker",
-      where: "주제",
-      message: "무엇을 어떤 관점으로 볼지 적어야 자료를 찾을 수 있습니다.",
+      where: "설명문",
+      message: "보고서의 배경·의도를 적어야 AI가 조사 계획을 세울 수 있습니다.",
       target: { kind: "field", elementId: "pf-topic" },
     });
   } else if (tp.length > LIMITS.topic) {
@@ -520,7 +555,7 @@ export function collectFormIssues({
       id: "topic-long",
       kind: "topic-long",
       level: "blocker",
-      where: "주제",
+      where: "설명문",
       message: `${LIMITS.topic}자를 넘습니다 (현재 ${tp.length}자).`,
       target: { kind: "field", elementId: "pf-topic" },
     });
@@ -529,8 +564,8 @@ export function collectFormIssues({
       id: "topic-short",
       kind: "topic-short",
       level: "warning",
-      where: "주제",
-      message: "너무 짧습니다. 대상·범위·목적을 한 문장으로 적을수록 수집이 정확해집니다.",
+      where: "설명문",
+      message: "너무 짧습니다. 무엇을 왜 만드는 보고서인지 적을수록 조사 계획이 좋아집니다.",
       target: { kind: "field", elementId: "pf-topic" },
     });
   }
