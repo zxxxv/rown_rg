@@ -439,8 +439,16 @@ function parseNumberList(text: string): number[] {
   return out;
 }
 
+// 출처 표기에서 파일 확장자를 뗀다 - HWPX의 서지 표기(제목 (기관, 연도), 확장자 없이)와
+// 같은 규칙(2026-08-28 지시). 기관·연도는 백엔드 서지 필드가 있을 때만 붙는다.
+const SOURCE_EXT_RE = /\.(pdf|hwpx?|docx?|xlsx?|pptx?|txt|md|csv)$/i;
+
+export function cleanSourceTitle(title: string | null | undefined): string {
+  return (title ?? "").trim().replace(SOURCE_EXT_RE, "");
+}
+
 function sourceLine(nums: number[], citations: CitationMap): string {
-  const names = nums.map((n) => citations.get(n)?.title?.trim() || `자료 ${n}`);
+  const names = nums.map((n) => cleanSourceTitle(citations.get(n)?.title) || `자료 ${n}`);
   return `출처: ${names.join("; ")}`;
 }
 
