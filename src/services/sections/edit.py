@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
@@ -205,4 +206,47 @@ async def rewrite_block(
     )
     with token_context(user_id=user_id, project_id=project_id, operation="section_block_rewrite"):
         response = await client.complete(request)
-    return response.content.strip()
+    return trim_block_overlap(response.content.strip(), content, block)
+
+
+def _norm_line(line: str) -> str:
+    return re.sub(r"\s+", " ", line).strip()
+
+
+# 겹침 판정에 쓸 최소 길이 — "□ 소결"처럼 짧은 제목 줄은 우연히 같을 수 있다.
+_OVERLAP_MIN_CHARS = 15
+
+
+def trim_block_overlap(new_block: str, content: str, block: str) -> str:
+    """반환문 앞뒤에 딸려 온 이웃 문단을 잘라낸다.
+
+    지시는 "대체 텍스트만 출력"이지만 모델이 앞뒤 문단까지 함께 돌려주는 일이 있고,
+    호출자는 반환문을 블록 자리에 그대로 끼우므로 그 문단이 두 벌이 된다(2026-09-04
+    철강 2.1 실측: 블록 재작성 3회에 문단 4개가 두 번씩 실렸다 — 버전 이력 v8~v10).
+    블록을 뺀 나머지 본문에 이미 있는 줄이 반환문 양끝에 있으면 걷는다. 가운데 줄은
+    건드리지 않는다(재작성이 일부러 되풀이한 것일 수 있다). 전부 이웃이면 판단을
+    보류하고 원문을 돌려준다 — 빈 결과는 호출자가 거부한다.
+    """
+    rest = content.replace(block, "", 1)
+    rest_lines = {_norm_line(ln) for ln in rest.splitlines() if _norm_line(ln)}
+    lines = new_block.splitlines()
+
+    def _is_neighbor(line: str) -> bool:
+        n = _norm_line(line)
+        return len(n) >= _OVERLAP_MIN_CHARS and n in rest_lines
+
+    head = 0
+    while head < len(lines) and (not lines[head].strip() or _is_neighbor(lines[head])):
+        head += 1
+    tail = len(lines)
+    while tail > head and (not lines[tail - 1].strip() or _is_neighbor(lines[tail - 1])):
+        tail -= 1
+    if head >= tail:
+        return new_block
+    trimmed = "\n".join(lines[head:tail]).strip()
+    if trimmed != new_block:
+        logger.info(
+            "rewrite_block.overlap_trimmed",
+            dropped_lines=len(lines) - (tail - head),
+        )
+    return trimmed
