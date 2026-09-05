@@ -792,6 +792,8 @@ function ChapterEditor({
         else onDropSection(dropHint);
       }}
     >
+      {chapterHintBefore ? <DropLine className="-top-2" /> : null}
+      {chapterHintAfter ? <DropLine className="-bottom-2" /> : null}
       <header className="flex items-center gap-2">
         {/* 손잡이만 draggable - 카드 전체를 draggable로 두면 입력칸 안 글자 선택이 막힌다.
             키보드·터치에는 옆의 ↑↓ 단추가 같은 일을 한다. */}
@@ -802,8 +804,6 @@ function ChapterEditor({
             e.dataTransfer.effectAllowed = "move";
             e.dataTransfer.setData("text/plain", `chapter:${index}`);
             onDragItem({ chapterIndex: index, sectionIndex: null });
-      {chapterHintBefore ? <DropLine className="-top-2" /> : null}
-      {chapterHintAfter ? <DropLine className="-bottom-2" /> : null}
           }}
           onDragEnd={onDragEnd}
           title="끌어서 장 순서 바꾸기"
@@ -1039,6 +1039,8 @@ function SectionEditor({
         onDropSection(dropHint);
       }}
     >
+      {hint === "before" ? <DropLine className="-top-1" /> : null}
+      {hint === "after" ? <DropLine className="-bottom-1" /> : null}
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -1049,8 +1051,6 @@ function SectionEditor({
             onDragItem({ chapterIndex, sectionIndex: index });
           }}
           onDragEnd={onDragEnd}
-      {hint === "before" ? <DropLine className="-top-1" /> : null}
-      {hint === "after" ? <DropLine className="-bottom-1" /> : null}
           title="끌어서 절 순서 바꾸기 (다른 장으로도 옮길 수 있습니다)"
           aria-label={`${chapterIndex + 1}.${index + 1}절 끌어서 옮기기`}
           className="shrink-0 cursor-grab p-0.5 text-fg-tertiary hover:text-fg active:cursor-grabbing"
