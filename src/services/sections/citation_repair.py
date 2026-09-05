@@ -64,6 +64,21 @@ _MARKER_DEPTH = {"□": 0, "ㅇ": 1, "○": 1, "◦": 1, "-": 2, "*": 3}
 _LINE_MARKER_RE = re.compile(r"^\s*([□ㅇ○◦*-])\s+")
 # 지워진 문장을 가리킬 지시어 — 다음 줄이 이걸로 시작하면 흐름이 끊기므로 포기.
 _ANAPHORA_RE = re.compile(r"^(이는|이러한|이에|이를|그\s*결과|따라서|또한|아울러|즉)")
+# 열거형 문장 — "라벨: 항목, 항목, 항목" 또는 쉼표로 4개 이상을 나열한 줄. 개요에서 한 번
+# 적고 상세에서 다시 적는 열거는 보고서의 정상 구조라 소거 대상이 아니다(2026-09-06 철강
+# 4장 실측: "확정 개발기술 목록(20개 품목)" 아래 구간별 품목 열거 3줄과 4.1.1의 내역사업
+# 열거가 앞의 총괄 줄과 0.85~0.96으로 잡혀 통째로 지워져 빈 목록이 됐다). 가운뎃점(·)은
+# 합성어("산·학·연")에 흔해 열거 판정에 안 쓴다 — 그걸 세면 실제 복사 문장까지 면제된다.
+_ENUM_LABEL_RE = re.compile(r"^[^:：]{2,40}[:：]\s*\S")
+_ENUM_SEP_RE = re.compile(r"[,、]")
+
+
+def _is_enumeration(unit: str) -> bool:
+    text = MARK_RE.sub("", unit).strip()
+    n_sep = len(_ENUM_SEP_RE.findall(text))
+    if _ENUM_LABEL_RE.match(text) and n_sep >= 2:
+        return True
+    return n_sep >= 3
 
 
 @dataclass
@@ -84,6 +99,8 @@ class RepairOutcome:
     removed: list[dict[str, object]] = field(default_factory=list)
     fixed: list[dict[str, object]] = field(default_factory=list)  # 교정 전/후 마커
     budget_exhausted: bool = False  # 예산 소진 = 병리 심한 절 신호(성공 아님, 경보)
+    # 중복으로 잡혔지만 열거형이라 남긴 문장 수 — 소거기가 무엇을 면제했는지 보이게.
+    n_kept_enumerations: int = 0
 
     @property
     def changed(self) -> bool:
@@ -100,6 +117,8 @@ class RepairOutcome:
             out["held"] = self.held[:12]
         if self.budget_exhausted:
             out["budget_exhausted"] = True
+        if self.n_kept_enumerations:
+            out["kept_enumerations"] = self.n_kept_enumerations
         return out
 
 
@@ -228,6 +247,7 @@ def dedup_intra_section(content: str, cited_chunk_ids: list[UUID]) -> RepairOutc
     records: list[dict[str, object]] = []
     budget = int(len(content) * _MAX_REMOVAL_RATIO)
     budget_hit = False
+    n_kept_enum = 0
     kept: list[int] = []
     for j in range(len(units)):
         dup_of = next(
@@ -246,6 +266,11 @@ def dedup_intra_section(content: str, cited_chunk_ids: list[UUID]) -> RepairOutc
             kept.append(j)
             continue
         unit = units[j]
+        if _is_enumeration(unit):
+            # 열거의 재기술은 구조지 재탕이 아니다 — 남기고 감사 기록에만 센다.
+            kept.append(j)
+            n_kept_enum += 1
+            continue
         # 첫 중복 1건은 항상 걷는다 — 그게 이 검사의 표적 계급이다. 이후부터 예산
         # 가드레일(15%)이 대량 소거를 막는다. 단 예산 소진은 성공이 아니라 경보다 —
         # 병리가 가장 심한 절일수록 방어가 약해진다는 뜻이라 플래그로 층4에 올린다.
@@ -268,16 +293,22 @@ def dedup_intra_section(content: str, cited_chunk_ids: list[UUID]) -> RepairOutc
         )
 
     rebuilt = _rebuild_cited(out, chunk_of) if records else list(cited_chunk_ids)
-    if records or budget_hit:
+    if records or budget_hit or n_kept_enum:
         logger.info(
             "intra_dedup.removed",
             n_removed=len(records),
             removed_chars=removed_chars,
             budget_exhausted=budget_hit,
+            n_kept_enumerations=n_kept_enum,
             samples=[r["removed"] for r in records[:3]],
         )
     return RepairOutcome(
-        out, rebuilt, n_removed=len(records), removed=records, budget_exhausted=budget_hit
+        out,
+        rebuilt,
+        n_removed=len(records),
+        removed=records,
+        budget_exhausted=budget_hit,
+        n_kept_enumerations=n_kept_enum,
     )
 
 
