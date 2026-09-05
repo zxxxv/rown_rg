@@ -676,6 +676,23 @@ async def _execute(project_id: uuid.UUID) -> None:
         elif isinstance(exc, IncompleteReportError):
             # 완성 게이트(2026-08-13) — 어느 절이 비었는지까지 그대로 알린다.
             # 완성분은 sections에 저장돼 있어 미리보기에서 열람·재작성 후 재시작하면 된다.
+            #
+            # 재개 지점을 함께 적는다(2026-09-06 철강 런 실사고): 본문 있는 절 때문에
+            # 파생 상태가 REVIEWING이 되고, 그대로 재시작하면 advance가 작성을 건너뛰고
+            # 조립로 직행해 같은 '미작성 N개'로 즉시 재실패하는 루프가 된다. 색인부터
+            # 되밟으면 색인은 증분 스킵, 작성은 빈 절만 채우므로 손실이 없다(reopen과
+            # 같은 처방 — 그때는 사람이 SQL로 풀어야 했다).
+            try:
+                async with open_session() as recovery:
+                    row = await recovery.get(Project, project_id)
+                    if row is not None:
+                        row.config = {
+                            **(row.config or {}),
+                            "resume_from": ProjectStage.RESEARCHING.value,
+                        }
+                        await recovery.commit()
+            except Exception:
+                logger.warning("project.resume_mark_failed", project_id=str(project_id))
             emit_error(
                 project_id,
                 "sections_incomplete",
