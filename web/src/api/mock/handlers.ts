@@ -1,5 +1,6 @@
 import { adminHandlers } from "./handlers/admin";
 import { authHandlers } from "./handlers/auth";
+import { changelogHandlers } from "./handlers/changelog";
 import { checkpointsHandlers } from "./handlers/checkpoints";
 import { gpuHandlers } from "./handlers/gpu";
 import { ipWhitelistHandlers } from "./handlers/ip-whitelist";
@@ -34,5 +35,6 @@ export const handlers = [
   ...profileHandlers,
   ...usersHandlers,
   ...ipWhitelistHandlers,
+  ...changelogHandlers,
   ...wsHandlers,
 ];

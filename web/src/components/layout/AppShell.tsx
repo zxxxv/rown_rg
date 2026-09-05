@@ -9,6 +9,7 @@ import { Sidebar } from "@/components/layout/Sidebar";
 import { UsageMeter } from "@/components/layout/UsageMeter";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { WhatsNewDialog } from "@/features/updates/WhatsNewDialog";
 
 export interface AppShellProps {
   user: { name: string; role: UserRole } | null;
@@ -117,6 +118,9 @@ export function AppShell({ user, onLogout, children }: AppShellProps) {
           <div className="mx-auto w-full max-w-[1600px]">{children ?? <Outlet />}</div>
         </main>
       </div>
+
+      {/* 사용법이 달라진 배포에만, 계정마다 한 번 - 안에서 스스로 뜰지 말지 정한다 */}
+      <WhatsNewDialog />
     </div>
   );
 }

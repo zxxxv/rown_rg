@@ -33,31 +33,38 @@ _BOT_MESSAGES = {
 }
 
 
-async def send_bot_message(
+async def send_bot_text(
     target_email: str,
-    user_name: str,
-    result_url: str,
-    result_type: str,
+    content_text: str,
+    button_label: str | None = None,
+    button_uri: str | None = None,
 ) -> None:
+    """봇 메시지 1건 - 버튼이 없으면 글만 보낸다.
+
+    보고서 완료 알림(아래 send_bot_message)과 릴리스 공지가 같은 전송층을 쓴다.
+    상황별 문구가 _BOT_MESSAGES에 묶여 있어 다른 알림을 태울 자리가 없었다.
+    """
     token = await get_valid_token()
     user_id = quote(target_email, safe="@")
     url = f"{_NW_API_BASE}/bots/{app_settings.get_str('nw_bot_id')}/users/{user_id}/messages"
 
-    message = _BOT_MESSAGES.get(result_type, _BOT_MESSAGES["success"])
-
-    payload = {
-        "content": {
+    content: dict[str, object]
+    if button_label and button_uri:
+        content = {
             "type": "button_template",
-            "contentText": f"안녕하세요, {user_name}님 👋\n\n{message['text']}",
+            "contentText": content_text,
             "actions": [
                 {
                     "type": "uri",
-                    "label": message["button"],
-                    "uri": result_url,
+                    "label": button_label,
+                    "uri": button_uri,
                 }
             ],
         }
-    }
+    else:
+        content = {"type": "text", "text": content_text}
+
+    payload = {"content": content}
 
     try:
         async with httpx.AsyncClient(timeout=NW_HTTP_TIMEOUT_S) as client:
@@ -85,3 +92,19 @@ async def send_bot_message(
             extra={"target": target_email, "error": str(e)},
         )
         raise
+
+
+async def send_bot_message(
+    target_email: str,
+    user_name: str,
+    result_url: str,
+    result_type: str,
+) -> None:
+    """보고서 실행 결과 알림 - 상황별 문구는 _BOT_MESSAGES가 정한다."""
+    message = _BOT_MESSAGES.get(result_type, _BOT_MESSAGES["success"])
+    await send_bot_text(
+        target_email=target_email,
+        content_text=f"안녕하세요, {user_name}님 \U0001f44b\n\n{message['text']}",
+        button_label=message["button"],
+        button_uri=result_url,
+    )
