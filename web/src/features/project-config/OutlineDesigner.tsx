@@ -1,5 +1,5 @@
 import { BookmarkPlus, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useFormContext, useWatch } from "react-hook-form";
 import { usePresetDetail } from "@/api/presets";
 import { LoadingSkeleton } from "@/components/feedback/LoadingSkeleton";
@@ -112,12 +112,71 @@ export function OutlineDesigner({
   );
   const [savingPreset, setSavingPreset] = useState(false);
 
+  // 프리셋 원문 그대로인 절이 몇 개인가 - "고쳐야 한다"는 말은 숫자가 붙어야 움직인다.
+  // 제목으로 대응시킨다(위치로 세면 절 하나만 지워도 뒤가 통째로 밀려 엉뚱한 수가 된다).
+  // 제목을 고친 절은 대응이 끊겨 '손댔다'로 세는데, 그쪽이 안전하다 - 이 수는 과장되면
+  // 안 되고(없는 잔소리를 만든다), 적게 세는 쪽은 사람이 이미 목차를 만지고 있다는 뜻이다.
+  const untouchedCount = useMemo(() => {
+    const detail = detailQuery.data;
+    if (!preset || !detail) return 0;
+    const origin = new Map<string, { direction: string; key_points: string[] }>();
+    for (const ch of detail.chapters) {
+      for (const s of ch.sections) {
+        const key = s.title.trim();
+        if (key && !origin.has(key))
+          origin.set(key, { direction: s.direction, key_points: s.key_points });
+      }
+    }
+    let n = 0;
+    for (const ch of chapters) {
+      for (const s of ch.sections) {
+        const src = origin.get(s.title.trim());
+        if (!src) continue;
+        const sameDirection = s.direction.trim() === src.direction.trim();
+        const samePoints =
+          s.key_points.length === src.key_points.length &&
+          s.key_points.every((p, i) => p.trim() === src.key_points[i].trim());
+        if (sameDirection && samePoints) n += 1;
+      }
+    }
+    return n;
+  }, [chapters, detailQuery.data, preset]);
+
   if (preset && detailQuery.isLoading && chapters.length === 0) {
     return <LoadingSkeleton variant="card" count={2} />;
   }
 
   return (
     <>
+      {preset && detailQuery.data ? (
+        <div
+          className={cn(
+            "mb-3 flex flex-col gap-1 rounded border px-3 py-2",
+            untouchedCount > 0
+              ? "border-fg-warning/40 bg-bg-warning"
+              : "border-border bg-bg-secondary",
+          )}
+        >
+          <p className="text-xs font-medium text-fg">
+            {untouchedCount > 0 ? (
+              <>
+                이 목차는 <b>아직 내 사업 이야기가 아닙니다</b> - 절 {totalSections}개 중{" "}
+                <span className="text-fg-warning">{untouchedCount}개</span>가 프리셋 원문
+                그대로입니다
+              </>
+            ) : (
+              <>절을 전부 내 주제의 말로 고쳤습니다</>
+            )}
+          </p>
+          <p className="text-[11px] leading-relaxed text-fg-secondary">
+            절마다 적힌 <b>작성 방향·핵심 포인트</b>는 그 유형의 아무 사업에나 맞게 적어 둔 일반
+            문구입니다. 핵심 포인트는 <b>그대로 검색어가 되고</b>, 작성 방향은{" "}
+            <b>그대로 작성 지시문이 됩니다.</b> 손대지 않으면 "상위 계획 연계" 같은 말로 자료를 찾아
+            어느 사업에나 붙는 글이 나옵니다. 절을 펼쳐 <b>내 사업 이름·법령 이름·연도·수치</b>가
+            들어간 말로 바꾸세요.
+          </p>
+        </div>
+      ) : null}
       <OutlineEditor
         key={editorEpoch}
         chapters={chapters}
@@ -168,6 +227,7 @@ export function OutlineDesigner({
                 variant="ghost"
                 size="sm"
                 disabled={!detailQuery.data}
+                title="지금까지 고친 목차를 버리고 이 유형의 원래 골격으로 되돌립니다"
                 onClick={() => {
                   if (!detailQuery.data) return;
                   sync(fromPreset(detailQuery.data));
