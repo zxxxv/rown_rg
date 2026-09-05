@@ -41,15 +41,22 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-PART_MAX_TOKENS = 10_000  # 파트 출력 상한 — 실측 파트 산출 2~3.3천자(3~5천 토큰)의 헤드룸
+# 파트 출력 상한 — 실측 파트 산출 2~3.3천자(3~5천 토큰)에 추론 토큰이 같은 상한을
+# 나눠 쓴다. 10,000에서 표 밀도 높은 산출물형 파트(격차표·과제 카드)가 잘렸다
+# (2026-09-06 철강 신규 런: 절 5개가 stop=max_tokens로 미완결 폐기, 런 실패).
+# 상한은 예약이 아니라 한도라 올려도 실사용분만 과금된다 — 넉넉히 둔다.
+PART_MAX_TOKENS = 16_000
 # 계획 출력 상한 — 600은 Sonnet 기준이었다. Opus는 소제목을 1.7배 길게 써서 6개를
 # 넘기다 상한에 잘렸고, 잘린 JSON은 파서가 통째로 버려 분할이 무너졌다(2026-08-11 실측:
 # 출력 정확히 600 = 상한). 계획은 절당 1콜이라 상한을 올려도 비용이 무의미하다.
 # 계획 응답 자체는 200토큰 안팎이지만, 추론형 모델은 추론 토큰이 같은 상한을 쓴다.
 # 1,200에서 Opus 5가 추론만 하다 본문 0자로 잘렸다(2026-09-06 철강 4.5: stop=max_tokens,
 # output 1,200, content ''). 상한을 넉넉히 두고, 그래도 잘리면 한 번 더 넓혀 재시도한다.
-PLAN_MAX_TOKENS = 4_000
+PLAN_MAX_TOKENS = 6_000
 PLAN_RETRY_MULTIPLIER = 3
+# 파트 미완결 재시도의 상한 배수 — 같은 상한으로 다시 부르면 컷 원인일 때 또 잘린다
+# (2026-09-06 철강 런 실측 후 지시: "이런 일이 없도록"). 계획 콜 재시도와 같은 무늬.
+PART_RETRY_MULTIPLIER = 2
 MIN_CHUNKS_PER_PART = 3  # 배정 근거가 이보다 적은 파트는 병합(빈약 파트가 침범 유혹의 원천)
 _NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
 
@@ -467,7 +474,7 @@ async def generate_section_split(
             )
             response = await client.complete(request)
             # 파트 미완결(max_tokens 컷·refusal 등)은 결합본 중간에 문장 토막을 심는다
-            # — 같은 호출 1회 재시도, 그래도 미완결이면 분할 포기(None) → 단일 호출
+            # — 상한을 넓혀 1회 재시도, 그래도 미완결이면 분할 포기(None) → 단일 호출
             # 폴백. 폴백 초안의 미완결은 후보 게이트(check_complete)가 다시 본다.
             reason = incomplete_stop(response.stop_reason)
             if reason:
@@ -477,7 +484,10 @@ async def generate_section_split(
                     part=i,
                     stop_reason=reason,
                 )
-                response = await client.complete(request)
+                widened = request.model_copy(
+                    update={"max_tokens": PART_MAX_TOKENS * PART_RETRY_MULTIPLIER}
+                )
+                response = await client.complete(widened)
                 reason = incomplete_stop(response.stop_reason)
                 if reason:
                     logger.warning(

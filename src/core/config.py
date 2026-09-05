@@ -127,8 +127,41 @@ class Settings(BaseSettings):
     # 봐야 하는 보고서(기술 동향·주요국 정책 비교)가 손해였다(2026-08-11).
     research_user_country: str = ""
     research_min_sources: int = 40
+    # ── 특허 커넥터 ────────────────────────────────────────────────────
+    # 웹검색으로는 특허 '기사'만 걸리고 '데이터'는 안 걸린다(철강 4.3: 코퍼스
+    # 특허 자료 0건). 두 소스는 서로 독립이라 한쪽만 설정해도 그쪽 표는 실린다.
+    patent_connector_enabled: bool = True
+    # Google Patents Public Data를 조회할 GCP 프로젝트. 비면 BigQuery 경로 비활성.
+    patent_bigquery_project: str = ""
+    # 쿼리 1건이 스캔해도 되는 상한(GB). BigQuery는 스캔 컬럼 크기로 과금되고
+    # 무료분이 월 1 TiB다 — dry-run으로 먼저 재서 넘으면 아예 안 돌린다.
+    # 50GB면 무료분의 5%이고, CPC 기반 집계는 보통 이 훨씬 아래다.
+    patent_bigquery_max_scan_gb: float = 50.0
+    # KIPRIS Plus(공공데이터포털) 서비스키. 개발계정은 월 1,000회 무료라
+    # 연도별 건수는 totalCount만 읽어 연도당 1콜로 쓴다(kipris.MAX_CALLS_PER_RUN).
+    kipris_service_key: str = ""
+    # 리허설의 **종류** 판정으로도 자료 게이트를 다시 열지(개수 판정과 같은 예산 안).
+    # 끄면 종류 공백은 경고·게이트 표시로만 남고 흐름을 멈추지 않는다. 켜 두는 이유:
+    # 철강 4.3(특허 통계 0건)이 개수 판정만으로는 통과했다.
+    rehearsal_type_gate_enabled: bool = True
     # '추가 조사' 한 라운드의 신규 출처 목표 — 사람이 누를 때마다 이만큼씩 보충
     research_more_batch: int = 10
+    # 검색·회수에서 통째로 배제할 도메인(쉼표 구분). 어댑터가 검색·회수 양쪽에
+    # 일관 적용한다 — 개인 블로그·커뮤니티·문서 재업로드 사이트는 신뢰도 low로
+    # 라벨만 붙던 것을 애초에 안 걷게 한다(2026-09-06). 위키백과는 정의·용어의
+    # 출발점으로 실효가 있어 뺐다 — 판단은 루브릭에 맡긴다.
+    research_blocked_domains: str = (
+        "namu.wiki,blog.naver.com,cafe.naver.com,kin.naver.com,blog.daum.net,"
+        "tistory.com,brunch.co.kr,blogspot.com,wordpress.com,medium.com,"
+        "slideshare.net,scribd.com,quora.com,reddit.com,pinterest.com"
+    )
+    # 1차 자료 도메인(쉼표 구분). 절이 통계·법령 같은 1차 근거를 못 채웠을 때
+    # 여기로만 한정한 보충 라운드를 돈다 — 평상시 수집은 제한하지 않는다(폭이 죽는다).
+    research_primary_domains: str = (
+        "go.kr,re.kr,ac.kr,or.kr,gov,edu,int,kosis.kr,law.go.kr,index.go.kr,"
+        "oecd.org,iea.org,europa.eu,un.org,worldbank.org,imf.org,wto.org,irena.org,"
+        "iso.org,ieee.org,nature.com,science.org"
+    )
     # 절당 검색 근거 청크 수(리랭크 후 top-k).
     # 16→32(2026-08-08): 단일 호출 시절엔 재료 증량이 역효과였지만(top_k 곡선: 2.2배→
     # 분량 -17%), 파트마다 근거를 배타 배정하는 분할 생성에서는 비로소 소화된다 —
@@ -160,7 +193,7 @@ class Settings(BaseSettings):
     # 섹션 작성 출력 상한(토큰) — 에이전트 volume_target이 있어도 이 값으로 캡.
     # 24000 ≈ 한글 1.5~2만자 헤드룸(분량 레버와 정합 — 근거를 늘려도 캡이 막지 않게).
     # 저비용 테스트 시 .env로 하향(예: 4096)
-    write_max_tokens: int = 24000
+    write_max_tokens: int = 30000
     # Anthropic SDK 요청 타임아웃(초). SDK 내부 재시도는 0으로 고정한다 —
     # 재시도는 어댑터가 소유하며, SDK가 타임아웃된 고비용 서버도구 턴을 조용히
     # 재실행하면 과금만 배가된다(2026-07-21 스모크에서 실측).
