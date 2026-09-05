@@ -419,32 +419,121 @@ function addTableCaptions(md: string): string {
   return out.join("\n");
 }
 
+// 표 마지막 행 꼬리 "|(출처 n)" - 작성기가 규약(단독 줄) 대신 행 끝에 붙인 형태. HWPX 파서
+// (_row_tail_numbers)와 같은 규칙으로 떼어 표 밑 출처 줄로 살린다. 떼기만 하고 버리던 사이
+// 철강 4장 표 42개 중 36개가 화면·한글 파일 모두 출처 없이 나갔다(2026-09-06 실측).
+const ROW_TAIL_SOURCE_RE =
+  /\|\s*[（(]\s*(?:출처|근거|자료|참고)\s*(\d{1,3}(?:\s*,\s*\d{1,3})*)\s*[)）]\s*$/;
+// 차트 펜스의 출처 - "source: n, m" 줄이 참고문헌 범위 안이면 그것, 아니면 펜스가 품은 원본
+// 표의 (출처 n). 펜스 번호는 절 로컬 번호가 남은 채 흘러오는 일이 있어(철강 4장 34·44·61,
+// 자료는 12건) 범위로 걸러야 유령 자료명이 안 붙는다.
+const CHART_SOURCE_FIELD_RE = /^\s*source:\s*([\d,\s]+)$/;
+const ANY_SOURCE_MARK_RE = /[（(]\s*출처\s*(\d{1,3}(?:\s*,\s*\d{1,3})*)\s*[)）]/g;
+
+function parseNumberList(text: string): number[] {
+  const out: number[] = [];
+  for (const part of text.split(",")) {
+    const n = Number(part.trim());
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function sourceLine(nums: number[], citations: CitationMap): string {
+  const names = nums.map((n) => citations.get(n)?.title?.trim() || `자료 ${n}`);
+  return `출처: ${names.join("; ")}`;
+}
+
+function chartSourceNumbers(body: string[], citations: CitationMap): number[] {
+  const field = body.map((l) => CHART_SOURCE_FIELD_RE.exec(l)).find((m) => m !== null);
+  const fromField = field ? parseNumberList(field[1]).filter((n) => citations.has(n)) : [];
+  if (fromField.length > 0) return fromField;
+  const nums: number[] = [];
+  for (const line of body) {
+    for (const m of line.matchAll(ANY_SOURCE_MARK_RE)) {
+      for (const n of parseNumberList(m[1])) {
+        if (citations.has(n) && !nums.includes(n)) nums.push(n);
+      }
+    }
+  }
+  return nums;
+}
+
 // 표 바로 다음의 (출처 n) 단독 줄을 실서지 "출처: 제목"으로 바꾼다. 여기서 못 푼
 // (출처 n)은 이후 stripSourceMarks가 걷어내 우상단 배지로만 남는다.
+// 행 꼬리 출처(ROW_TAIL_SOURCE_RE)와 차트 펜스 출처도 같은 모양의 줄로 살린다.
 function resolveTableSources(md: string, citations: CitationMap): string {
   const lines = md.split("\n");
   const out: string[] = [];
   let inFence = false;
+  let chartFence = false;
+  let chartBody: string[] = [];
+  let pendingTail: number[] = [];
   let lastContent = "";
+  const pushSourceLine = (nums: number[]) => {
+    // 표에 딱 붙은 줄이면 빈 줄을 끼워 표를 닫고 나서 쓴다 - 원문은 "* 출처: …"라 목록
+    // 시작으로 표가 끊겼지만, 실서지로 푼 결과는 평문이라 빈 줄이 없으면 GFM이 그 줄을
+    // 표의 다음 행으로 먹는다(출처가 빈 칸을 달고 표 안에 들어앉았다, 2026-08-15 실측).
+    if (out.length > 0 && out[out.length - 1].trim() !== "") out.push("");
+    out.push(sourceLine(nums, citations));
+    lastContent = out[out.length - 1];
+  };
+  const flushTail = () => {
+    if (pendingTail.length === 0) return;
+    pushSourceLine(pendingTail);
+    pendingTail = [];
+  };
   for (const line of lines) {
-    if (/^\s*```/.test(line)) inFence = !inFence;
-    const m = !inFence ? TABLE_SOURCE_RE.exec(line.trim()) : null;
-    if (m && lastContent.startsWith("|")) {
-      const names = m[1]
-        .split(",")
-        .map((part) => Number(part.trim()))
-        .map((n) => citations.get(n)?.title?.trim() || `자료 ${n}`);
-      // 표에 딱 붙은 줄이면 빈 줄을 끼워 표를 닫고 나서 쓴다 - 원문은 "* 출처: …"라 목록
-      // 시작으로 표가 끊겼지만, 실서지로 푼 결과는 평문이라 빈 줄이 없으면 GFM이 그 줄을
-      // 표의 다음 행으로 먹는다(출처가 빈 칸을 달고 표 안에 들어앉았다, 2026-08-15 실측).
-      if (out.length > 0 && out[out.length - 1].trim() !== "") out.push("");
-      out.push(`출처: ${names.join("; ")}`);
-      lastContent = out[out.length - 1];
+    if (/^\s*```/.test(line)) {
+      if (!inFence) {
+        flushTail();
+        inFence = true;
+        chartFence = /^\s*```chart\b/.test(line);
+        chartBody = [];
+        out.push(line);
+        continue;
+      }
+      inFence = false;
+      out.push(line);
+      if (chartFence) {
+        const nums = chartSourceNumbers(chartBody, citations);
+        if (nums.length > 0) pushSourceLine(nums);
+        chartFence = false;
+      }
       continue;
     }
+    if (inFence) {
+      if (chartFence) chartBody.push(line);
+      out.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed.startsWith("|")) {
+      const tail = ROW_TAIL_SOURCE_RE.exec(trimmed);
+      if (tail) {
+        for (const n of parseNumberList(tail[1])) if (!pendingTail.includes(n)) pendingTail.push(n);
+        const stripped = trimmed.replace(ROW_TAIL_SOURCE_RE, "|");
+        out.push(stripped);
+        lastContent = stripped;
+        continue;
+      }
+      out.push(line);
+      lastContent = trimmed;
+      continue;
+    }
+    const m = TABLE_SOURCE_RE.exec(trimmed);
+    if (m && lastContent.startsWith("|")) {
+      // 단독 출처 줄이 있으면 그것이 정본 - 꼬리에서 건진 번호는 버린다.
+      pendingTail = [];
+      pushSourceLine(parseNumberList(m[1]));
+      continue;
+    }
+    // 표가 끝났는데(다음 본문 줄) 단독 출처 줄이 안 왔으면 꼬리 번호로 출처 줄을 세운다.
+    if (trimmed !== "") flushTail();
     out.push(line);
-    if (line.trim() !== "") lastContent = line.trim();
+    if (trimmed !== "") lastContent = trimmed;
   }
+  flushTail();
   return out.join("\n");
 }
 
