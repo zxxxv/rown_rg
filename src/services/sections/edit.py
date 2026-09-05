@@ -25,6 +25,11 @@ from src.services.generation.split_writer import generate_section_split, plan_pa
 from src.services.generation.term_rules import format_term_injection
 from src.services.generation.writer_context import build_writer_context, scale_for_evidence
 from src.services.ledger import format_injection
+from src.services.qa.heading_check import (
+    fix_heading_numbers,
+    normalize_marker_spacing,
+    strip_title_reprint,
+)
 from src.services.retrieval.section import SectionRetriever
 
 logger = structlog.get_logger(__name__)
@@ -114,7 +119,7 @@ async def regenerate_section(
             plan_hint=plan_hint,
         )
         if split is not None:
-            return _scrubbed(split.model_copy(update={"volume_scaled": volume_scaled}))
+            return _scrubbed(split.model_copy(update={"volume_scaled": volume_scaled}), section)
         # 분할이 무너져 단일 호출로 간다 - 절이 짧아지고 인용이 준다. 흔적을 남긴다.
         fell_back = True
     else:
@@ -131,12 +136,17 @@ async def regenerate_section(
         project_id=project_id,
     )
     return _scrubbed(
-        drafts[0].model_copy(update={"split_fallback": fell_back, "volume_scaled": volume_scaled})
+        drafts[0].model_copy(update={"split_fallback": fell_back, "volume_scaled": volume_scaled}),
+        section,
     )
 
 
-def _scrubbed(draft: SectionDraft) -> SectionDraft:
-    """재작성 산출에도 조립과 같은 결정적 세정을 건다(2026-08-31).
+def _scrubbed(draft: SectionDraft, section: SectionPlan) -> SectionDraft:
+    """재작성 산출에도 작성 루프·조립과 같은 결정적 정규화·세정을 건다(2026-08-31).
+
+    제목 재출력 걷어내기·하위 헤딩 결번 수리·마커 표기(write_loop._normalize와 동일)는
+    재작성만 빠져 있었다 — 재작성한 절마다 "## 1.2 비전체계도"가 본문 첫 줄에 남고
+    조립이 제목을 한 번 더 달았다(2026-09-06 철강 재작성 6절 전부 실측).
 
     재작성 경로는 assemble을 안 지나므로 작성 잔재가 세정 없이 본문에 실렸다 —
     철강 4.3 재작성 실측: "(출처 56 대신 출처 106)" 교체 메모·"(출처 114 제외 …)"
@@ -144,10 +154,15 @@ def _scrubbed(draft: SectionDraft) -> SectionDraft:
     """
     from src.services.sections.scrub import scrub_leftovers
 
-    cleaned, notes = scrub_leftovers(draft.content or "")
-    if not notes:
+    original = draft.content or ""
+    content = strip_title_reprint(original, section.title)
+    content = fix_heading_numbers(content, section.chapter_number, section.section_number)
+    content = normalize_marker_spacing(content)
+    cleaned, notes = scrub_leftovers(content)
+    if cleaned == original:
         return draft
-    logger.info("rewrite.scrubbed", section_id=str(draft.section_id), notes=notes)
+    if notes:
+        logger.info("rewrite.scrubbed", section_id=str(draft.section_id), notes=notes)
     return draft.model_copy(update={"content": cleaned})
 
 

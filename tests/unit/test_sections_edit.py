@@ -62,3 +62,27 @@ class TestInstructionInSearch:
             section=_plan(), retrieve=fake_retrieve, instruction="  ", model="test-model"
         )
         assert captured["search_direction"] == "국내외 정책 비교"
+
+
+class TestRewriteNormalization:
+    """2026-09-06 철강 재작성 6절 실측: 재작성 경로는 write_loop._normalize를 안 지나
+    "## 1.2 비전체계도"가 본문 첫 줄에 남고 조립이 제목을 한 번 더 달았다."""
+
+    def _draft(self, content: str) -> SectionDraft:
+        plan = _plan()
+        return SectionDraft(
+            section_id=plan.section_id, content=content, pool_chunk_ids=[], cited_chunk_ids=[]
+        )
+
+    def test_title_reprint_is_stripped_and_markers_normalized(self):
+        plan = _plan()
+        head = f"## {plan.chapter_number}.{plan.section_number} {plan.title}"
+        draft = self._draft(head + "\n\n□ 본문 ( 출처  3)\n")
+        out = edit._scrubbed(draft, plan)
+        assert not out.content.lstrip().startswith("#")
+        assert "(출처 3)" in out.content
+
+    def test_clean_draft_is_returned_as_is(self):
+        plan = _plan()
+        draft = self._draft("□ 본문 (출처 3)\n")
+        assert edit._scrubbed(draft, plan) is draft
