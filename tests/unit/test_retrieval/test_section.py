@@ -211,3 +211,95 @@ class TestRerankerPath:
             topic="목적: " + "글로벌 탄소규제 동향과 국내 기업 대응 수준 진단 " * 10,
         )
         assert len(reranker.calls[0][0]) <= 240
+
+
+class _KeywordReranker:
+    """질의에 든 키워드가 본문에 있으면 높은 점수 — 앵커에 따라 답이 갈리는 리랭커."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def score_pairs(self, query: str, passages: list[str]) -> list[float]:
+        self.calls.append(query)
+        out: list[float] = []
+        for p in passages:
+            hit = any(tok in p for tok in query.split() if len(tok) >= 2)
+            out.append(0.9 if hit else 0.0)
+        return out
+
+
+class _PerQuerySearchClient:
+    """질의마다 다른 후보를 돌려주는 검색기 — 브리프 질의만 찾아오는 청크를 만든다."""
+
+    def __init__(self, by_query: dict[str, list[SearchHit]], default: list[SearchHit]) -> None:
+        self._by_query = by_query
+        self._default = default
+
+    async def search(
+        self, query: str, project_id: UUID, track: Track = "content", top_k: int = 50
+    ) -> list[SearchHit]:
+        for key, hits in self._by_query.items():
+            if key in query:
+                return hits
+        return self._default
+
+
+class TestRerankByQuery:
+    """2026-09-06 철강 4장 실측의 재현 — 절 앵커 하나로 재채점하면 브리프 질의가
+    찾아온 사실 청크가 팩에서 사라지고, 질의별 재채점이면 살아남는다."""
+
+    def _setup(self):
+        title_hits = [_hit(f"문제 정의 심사 문구 {i}") for i in range(4)]
+        trq = _hit("EU 철강 TRQ 국별쿼터 한국 207만톤 확보")
+        section = SectionPlan(
+            chapter_number=1,
+            section_number=1,
+            title="문제 정의",
+            search_queries=["EU 철강 TRQ 국별쿼터"],
+        )
+        client = _PerQuerySearchClient({"TRQ": [trq, *title_hits[:2]]}, title_hits)
+        return section, client, trq
+
+    async def test_brief_query_chunk_survives_per_query_rerank(self):
+        section, client, trq = self._setup()
+        reranker = _KeywordReranker()
+        chunks = await retrieve_for_section(
+            section,
+            client=client,
+            project_id=uuid4(),
+            top_k=5,
+            reranker=reranker,  # type: ignore[arg-type]
+            fetch_k=5,
+        )
+        assert trq.chunk_id in {c.chunk_id for c in chunks}
+        # 브리프 질의 목록은 그 질의 문장으로 재채점된다(절 앵커가 아니라).
+        assert any("TRQ" in q for q in reranker.calls)
+
+    async def test_single_anchor_drops_it(self, monkeypatch):
+        """대조군 — 종전 방식(절 앵커 하나)에서는 같은 청크가 바닥값 아래로 떨어진다."""
+        from src.services.retrieval import section as mod
+
+        monkeypatch.setattr(mod, "RERANK_PER_QUERY", False)
+        section, client, trq = self._setup()
+        chunks = await retrieve_for_section(
+            section,
+            client=client,
+            project_id=uuid4(),
+            top_k=5,
+            reranker=_KeywordReranker(),  # type: ignore[arg-type]
+            fetch_k=5,
+        )
+        assert trq.chunk_id not in {c.chunk_id for c in chunks}
+
+    async def test_results_are_presented_by_score_and_capped(self):
+        section, client, _ = self._setup()
+        chunks = await retrieve_for_section(
+            section,
+            client=client,
+            project_id=uuid4(),
+            top_k=3,
+            reranker=_KeywordReranker(),  # type: ignore[arg-type]
+            fetch_k=5,
+        )
+        assert len(chunks) <= 3
+        assert [c.score for c in chunks] == sorted((c.score for c in chunks), reverse=True)

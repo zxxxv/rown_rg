@@ -37,9 +37,15 @@ DEFAULT_FETCH_K = 30
 # 6 → 8(2026-08-29 전수 조사): 핵심 포인트 2 + 브리프 3이면 기본 질의까지 6이 차서
 # 에이전트 질의 2건이 **항상** 잘려 있었다 — 질의 분화의 실측 이득(절쌍 자카드 -31%)이
 # 그런 절에서 통째로 죽는 자리다. 8이면 표준 구성(1+2+3+2)이 정확히 들어간다.
-MAX_SECTION_QUERIES = 8
+# 8 → 12(2026-09-06 철강 4장 실측): 핵심 포인트 상한을 6으로 올리면 표준 구성이
+# 1+6+3+2=12다. 12에서도 축 질의는 별도로 더해진다(아래 section_query_set).
+MAX_SECTION_QUERIES = 12
 # 절 하나에서 질의로 승격할 핵심 포인트 수. 앞쪽이 사용자가 중요하게 적은 순서다.
-MAX_KEYPOINT_QUERIES = 2
+# 2 → 6(2026-09-06): 철강 4.1.1은 핵심 포인트가 10개였고 저자가 그 안에 2026년 규제
+# 수치(TRQ 207.3만톤·CBAM 인증서 75.36유로·NDC 53~61%)를 항목별로 적어 두었는데, 2개만
+# 질의가 되어 나머지 8개 항목의 소재는 검색 자체가 없었다. 브리프 질의(절당 3)가 그
+# 공백을 메우리라 기대했지만 브리프는 항목 전체를 못 덮는다(77건 중 48건 미이행 실측).
+MAX_KEYPOINT_QUERIES = 6
 # 에이전트 1종이 기여할 질의 수. 다관점 절에서 한 관점이 질의를 독식하지 않게 한다.
 MAX_QUERIES_PER_ANALYST = 2
 # 핵심 포인트에서 질의로 실을 길이 — 병적인 입력만 막는 안전망이다(BGE-M3 입력
@@ -303,6 +309,69 @@ def interleave_by_query(ranked_lists: list[list[SearchHit]], limit: int) -> list
     return picked
 
 
+# 질의별 재채점 — 되돌리기·통제 실험용 스위치(False면 종전처럼 절 앵커 하나로 재채점).
+RERANK_PER_QUERY = True
+
+
+async def _rerank_by_query(
+    reranker: RerankerClient,
+    anchored_lists: list[tuple[str, list[SearchHit]]],
+    top_k: int,
+) -> list[SearchHit]:
+    """질의마다 **그 질의를 앵커로** 재채점한 뒤 질의별 쿼터를 지켜 합친다.
+
+    한 절의 후보를 절 제목·방향 하나로 재채점하면, 코퍼스에 절 제목과 같은 어휘로 쓰인
+    문서(예타 보고서·심사 양식)가 있을 때 그 문서의 문구 조각이 상위를 독식하고 질의
+    하나가 찾아온 실제 사실 청크는 바닥값 아래로 떨어진다. 2026-09-06 철강 4장 실측:
+    브리프 질의 "EU 철강 TRQ 2026 국별쿼터"의 하이브리드 2위였던 TRQ 기사가 절 앵커
+    재채점 뒤 8절 팩 어디에도 0개, 예타 PDF "문제/이슈 도출의 적절성"이 0.86으로 1위.
+    같은 후보를 질의 자체로 재채점하면 TRQ 기사 1위 0.575·NDC 기사 1위 0.995·CBAM 기사
+    1위 0.762. 라운드로빈 병합이 지켜 준 질의별 쿼터가 재채점 한 번에 무너지던 자리다.
+
+    절차: 목록마다 rerank_hits(그 질의, 캡=목록 길이 — 바닥값·출처 상한은 그대로) →
+    라운드로빈 병합(질의별 쿼터 보존, 중복은 높은 점수) → 출처별 상한을 걸어 top_k 선택
+    → 점수순 제시(근거 번호가 점수순이라야 프롬프트 앞쪽에 강한 근거가 온다).
+    """
+    from src.core.config import settings
+    from src.services.retrieval._reranking import rerank_hits
+
+    kept_lists: list[list[SearchHit]] = []
+    for anchor, hits in anchored_lists:
+        if not hits:
+            continue
+        kept_lists.append(await rerank_hits(reranker, anchor, hits, top_k=len(hits)))
+    if not kept_lists:
+        return []
+    merged = interleave_by_query(kept_lists, sum(len(k) for k in kept_lists))
+    if settings.mmr_enabled:
+        from src.services.retrieval._reranking import _mmr
+
+        return _mmr(sorted(merged, key=lambda h: h.score, reverse=True), top_k)
+    # 출처별 상한(_reranking._cap_per_source와 같은 규칙) — 선택은 쿼터 순서로, 제시는 점수순.
+    per_source = max(3, int(top_k * settings.retrieval_source_cap_ratio))
+    picked: list[SearchHit] = []
+    deferred: list[SearchHit] = []
+    used: dict[UUID, int] = {}
+    for hit in merged:
+        if len(picked) >= top_k:
+            break
+        if used.get(hit.source_id, 0) >= per_source:
+            deferred.append(hit)
+            continue
+        picked.append(hit)
+        used[hit.source_id] = used.get(hit.source_id, 0) + 1
+    if len(picked) < top_k:
+        picked.extend(deferred[: top_k - len(picked)])
+    result = sorted(picked, key=lambda h: h.score, reverse=True)
+    logger.info(
+        "retrieval.rerank_by_query",
+        n_queries=len(kept_lists),
+        n_candidates=len(merged),
+        n_returned=len(result),
+    )
+    return result
+
+
 def _topic_anchor(topic: str | None) -> str:
     """주제문에서 앵커로 쓸 앞머리만. 줄바꿈은 공백으로 눕힌다."""
     text = " ".join((topic or "").split())
@@ -370,8 +439,11 @@ async def retrieve_for_section(
     query = queries[0]
     anchored = _rerank_query(section, topic)
     width = max(fetch_k, top_k) if reranker is not None else top_k
+    # 질의별 1차 결과 — 질의별 재채점(_rerank_by_query)이 각 목록을 그 질의로 다시 본다.
+    per_query: list[tuple[str, list[SearchHit]]] = []
     if len(queries) == 1:
         hits = await client.search(query, project_id, track, width)
+        per_query = [(anchored, hits)]
     else:
         # 질의별로 같은 폭을 받아 라운드로빈으로 걷어 width까지 채운다 — 리랭커가 보는
         # 후보 수는 그대로고(비용 불변), 그 안의 관점 다양성만 올라간다.
@@ -379,7 +451,14 @@ async def retrieve_for_section(
             *(client.search(q, project_id, track, width) for q in queries),
             return_exceptions=True,
         )
-        ranked = [r for r in results if isinstance(r, list)]
+        ranked: list[list[SearchHit]] = []
+        for i, (q, r) in enumerate(zip(queries, results, strict=True)):
+            if not isinstance(r, list):
+                continue
+            ranked.append(r)
+            # 기본 질의(제목)만 절 앵커로 재채점한다 — 주제 표류를 거르는 역할은 그 질의의
+            # 몫이고, 핵심 포인트·브리프·에이전트 질의는 질의 문장 자체가 앵커다.
+            per_query.append((anchored if i == 0 else q, r))
         failed = len(results) - len(ranked)
         if failed:
             # 보조 질의 하나가 죽었다고 절 검색을 통째로 버리지 않는다.
@@ -392,6 +471,7 @@ async def retrieve_for_section(
             section=section.prompt_label(),
         )
     if translate is not None:
+        before = {h.chunk_id for h in hits}
         hits = await _merged_with_translation(
             hits,
             translate,
@@ -403,11 +483,17 @@ async def retrieve_for_section(
             track=track,
             width=width,
         )
+        translated_extra = [h for h in hits if h.chunk_id not in before]
+        if translated_extra:
+            per_query.append((anchored, translated_extra))
     if reranker is not None:
-        # lazy import: _reranking → reranker_client 체인의 무거운 의존을 사용 시점으로 미룬다.
-        from src.services.retrieval._reranking import rerank_hits
+        if RERANK_PER_QUERY and len(per_query) > 1:
+            hits = await _rerank_by_query(reranker, per_query, top_k)
+        else:
+            # lazy import: _reranking → reranker_client 체인의 무거운 의존을 사용 시점으로 미룬다.
+            from src.services.retrieval._reranking import rerank_hits
 
-        hits = await rerank_hits(reranker, anchored, hits, top_k=top_k)
+            hits = await rerank_hits(reranker, anchored, hits, top_k=top_k)
     else:
         hits = hits[:top_k]
     chunks = [hit_to_chunk(h) for h in hits]
