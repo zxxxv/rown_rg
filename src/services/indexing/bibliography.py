@@ -20,6 +20,17 @@ _ISSUE_RE = re.compile(r"(?:19|20)\d{2}년\s*제?\s*\d{1,3}\s*호")
 # 기관명으로만 이루어진 줄 — 안전한 접미사 화이트리스트.
 _PUBLISHER_SUFFIX = "연구원|연구소|협회|공단|공사|진흥원|재단|학회|중앙회|위원회|연구센터"
 _PUBLISHER_LINE_RE = re.compile(rf"^[가-힣A-Za-z·()\s]{{1,26}}(?:{_PUBLISHER_SUFFIX})$")
+# 정부 부처·중앙행정기관·주요 공공기관의 정식 명칭이 줄 전체인 경우 — 접미사 화이트리스트
+# (부·처·청 제외)로는 "산업통상자원부"·"특허청" 같은 정부 문서의 발행기관을 못 받았다
+# (2026-09-06 철강 실측: 업로드 30건 중 발행기관 0건). 정확한 이름 목록이라 산문과 안 겹친다.
+_MINISTRY_LINE_RE = re.compile(
+    r"^\(?(?:산업통상자원부|산업통상부|기획재정부|재정경제부|과학기술정보통신부|환경부|기후에너지환경부"
+    r"|중소벤처기업부|국토교통부|해양수산부|고용노동부|보건복지부|교육부|외교부|국방부|행정안전부"
+    r"|농림축산식품부|문화체육관광부|여성가족부|성평등가족부|통일부|법무부|국무조정실|국무총리실"
+    r"|공정거래위원회|금융위원회|국가과학기술자문회의|방위사업청|특허청|통계청|관세청|조달청|산림청"
+    r"|한국산업기술기획평가원|한국에너지기술평가원|한국연구재단|한국개발연구원|산업연구원"
+    r"|한국무역협회|한국철강협회|한국은행|국회예산정책처|국회입법조사처|한국과학기술기획평가원)\)?$"
+)
 _PUBLISHER_LABEL_RE = re.compile(r"(?:발행처|발행기관)\**\s*[:：]?\s*([가-힣A-Za-z·() \t]{2,30})")
 # 마크다운 장식 걷기 — 표제 추출과 같은 이유(머리 기호가 줄 판정을 흐린다).
 _MD_NOISE_RE = re.compile(r"^[#>*\-\s]+|[*_`]+")
@@ -56,8 +67,8 @@ def extract_bibliography(markdown: str) -> dict[str, str]:
             break
         for raw in segment.splitlines()[:_HEAD_LINES]:
             line = _MD_NOISE_RE.sub("", raw).strip()
-            if _PUBLISHER_LINE_RE.match(line):
-                out["publisher"] = line
+            if _PUBLISHER_LINE_RE.match(line) or _MINISTRY_LINE_RE.match(line):
+                out["publisher"] = line.strip("()")
                 break
     return out
 
