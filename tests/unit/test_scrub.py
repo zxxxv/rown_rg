@@ -204,3 +204,28 @@ class TestPickMemo:
 
         text = "요구됨(출처 13, 17 중 출처 13 적용)"
         assert any(p.search(text) for p, _ in LEFTOVER_DETECT_PATTERNS)
+
+
+class TestMarkerMemos2026_09_06b:
+    """4장 1.4·1.6 재작성 실측: 마커 안 설명 메모와 낙오 번호가 HWPX 본문에 그대로."""
+
+    def test_replace_memo_with_tail_keeps_target_number(self):
+        from src.services.sections.scrub import scrub_leftovers
+
+        text = "- 제안됨(출처 39 대신 출처 35 기준의 추격그룹 진단과 함께 사업구성에 반영)\n"
+        cleaned, notes = scrub_leftovers(text)
+        assert cleaned == "- 제안됨(출처 35)\n"
+        assert any("교체 메모" in n for n in notes)
+
+    def test_explain_memo_and_stray_local_number(self):
+        from src.services.sections.scrub import scrub_leftovers
+
+        text = "ㅇ 필요(출처 5의 지적 대상 사업 기획 사례는 전략과제 단위로 구성됨) (11)\n"
+        cleaned, _ = scrub_leftovers(text)
+        assert cleaned == "ㅇ 필요(출처 5)\n"
+
+    def test_plain_markers_untouched(self):
+        from src.services.sections.scrub import scrub_leftovers
+
+        text = "ㅇ 문장(출처 12, 18)\n- 다음(출처 3)\n"
+        assert scrub_leftovers(text)[0] == text
