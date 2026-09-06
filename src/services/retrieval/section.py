@@ -17,6 +17,7 @@ import structlog
 from src.core.outline import direction_axes
 from src.core.types import RetrievedChunk, SectionPlan
 from src.services.retrieval.base import SearchClient, SearchHit, Track
+from src.services.retrieval.fact_queries import fact_queries
 
 if TYPE_CHECKING:
     from src.clients.reranker_client import RerankerClient
@@ -242,6 +243,12 @@ def section_query_set(
         q = _keypoint_query(title, point)
         if q:
             queries.append(q)
+    # 사실 질의 — 핵심 포인트의 "수치+단위+앞뒤 낱말"을 짧은 질의로. 핵심 포인트 질의는
+    # 300자 문단을 통째로 던져 dense 벡터가 흐려지고, 그 안의 "고로 7기"·"75.36유로"
+    # 같은 사실은 검색에서 사라졌다(2026-09-06 철강 4장 실측). 절 제목을 안 붙이는
+    # 이유는 사실 질의가 이미 구체적이라 제목이 오히려 희석하기 때문이다.
+    fact_qs = fact_queries(list(section.key_points))
+    queries.extend(fact_qs)
     # 작성 방향의 열거 축("사회·기술·경제·환경·정치 분석") — 축마다 독립 질의로 승격.
     # 2026-08-29 철강 실사고: 방향은 작성 프롬프트로만 가고 검색엔 안 실려, 5개 축을
     # 선언한 절(2.1 STEEP)의 사회·경제·정치 소재가 **수집 단계에서** 통째로 빠졌다.
@@ -266,7 +273,7 @@ def section_query_set(
             unique.append(key)
     # 축 질의만큼 상한을 늘린다 — 고정 6에 축을 욱여넣으면 브리프·에이전트 질의가
     # 밀려난다(2026-08-29 실측: 에이전트 질의 2건이 상한에 잘려 있었다).
-    return unique[: MAX_SECTION_QUERIES + len(axis_queries)]
+    return unique[: MAX_SECTION_QUERIES + len(axis_queries) + len(fact_qs)]
 
 
 def interleave_by_query(ranked_lists: list[list[SearchHit]], limit: int) -> list[SearchHit]:
