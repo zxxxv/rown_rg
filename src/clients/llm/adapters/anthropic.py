@@ -277,10 +277,25 @@ class AnthropicAdapter(BaseLLMAdapter):
         anth_messages: list[dict[str, Any]] = [
             {"role": m.role, "content": m.content} for m in request.messages if m.role != "system"
         ]
+        # 다중 브레이크포인트 — 누적 전문 스택처럼 경계가 두 곳 필요한 호출
+        # (스택 끝=절 간 증분 쓰기, 절 프롬프트 끝=파트 간 읽기). 상한 3: system의
+        # _cacheable_system 몫 1개와 합쳐 provider 한도 4를 지킨다.
+        if request.cache_boundaries:
+            for bidx in request.cache_boundaries[:3]:
+                if 0 <= bidx < len(anth_messages):
+                    marked = anth_messages[bidx]
+                    if isinstance(marked["content"], str):
+                        marked["content"] = [
+                            {
+                                "type": "text",
+                                "text": marked["content"],
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                        ]
         # 공유 프리픽스 브레이크포인트 — 분할 생성처럼 [프리픽스, 가변 tail] 메시지로
         # 나눠 보내는 호출은 프리픽스 경계에 캐시를 찍어 2번째 호출부터 0.1배로 읽는다.
         # 최소 캐시 길이(Sonnet 1,024·Haiku 4,096토큰) 미만이면 API가 조용히 무시.
-        if request.cache_prefix_messages > 0 and anth_messages:
+        elif request.cache_prefix_messages > 0 and anth_messages:
             idx = min(request.cache_prefix_messages, len(anth_messages)) - 1
             boundary = anth_messages[idx]
             if isinstance(boundary["content"], str):

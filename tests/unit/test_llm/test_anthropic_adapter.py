@@ -155,6 +155,43 @@ class TestCallProviderCaching:
         assert sent[1]["content"] == "파트 지시"
 
     @pytest.mark.asyncio
+    async def test_cache_boundaries_mark_multiple(self, tmp_path: Path) -> None:
+        """누적 전문 계약: [스택…, 프리픽스, tail] + cache_boundaries=[스택 끝, 프리픽스]면
+        두 곳에 브레이크포인트가 찍히고(절 간 증분 + 파트 간 읽기) tail은 그대로다."""
+        adapter = _make_adapter(tmp_path)
+        fake = _FakeClient(
+            [
+                SimpleNamespace(
+                    content=[_text_block("파트")],
+                    usage=_usage(),
+                    model="claude-opus-5",
+                    stop_reason="end_turn",
+                )
+            ]
+        )
+        adapter._client = fake
+
+        request = CompletionRequest(
+            messages=[
+                Message(role="user", content="누적 인트로"),
+                Message(role="user", content="[앞 절 1.1 전문]"),
+                Message(role="user", content="절 프리픽스(근거)"),
+                Message(role="user", content="파트 지시"),
+            ],
+            model="claude-opus-5",
+            cache_boundaries=[1, 2],
+        )
+        await adapter._call_provider(request)
+
+        sent = fake.messages.calls[0]["messages"]
+        assert sent[0]["content"] == "누적 인트로"
+        for idx, text in ((1, "[앞 절 1.1 전문]"), (2, "절 프리픽스(근거)")):
+            assert sent[idx]["content"] == [
+                {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
+            ]
+        assert sent[3]["content"] == "파트 지시"
+
+    @pytest.mark.asyncio
     async def test_no_system_no_block(self, tmp_path: Path) -> None:
         adapter = _make_adapter(tmp_path)
         fake = _FakeClient(
@@ -203,8 +240,15 @@ class TestCassetteHashStability:
             messages=[Message(role="user", content="질문")], model="claude-opus-5"
         )
         # 필드 도입 이전과 동일한 직렬화(=effort 키 자체가 없던 시절)를 재현
+        # (cache_boundaries도 같은 계열 — 캐싱 힌트 필드는 해시에 끼지 않는다)
         legacy_payload = base.model_dump_json(
-            exclude={"cache_key", "web_search", "cache_prefix_messages", "effort"}
+            exclude={
+                "cache_key",
+                "web_search",
+                "cache_prefix_messages",
+                "cache_boundaries",
+                "effort",
+            }
         )
         legacy_hash = hashlib.sha256(legacy_payload.encode("utf-8")).hexdigest()
         assert compute_input_hash(base) == legacy_hash

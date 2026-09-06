@@ -371,10 +371,15 @@ async def generate_section_split(
     project_id: UUID | None = None,
     embedder: EmbeddingClient | None = None,
     plan_hint: str = "",
+    prior_stack: Sequence[Message] = (),
 ) -> SectionDraft | None:
     """절 1개를 파트로 분할 생성해 결합한 SectionDraft를 돌려준다. 실패 시 None(폴백 신호).
 
     plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 소주제 계획이 이를 따른다.
+
+    prior_stack: 누적 전문 스택(실험 E, generation/cumulative.py) — 파트 메시지 앞에
+    그대로 실린다. 계획 콜에는 안 싣는다: 계획 콜은 system이 달라 캐시 프리픽스를
+    공유하지 못해, 실으면 같은 스택의 캐시 쓰기를 두 벌 낸다.
 
     파트 호출은 순차다 — 부정 목록이 앞 파트에 의존하고, 프롬프트 캐시도 첫 응답
     이후에야 읽을 수 있다(병렬이면 캐시 미적중). 결합본의 [n]은 전체 근거 풀 번호
@@ -462,6 +467,7 @@ async def generate_section_split(
             )
             request = CompletionRequest(
                 messages=[
+                    *prior_stack,
                     Message(role="user", content=prefix),
                     Message(role="user", content=tail),
                 ],
@@ -469,7 +475,13 @@ async def generate_section_split(
                 system=context.system,
                 temperature=base_temperature,
                 max_tokens=PART_MAX_TOKENS,
-                cache_prefix_messages=1,  # 프리픽스 공유 — 파트 2+부터 캐시 읽기
+                # 스택이 있으면 경계 2개: 스택 끝(다음 절이 증분으로 잇는 지점)과
+                # 절 프리픽스 끝(파트 2+가 전부를 캐시로 읽는 지점).
+                **(
+                    {"cache_boundaries": [len(prior_stack) - 1, len(prior_stack)]}
+                    if prior_stack
+                    else {"cache_prefix_messages": 1}  # 프리픽스 공유 — 파트 2+부터 캐시 읽기
+                ),
                 effort=write_effort(model, synthesis=bool(section.builds_on)),
             )
             response = await client.complete(request)

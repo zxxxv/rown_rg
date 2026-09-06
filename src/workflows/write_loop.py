@@ -16,7 +16,7 @@ from uuid import UUID
 
 import structlog
 
-from src.clients.llm.base import LLMClient
+from src.clients.llm.base import LLMClient, Message
 from src.clients.llm.exceptions import LLMClientError
 from src.core.builds_on import batches as builds_on_batches
 from src.core.builds_on import parse_ref
@@ -37,6 +37,7 @@ from src.services.generation.candidates import (
     DEFAULT_MODEL,
     generate_section_candidates,
 )
+from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
 from src.services.generation.split_writer import (
     generate_section_split,
@@ -173,6 +174,13 @@ async def run_write_loop(
     # 서사 사슬(실험 C) — 장 번호 → 완료된 절들의 수치 금지 요약. 증분 재개 시
     # 완성 절의 몫은 meta["chain_summary"]에서 복원된다(사실 대장과 같은 패턴).
     chain_mode = str(settings.write_narrative_chain or "off")
+
+    # 누적 전문(실험 E) — 절 라벨 → 이 실행에서 완성된 절의 본문(차트 변환 전).
+    # 켜지면 스케줄이 전면 순차가 되고, 각 절이 앞 절 전문을 캐시 스택으로 받는다.
+    # 증분 재개로 건너뛴 완성 절의 본문은 이 라운드 메모리에 없다 — 그 절은 스택에서
+    # 빠지고 경고만 남긴다(실험 경로 한정 수용).
+    cumulative_on = bool(settings.write_cumulative_context)
+    completed_full: dict[str, str] = {}
     chain_by_chapter: dict[int, list[dict]] = {}
     if chain_mode != "off":
         for kept in (state.section_meta or {}).values():
@@ -314,6 +322,37 @@ async def run_write_loop(
         }
         ctx = scaled
 
+        prior_msgs: list[Message] = []
+        if cumulative_on:
+            # 앞 절 전문 스택(실험 E) — 문서 순서의 앞 절만, 완성된 것만. 스케줄이
+            # 전면 순차라 정상 경로에선 전부 있고, 빠졌다면 실패 절이거나 증분 재개로
+            # 이 라운드에 본문이 없는 절이다(경고로 남겨 채점이 대조한다).
+            priors: list[tuple[str, str]] = []
+            missing: list[str] = []
+            for prev in state.section_plan:
+                if prev.section_id == section.section_id:
+                    break
+                prev_label = f"{prev.chapter_number}.{prev.section_number}"
+                text = completed_full.get(prev_label)
+                if text:
+                    priors.append((prev_label, text))
+                else:
+                    missing.append(prev_label)
+            prior_msgs, n_stacked = build_prior_stack(
+                priors, max_chars=settings.write_cumulative_max_chars
+            )
+            section_meta[section.section_id]["cumulative_stacked"] = n_stacked
+            if n_stacked < len(priors):
+                section_meta[section.section_id]["cumulative_truncated"] = True
+            if missing:
+                section_meta[section.section_id]["cumulative_missing"] = missing
+                logger.warning(
+                    "write_loop.cumulative_missing",
+                    project_id=str(pid),
+                    section=f"{section.chapter_number}.{section.section_number}",
+                    missing=missing,
+                )
+
         async def _generate(base_temperature: float = 0.7) -> list[SectionDraft]:
             # volume_target이 단일 호출 출력 한계(4~8천자 실측)를 넘으면 분할 생성.
             # 분할 실패(계획·배정 무너짐, 풀 빈약)는 비치명 — 단일 호출로 폴백한다.
@@ -334,6 +373,7 @@ async def run_write_loop(
                     # 설계 검토에서 본 구성안대로 파트를 나눈다 — 안 넘기면 파트 계획이
                     # 근거 미리보기만 보고 따로 정해 검토 화면과 결과가 어긋난다.
                     plan_hint=design_writing_plan(state, section),
+                    prior_stack=prior_msgs,
                 )
                 if split_draft is not None:
                     return [split_draft]
@@ -351,6 +391,7 @@ async def run_write_loop(
                 base_temperature=base_temperature,
                 user_id=state.user_id,
                 project_id=state.project_id,
+                prior_stack=prior_msgs,
             )
             return [d.model_copy(update={"split_fallback": fell_back}) for d in drafts]
 
@@ -453,6 +494,9 @@ async def run_write_loop(
             section_meta[section.section_id]["ledger_entries"] = entries
             if entries:
                 ledger_by_label[label_ref] = entries
+            if cumulative_on:
+                # 누적 전문 적립 — 차트 변환 전 원문(표 셀 값이 그대로 보이는 판).
+                completed_full[label_ref] = cset.survivors[0].draft.content
             if chain_mode != "off":
                 # 서사 사슬 적립 — 다음 절이 이 요약을 받는다. 실패는 None(사슬에서
                 # 이 절만 빠진 채 진행 — 요약이 작성을 막으면 안 된다).
@@ -556,8 +600,11 @@ async def run_write_loop(
     # builds_on 위상 정렬 — 레벨 0 배치가 전부 끝나야 레벨 1이 시작한다(의존 절이
     # 앞 절의 사실 대장을 받으려면 그 절이 완료·적립돼 있어야 한다). 의존이 하나도
     # 없으면 배치 1개 = 종전 평면 병렬 그대로다(코드 분기 없음, 조사분석 실측 0/0/0).
+    # 누적 전문(실험 E)은 스케줄만 전면 순차(full)로 빌린다 — 요약·사슬 주입은
+    # chain_mode 소관 그대로다(off면 요약 콜 없음).
+    sched_mode = "full" if cumulative_on else chain_mode
     results_by_id: dict[UUID, SectionCandidateSet] = {}
-    if chain_mode != "off":
+    if sched_mode != "off":
         # 서사 사슬 스케줄러 — 절마다 의존(사슬 선행 절 + builds_on 대상)이 끝나기를
         # 기다렸다가 세마포어에 들어간다(대기 중엔 슬롯을 안 잡는다). 의존 간선은 전부
         # 문서 순서상 뒤→앞이라 순환이 구조적으로 불가능하다(앞을 가리키는 참조만 대기,
@@ -573,7 +620,7 @@ async def run_write_loop(
         def _deps_of(s: SectionPlan) -> list[UUID]:
             deps: set[UUID] = set()
             i = idx_by_id[s.section_id]
-            if chain_mode == "full":
+            if sched_mode == "full":
                 if i > 0:
                     deps.add(order[i - 1].section_id)
             else:

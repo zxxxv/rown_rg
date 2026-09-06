@@ -691,6 +691,88 @@ class TestNarrativeChain:
         assert all(cs.survivors for cs in result.section_candidates)
 
 
+# ---------- 누적 전문 전달 (실험 E: 전면 순차 + 앞 절 전문 스택) ----------
+
+
+class TestCumulativeContext:
+    def _chunk(self) -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=uuid4(), source_id=uuid4(), content="근거 본문 " * 60, score=0.9
+        )
+
+    def _plan(self) -> list[SectionPlan]:
+        return [
+            SectionPlan(chapter_number=1, section_number=1, title="현황"),
+            SectionPlan(chapter_number=1, section_number=2, title="과제"),
+            SectionPlan(chapter_number=2, section_number=1, title="제도개요"),
+        ]
+
+    async def _run(self, monkeypatch, **overrides):
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        for key, value in overrides.items():
+            monkeypatch.setattr(settings, key, value)
+        summarized = []
+
+        async def spy(**kw):
+            summarized.append(kw)
+            return None
+
+        monkeypatch.setattr("src.workflows.write_loop.summarize_section", spy)
+        plan = self._plan()
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient("본문 서술이 길게 이어집니다. " * 30)
+        result = await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        return plan, stub, result, summarized
+
+    async def test_stacks_prior_full_text_in_order(self, monkeypatch):
+        """전면 순차로 돌고, 각 절이 앞 절 '전문'을 라벨 달린 메시지로 받는다."""
+        plan, stub, result, summarized = await self._run(monkeypatch)
+        assert len(stub.calls) == 3
+        texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
+        # 순차 순서: 1.1(현황) → 1.2(과제) → 2.1(제도개요)
+        assert "현황" in texts[0] and "[앞 절" not in texts[0]
+        assert "과제" in texts[1] and "[앞 절 1.1 전문]" in texts[1]
+        assert "[앞 절 1.2 전문]" not in texts[1]
+        assert "제도개요" in texts[2]
+        assert "[앞 절 1.1 전문]" in texts[2] and "[앞 절 1.2 전문]" in texts[2]
+        # 스택 끝 캐시 경계(단일 호출 경로): [인트로, 절…]의 마지막 인덱스
+        assert stub.calls[0].cache_boundaries == []
+        assert stub.calls[1].cache_boundaries == [1]
+        assert stub.calls[2].cache_boundaries == [2]
+        # meta 적립 — 채점이 "몇 절을 받았나"를 본다
+        assert result.section_meta[plan[0].section_id]["cumulative_stacked"] == 0
+        assert result.section_meta[plan[1].section_id]["cumulative_stacked"] == 1
+        assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 2
+        # 서사 사슬(요약)은 off 그대로 — 누적은 요약 콜을 만들지 않는다
+        assert summarized == []
+
+    async def test_cap_stops_stacking_with_meta(self, monkeypatch):
+        """상한 초과분은 얹지 않고(프리픽스 안정) 잘린 사실을 meta에 남긴다."""
+        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=10)
+        assert all("[앞 절" not in " ".join(m.content for m in c.messages) for c in stub.calls)
+        assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 0
+        assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
+
+    async def test_off_keeps_flat_requests(self, monkeypatch):
+        """기본(off)에선 스택도 경계도 없다 - A팔 기준선 보존."""
+        monkeypatch.setattr(settings, "write_cumulative_context", False)
+        plan = self._plan()
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient("본문 서술이 길게 이어집니다. " * 30)
+        result = await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        assert all(c.cache_boundaries == [] for c in stub.calls)
+        assert all("cumulative_stacked" not in result.section_meta[s.section_id] for s in plan)
+
+
 # ---------- 용어 규칙 주입 (term_entries → guidance) ----------
 
 
