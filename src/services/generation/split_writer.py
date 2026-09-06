@@ -73,6 +73,15 @@ _PLAN_SYSTEM = (
 _MAX_PART_GOAL_CHARS = 4000
 
 
+def part_goal_chars(min_chars: int | None, n_parts: int) -> int:
+    """파트당 목표 분량(자) — 출력 예약 산정(write_loop 스택 예산)과 본문 생성이
+    같은 값을 봐야 예약이 실제 출력을 덮는다."""
+    goal = settings.write_split_chars_per_part
+    if min_chars:
+        goal = max(goal, min(_MAX_PART_GOAL_CHARS, -(-min_chars // max(1, n_parts))))
+    return goal
+
+
 def plan_part_count(min_chars: int | None) -> int:
     """volume_target min → 파트 수. 분할이 꺼져 있거나 목표가 작으면 1(단일 호출)."""
     if not settings.write_split_enabled or not min_chars:
@@ -445,11 +454,7 @@ async def generate_section_split(
     parts: list[str] = []
     # 계획이 요청보다 적은 파트를 돌려주면(자주 있다) 파트당 목표를 그만큼 올려
     # 절 목표를 지킨다. 상한은 단일 호출 출력 한계(실측 4~8천자) 근처로 묶는다.
-    goal_per_part = settings.write_split_chars_per_part
-    if context.min_chars:
-        goal_per_part = max(
-            goal_per_part, min(_MAX_PART_GOAL_CHARS, -(-context.min_chars // len(part_titles)))
-        )
+    goal_per_part = part_goal_chars(context.min_chars, len(part_titles))
     headers: list[str] = []
     violations = 0
     with token_context(user_id=user_id, project_id=project_id, operation=operation):
@@ -496,9 +501,28 @@ async def generate_section_split(
                     part=i,
                     stop_reason=reason,
                 )
-                widened = request.model_copy(
-                    update={"max_tokens": PART_MAX_TOKENS * PART_RETRY_MULTIPLIER}
+                # 재시도 확장 상한 = 창 − 실측 프롬프트 − 여유. 32k 고정 확장은 누적
+                # 스택이 큰 콜에서 창을 넘겨 400을 만든다(2026-09-07 검토: E1 4.2절이
+                # 여유 1.4만 토큰이라 확장 재시도가 났다면 즉사). 첫 시도의 usage가
+                # 실제 프롬프트 크기를 주므로 들어가는 만큼만 넓힌다.
+                prompt_tokens = (
+                    response.input_tokens
+                    + response.cached_input_tokens
+                    + response.cache_write_input_tokens
                 )
+                headroom = settings.write_context_window_tokens - prompt_tokens - 1_000
+                widened_cap = max(
+                    PART_MAX_TOKENS, min(PART_MAX_TOKENS * PART_RETRY_MULTIPLIER, headroom)
+                )
+                if widened_cap < PART_MAX_TOKENS * PART_RETRY_MULTIPLIER:
+                    logger.warning(
+                        "split_writer.retry_widen_clamped",
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        part=i,
+                        prompt_tokens=prompt_tokens,
+                        widened_cap=widened_cap,
+                    )
+                widened = request.model_copy(update={"max_tokens": widened_cap})
                 response = await client.complete(widened)
                 reason = incomplete_stop(response.stop_reason)
                 if reason:

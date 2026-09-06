@@ -758,15 +758,25 @@ class TestCumulativeContext:
         assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 0
         assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
 
+    async def test_overflow_drops_oldest_keeps_adjacent(self, monkeypatch):
+        """예산 초과 시 최고참 절부터 탈락 - 인접 절 보존(캐시보다 우선), 발화는 meta에."""
+        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=600)
+        texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
+        # 2.1(세 번째)의 스택: 1.2(인접)만 남고 1.1(최고참) 탈락
+        assert "[앞 절 1.2 전문]" in texts[2]
+        assert "[앞 절 1.1 전문]" not in texts[2]
+        assert result.section_meta[plan[2].section_id]["cumulative_dropped"] == ["1.1"]
+        assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 1
+
     async def test_dynamic_budget_caps_stack_below_window(self, monkeypatch):
         """동적 예산: 창이 작으면 정적 캡이 커도 스택을 얹지 않는다(400 방어).
 
         옛 정적 캡(16만 자)은 창(20만 토큰)을 넘는 장식이라 재시도 출력 확장 콜에서
         400이 살아 있었다(2026-09-07 검토, E1 4.2절 여유 1.4만 토큰 실측)."""
         plan, stub, result, _ = await self._run(
-            monkeypatch, write_context_window_tokens=40_000, write_cumulative_max_chars=999_999
+            monkeypatch, write_context_window_tokens=26_000, write_cumulative_max_chars=999_999
         )
-        # 창 40k − 재시도 출력 32k − 고정 입력이면 예산이 0으로 떨어진다
+        # 창 26k − 출력 예약 20k − 여유 4k − 고정 입력이면 예산이 0으로 떨어진다
         assert all("[앞 절" not in " ".join(m.content for m in c.messages) for c in stub.calls)
         assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
 
