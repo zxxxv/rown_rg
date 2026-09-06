@@ -45,6 +45,8 @@ from src.services.generation.cumulative import (
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
 from src.services.generation.split_writer import (
+    _entities_introduced,
+    _numbers_used,
     generate_section_split,
     part_goal_chars,
     plan_part_count,
@@ -389,6 +391,41 @@ async def run_write_loop(
                 )
             if n_stacked < len(priors):
                 meta_entry["cumulative_truncated"] = True
+            if prior_msgs:
+                # 절 간 부정 목록(E2의 단독 변수, 2026-09-07) — 절 내부에서 실효가
+                # 실측된 메커니즘(파트 간 수치·소개 재사용 억제)의 절 경계 확장.
+                # E1 실측: 전문을 '참고하라'는 지시만으로는 앵커링을 못 눌렀다
+                # (재서술 7→11). 스택 텍스트에서 결정적으로 뽑고, 값 주입으로 내려온
+                # 확정값은 제외한다(주입 계약 "그 값을 그대로 사용하라"와 충돌 방지).
+                kept_texts = [t for lab, t in priors if lab not in dropped]
+                injected_vals = {
+                    str(e.get("value", ""))
+                    for e in select_for_refs(list(section.builds_on), ledger_by_label)[0]
+                }
+                neg_numbers = [
+                    t for t in _numbers_used(kept_texts, limit=80) if t not in injected_vals
+                ]
+                neg_entities = _entities_introduced(kept_texts, limit=25)
+                if neg_numbers or neg_entities:
+                    neg_lines = [
+                        "다음은 앞 절 본문에 이미 서술된 항목이다 — 다시 서술하지 말고,"
+                        ' 그 내용이 필요하면 "(해당 절 참조)" 한 문장으로 접속하라.'
+                        " 단 '앞 절에서 확정된 값' 블록에 명시된 값은 예외로, 그대로"
+                        " 인용해 쓴다:"
+                    ]
+                    if neg_numbers:
+                        neg_lines.append("- 이미 쓴 수치: " + ", ".join(neg_numbers))
+                    if neg_entities:
+                        neg_lines.append("- 이미 소개된 표기: " + ", ".join(neg_entities))
+                    neg_note = "\n".join(neg_lines)
+                    ctx = replace(
+                        ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x)
+                    )
+                    meta_entry["cross_negative"] = {
+                        "numbers": len(neg_numbers),
+                        "entities": len(neg_entities),
+                        "chars": len(neg_note),
+                    }
             if missing:
                 section_meta[section.section_id]["cumulative_missing"] = missing
                 logger.warning(

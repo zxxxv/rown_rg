@@ -758,6 +758,27 @@ class TestCumulativeContext:
         assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 0
         assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
 
+    async def test_cross_negative_list_from_stack(self, monkeypatch):
+        """스택 텍스트의 수치·소개 표기가 부정 목록으로 프롬프트에 실린다(E2 단독 변수)."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = self._plan()
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient(
+            "시장 규모는 1,234억 원이며 점유율은 45.6%다. 협의체(Steel Council)가 주관한다. " * 8
+        )
+        result = await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
+        assert "이미 쓴 수치" in texts[1] and "1,234" in texts[1] and "45.6%" in texts[1]
+        assert "이미 소개된 표기" in texts[1] and "(Steel Council)" in texts[1]
+        assert "이미 쓴 수치" not in texts[0]
+        neg = result.section_meta[plan[1].section_id]["cross_negative"]
+        assert neg["numbers"] >= 2 and neg["entities"] >= 1 and neg["chars"] > 0
+
     async def test_overflow_drops_oldest_keeps_adjacent(self, monkeypatch):
         """예산 초과 시 최고참 절부터 탈락 - 인접 절 보존(캐시보다 우선), 발화는 meta에."""
         plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=600)
