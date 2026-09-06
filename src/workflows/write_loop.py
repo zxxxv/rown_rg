@@ -59,6 +59,7 @@ from src.services.qa.heading_check import (
 )
 from src.services.qa.keypoints import RETRY_MIN_MISSED, missed_keypoints
 from src.services.retrieval.section import SectionRetriever
+from src.services.sections.cross_dedup import dedup_across_sections
 from src.workflows import cancel
 from src.workflows.events import emit_step
 
@@ -687,6 +688,33 @@ async def run_write_loop(
                 results_by_id[sec.section_id] = res
     # candidate_sets 순서 = section_plan 순서(배치가 섞어도 산출 순서는 직렬과 동일).
     candidate_sets = [results_by_id[s.section_id] for s in state.section_plan]
+    # 절 간 중복 소거 — 병렬 작성이 남긴 복사 문장을 뒤 절에서 줄 단위로 걷는다. 검출
+    # (qa/cross_section)만 있고 지우는 손이 없어 재작성 뒤에도 critical로 남았다
+    # (2026-09-06 철강 4장: 내역사업 절 4개가 1.1·1.2 문장을 9~13건씩). 실패 절은 없다.
+    labeled = [
+        (
+            f"{s.chapter_number}.{s.section_number}",
+            results_by_id[s.section_id].survivors[0].draft.content,
+        )
+        for s in state.section_plan
+        if results_by_id[s.section_id].survivors
+    ]
+    if len(labeled) >= 2:
+        dedup = dedup_across_sections(labeled)
+        for s in state.section_plan:
+            label = f"{s.chapter_number}.{s.section_number}"
+            if label in dedup.removed and results_by_id[s.section_id].survivors:
+                results_by_id[s.section_id].survivors[0].draft.content = dedup.contents[label]
+                meta = section_meta.setdefault(s.section_id, {})
+                meta["cross_dedup_removed"] = dedup.removed[label]
+        if dedup.n_removed:
+            logger.info(
+                "write_loop.cross_dedup",
+                project_id=str(pid),
+                n_removed=dedup.n_removed,
+                by_section={k: len(v) for k, v in dedup.removed.items()},
+                skipped=dedup.skipped,
+            )
     # 완료 순서로 쌓인 meta를 절 순서로 재배열 — 직렬 버전과 동일한 산출을 보장한다.
     # 실패 절은 meta가 부분적일 수 있어 .get으로 읽는다(격리 경로에서 채우지만 방어).
     ordered_meta = {s.section_id: section_meta.get(s.section_id, {}) for s in state.section_plan}
