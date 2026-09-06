@@ -33,19 +33,30 @@ CUMULATIVE_INTRO = (
 )
 
 
-def handoff_note(prior_titles: Sequence[tuple[str, str]]) -> str:
-    """순차 승계 지시(실험 S) — 앞 절 '제목 목록'과 승계 선언 지시만, 본문 전문 0자.
+def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:
+    """순차 승계 지시(실험 S) — 앞 절 '제목·다룬 것 목록'과 승계 선언 지시, 본문 전문 0자.
 
     E팔 실측의 분해: 전문을 보여주면 모델이 참조 대신 재서술한다(시그니처 문장 4~5회
     재등장). 반면 승계 뼈대(서두 "n절의 X를 받아"·말미 "m절로 넘긴다", 15회 vs 3회)는
     전문이 아니라 '앞 절이 실제로 완성돼 있다 + 선언하라는 지시'에서 나왔을 가능성이
     크다 — 이 노트가 그 가설의 실험체다. 값은 종전대로 사실 대장 주입이 나른다.
+
+    셋째 원소(digest)는 그 절이 다룬 토픽·세워 넘긴 결론 한 줄 — 설계 브리프의 절별
+    계획(owns/establishes)에서 결정적으로 조립된 것만 받는다(LLM 재가공 금지 계약:
+    요약을 거친 서술은 수치가 출처를 잃는다 — 2026-08-06 실측 무근거 +39%). 빈 문자열
+    이면 제목만 싣는다.
     """
     if not prior_titles:
         return ""
-    listing = " · ".join(f"{label} {title}" for label, title in prior_titles)
+    lines = []
+    for label, title, digest in prior_titles:
+        line = f"- {label} {title}"
+        if digest:
+            line += f" — {digest}"
+        lines.append(line)
+    listing = "\n".join(lines)
     return (
-        f"이 절보다 앞선 절들은 이미 완성되어 있다: {listing}.\n"
+        f"이 절보다 앞선 절들은 이미 완성되어 있다:\n{listing}\n"
         "서두에 이 절이 어느 절의 어떤 결론을 이어받아 출발하는지 한 문장으로 선언하고"
         " 전개하라. 배선된 앞 절의 확정값은 '앞 절에서 확정된 값' 블록으로 주입된다 —"
         " 그 값과 결론 위에서 쓰되, 앞 절이 이미 다룬 배경·개요·세부를 다시 서술하지"

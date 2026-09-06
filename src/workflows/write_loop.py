@@ -359,13 +359,35 @@ async def run_write_loop(
                     missing=missing,
                 )
         elif sequential_on:
-            # 앞 절 제목 목록 + 승계 선언 지시 — 스케줄이 순차라 목록의 절은 실제로
-            # 완성돼 있다(지시가 거짓이 되지 않는 전제이자 이 실험의 본체).
+            # 앞 절 제목·다룬 것 목록 + 승계 선언 지시 — 스케줄이 순차라 목록의 절은
+            # 실제로 완성돼 있다(지시가 거짓이 되지 않는 전제이자 이 실험의 본체).
+            # 다룬 것 한 줄은 설계 브리프의 절별 계획에서 결정적으로 조립한다 —
+            # LLM 요약 채널을 다시 여는 게 아니다(요약 경유 수치는 출처를 잃는다).
+            plan_notes = (
+                state.options.get("_design_plan") if isinstance(state.options, dict) else None
+            )
             prior_titles = []
             for prev in state.section_plan:
                 if prev.section_id == section.section_id:
                     break
-                prior_titles.append((f"{prev.chapter_number}.{prev.section_number}", prev.title))
+                raw_note = (
+                    plan_notes.get(str(prev.section_id)) if isinstance(plan_notes, dict) else None
+                )
+                digest_bits = []
+                if isinstance(raw_note, dict):
+                    owns = str(raw_note.get("owns") or "").strip()
+                    est = str(raw_note.get("establishes") or "").strip()
+                    if owns:
+                        digest_bits.append(f"다룬 것: {owns[:200]}")
+                    if est:
+                        digest_bits.append(f"확정해 넘긴 것: {est[:200]}")
+                prior_titles.append(
+                    (
+                        f"{prev.chapter_number}.{prev.section_number}",
+                        prev.title,
+                        " / ".join(digest_bits),
+                    )
+                )
             note = handoff_note(prior_titles)
             if note:
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))

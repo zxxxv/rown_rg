@@ -806,9 +806,9 @@ class TestSequentialHandoff:
         texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
         # 순차 순서 + 노트 내용: 1.1은 노트 없음, 1.2는 1.1 목록, 2.1은 1.1·1.2 목록
         assert "현황" in texts[0] and "이미 완성되어 있다" not in texts[0]
-        assert "이미 완성되어 있다: 1.1 현황" in texts[1]
-        assert "1.2 과제" not in texts[1].split("이미 완성되어 있다")[1].split(".\n")[0]
-        assert "1.1 현황 · 1.2 과제" in texts[2]
+        assert "이미 완성되어 있다" in texts[1] and "- 1.1 현황" in texts[1]
+        assert "- 1.2 과제" not in texts[1]
+        assert "- 1.1 현황" in texts[2] and "- 1.2 과제" in texts[2]
         # 전문 스택·캐시 경계 없음(E와의 차이가 이 실험의 정의다)
         assert all("[앞 절" not in t for t in texts)
         assert all(c.cache_boundaries == [] for c in stub.calls)
@@ -816,6 +816,37 @@ class TestSequentialHandoff:
         assert "handoff_note" not in result.section_meta[plan[0].section_id]
         assert result.section_meta[plan[1].section_id]["handoff_note"] == 1
         assert result.section_meta[plan[2].section_id]["handoff_note"] == 2
+
+    async def test_note_carries_design_plan_digest(self, monkeypatch):
+        """앞 절의 '다룬 것·확정해 넘긴 것'은 설계 브리프 계획에서 결정적으로 붙는다."""
+        monkeypatch.setattr(settings, "write_sequential_handoff", True)
+        monkeypatch.setattr(settings, "write_cumulative_context", False)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = self._plan()
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="주제",
+            section_plan=plan,
+            options={
+                "_design_plan": {
+                    str(plan[0].section_id): {
+                        "owns": "CBAM 영향 정량",
+                        "establishes": "문제 정의 4개",
+                    }
+                }
+            },
+        )
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient("본문 서술이 길게 이어집니다. " * 30)
+        await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
+        assert "- 1.1 현황 — 다룬 것: CBAM 영향 정량 / 확정해 넘긴 것: 문제 정의 4개" in texts[1]
+        # 계획이 없는 절(1.2)은 제목만 - 다이제스트 대시가 붙지 않는다
+        assert "- 1.2 과제" in texts[2]
+        assert "- 1.2 과제 —" not in texts[2]
 
     async def test_cumulative_wins_when_both_on(self, monkeypatch):
         """E(누적)가 켜져 있으면 노트는 생략된다 - 인트로가 같은 지시를 담는다."""
