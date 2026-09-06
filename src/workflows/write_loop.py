@@ -37,6 +37,7 @@ from src.services.generation.candidates import (
     DEFAULT_MODEL,
     generate_section_candidates,
 )
+from src.services.generation.cumulative import handoff_note
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
 from src.services.generation.split_writer import (
@@ -182,6 +183,10 @@ async def run_write_loop(
     # 빠지고 경고만 남긴다(실험 경로 한정 수용).
     cumulative_on = bool(settings.write_cumulative_context)
     completed_full: dict[str, str] = {}
+    # 순차 승계(실험 S) — 전문 노출 없이 순차 + 승계 지시만(E팔 정독의 분해 실험,
+    # generation/cumulative.handoff_note). 누적(E)이 켜져 있으면 그쪽 인트로가 같은
+    # 지시를 이미 담고 있어 노트는 겹치지 않게 생략한다.
+    sequential_on = bool(settings.write_sequential_handoff) and not cumulative_on
     chain_by_chapter: dict[int, list[dict]] = {}
     if chain_mode != "off":
         for kept in (state.section_meta or {}).values():
@@ -353,6 +358,18 @@ async def run_write_loop(
                     section=f"{section.chapter_number}.{section.section_number}",
                     missing=missing,
                 )
+        elif sequential_on:
+            # 앞 절 제목 목록 + 승계 선언 지시 — 스케줄이 순차라 목록의 절은 실제로
+            # 완성돼 있다(지시가 거짓이 되지 않는 전제이자 이 실험의 본체).
+            prior_titles = []
+            for prev in state.section_plan:
+                if prev.section_id == section.section_id:
+                    break
+                prior_titles.append((f"{prev.chapter_number}.{prev.section_number}", prev.title))
+            note = handoff_note(prior_titles)
+            if note:
+                ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))
+                section_meta[section.section_id]["handoff_note"] = len(prior_titles)
 
         async def _generate(base_temperature: float = 0.7) -> list[SectionDraft]:
             # volume_target이 단일 호출 출력 한계(4~8천자 실측)를 넘으면 분할 생성.
@@ -603,7 +620,7 @@ async def run_write_loop(
     # 없으면 배치 1개 = 종전 평면 병렬 그대로다(코드 분기 없음, 조사분석 실측 0/0/0).
     # 누적 전문(실험 E)은 스케줄만 전면 순차(full)로 빌린다 — 요약·사슬 주입은
     # chain_mode 소관 그대로다(off면 요약 콜 없음).
-    sched_mode = "full" if cumulative_on else chain_mode
+    sched_mode = "full" if (cumulative_on or sequential_on) else chain_mode
     results_by_id: dict[UUID, SectionCandidateSet] = {}
     if sched_mode != "off":
         # 서사 사슬 스케줄러 — 절마다 의존(사슬 선행 절 + builds_on 대상)이 끝나기를

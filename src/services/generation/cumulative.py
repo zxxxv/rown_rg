@@ -33,6 +33,27 @@ CUMULATIVE_INTRO = (
 )
 
 
+def handoff_note(prior_titles: Sequence[tuple[str, str]]) -> str:
+    """순차 승계 지시(실험 S) — 앞 절 '제목 목록'과 승계 선언 지시만, 본문 전문 0자.
+
+    E팔 실측의 분해: 전문을 보여주면 모델이 참조 대신 재서술한다(시그니처 문장 4~5회
+    재등장). 반면 승계 뼈대(서두 "n절의 X를 받아"·말미 "m절로 넘긴다", 15회 vs 3회)는
+    전문이 아니라 '앞 절이 실제로 완성돼 있다 + 선언하라는 지시'에서 나왔을 가능성이
+    크다 — 이 노트가 그 가설의 실험체다. 값은 종전대로 사실 대장 주입이 나른다.
+    """
+    if not prior_titles:
+        return ""
+    listing = " · ".join(f"{label} {title}" for label, title in prior_titles)
+    return (
+        f"이 절보다 앞선 절들은 이미 완성되어 있다: {listing}.\n"
+        "서두에 이 절이 어느 절의 어떤 결론을 이어받아 출발하는지 한 문장으로 선언하고"
+        " 전개하라. 배선된 앞 절의 확정값은 '앞 절에서 확정된 값' 블록으로 주입된다 —"
+        " 그 값과 결론 위에서 쓰되, 앞 절이 이미 다룬 배경·개요·세부를 다시 서술하지"
+        ' 말고 필요하면 "(n.m절 참조)" 한 문장으로 접속하라.\n'
+        "말미에는 이 절이 확정해 뒤 절에 넘기는 결론을 명시적으로 정리하라."
+    )
+
+
 def prior_stack(priors: Sequence[tuple[str, str]], *, max_chars: int) -> tuple[list[Message], int]:
     """(절 라벨, 본문) 목록 → 캐시 프리픽스 메시지 스택. 반환: (메시지들, 실린 절 수).
 
