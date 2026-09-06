@@ -758,6 +758,18 @@ class TestCumulativeContext:
         assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 0
         assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
 
+    async def test_dynamic_budget_caps_stack_below_window(self, monkeypatch):
+        """동적 예산: 창이 작으면 정적 캡이 커도 스택을 얹지 않는다(400 방어).
+
+        옛 정적 캡(16만 자)은 창(20만 토큰)을 넘는 장식이라 재시도 출력 확장 콜에서
+        400이 살아 있었다(2026-09-07 검토, E1 4.2절 여유 1.4만 토큰 실측)."""
+        plan, stub, result, _ = await self._run(
+            monkeypatch, write_context_window_tokens=40_000, write_cumulative_max_chars=999_999
+        )
+        # 창 40k − 재시도 출력 32k − 고정 입력이면 예산이 0으로 떨어진다
+        assert all("[앞 절" not in " ".join(m.content for m in c.messages) for c in stub.calls)
+        assert result.section_meta[plan[2].section_id]["cumulative_truncated"] is True
+
     async def test_off_keeps_flat_requests(self, monkeypatch):
         """기본(off)에선 스택도 경계도 없다 - A팔 기준선 보존."""
         monkeypatch.setattr(settings, "write_cumulative_context", False)

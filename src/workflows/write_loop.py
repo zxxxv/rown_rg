@@ -37,10 +37,12 @@ from src.services.generation.candidates import (
     DEFAULT_MODEL,
     generate_section_candidates,
 )
-from src.services.generation.cumulative import handoff_note
+from src.services.generation.cumulative import handoff_note, stack_char_budget
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
 from src.services.generation.split_writer import (
+    PART_MAX_TOKENS,
+    PART_RETRY_MULTIPLIER,
     generate_section_split,
     plan_part_count,
 )
@@ -344,9 +346,23 @@ async def run_write_loop(
                     priors.append((prev_label, text))
                 else:
                     missing.append(prev_label)
-            prior_msgs, n_stacked = build_prior_stack(
-                priors, max_chars=settings.write_cumulative_max_chars
+            # 스택 예산 = 창 − 재시도 출력 몫 − 이번 콜의 실제 고정 입력(시스템·지시·
+            # 근거팩). 정적 캡은 러프 필터로만 남긴다 — 옛 정적 16만 자는 창을 넘는
+            # 장식이었고(2026-09-07 검토), 고정 입력 최악값 상시 지불은 근거 적은
+            # 절에서 스택 한 절치를 버린다.
+            fixed_chars = (
+                len(ctx.system or "")
+                + len(ctx.guidance or "")
+                + sum(len(c.content or "") for c in chunks)
+                + 4_000  # 파트 지시·헤더·부정 목록 여유
             )
+            budget = stack_char_budget(
+                window_tokens=settings.write_context_window_tokens,
+                reserved_output_tokens=PART_MAX_TOKENS * PART_RETRY_MULTIPLIER,
+                fixed_chars=fixed_chars,
+            )
+            cap = min(settings.write_cumulative_max_chars, budget)
+            prior_msgs, n_stacked = build_prior_stack(priors, max_chars=cap)
             section_meta[section.section_id]["cumulative_stacked"] = n_stacked
             if n_stacked < len(priors):
                 section_meta[section.section_id]["cumulative_truncated"] = True

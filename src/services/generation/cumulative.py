@@ -20,6 +20,25 @@ from collections.abc import Sequence
 
 from src.clients.llm.base import Message
 
+# 스택 예산용 보수 환산율(토큰/자). E1 실측은 0.98~1.03(근거 수 동일 절 간 비교,
+# 표 최다 절 포함) — 여유 12%를 얹는다. 정확한 카운트는 provider 토크나이저 없이는
+# 불가하므로 이 비율은 예산 방어용이고, 창 정책(E2 뒤 구현)에서 실카운트로 격상 예정.
+TOKENS_PER_CHAR = 1.15
+
+
+def stack_char_budget(*, window_tokens: int, reserved_output_tokens: int, fixed_chars: int) -> int:
+    """이번 콜의 스택에 허용되는 문자 예산 — 창 − 출력 몫 − 실제 고정 입력.
+
+    정적 캡의 결함 둘을 고친다(2026-09-07 검토): ①옛 기본값(16만 자)은 창 자체를
+    넘어 캡이 장식이었다 — 재시도가 출력 상한을 2배로 넓히는 콜에서 400이 살아
+    있었다(E1 4.2절 실측 여유 1.4만 토큰뿐). ②고정 입력은 근거 수에 따라 25~35k
+    토큰으로 흔들리므로, 최악값을 상시 지불하는 정적 캡은 근거 적은 절에서 스택
+    한 절치를 그냥 버린다 — 콜마다 실제 고정 입력으로 계산한다.
+    """
+    budget = window_tokens - reserved_output_tokens - int(fixed_chars * TOKENS_PER_CHAR)
+    return max(0, int(budget / TOKENS_PER_CHAR))
+
+
 CUMULATIVE_INTRO = (
     "아래는 이 보고서에서 이미 완성된 앞 절들의 전문이다. 용도는 세 가지다:\n"
     "1) 중복 금지 — 앞 절에 이미 있는 문장·표·차트를 반복하지 마라. 같은 내용이 필요하면"
