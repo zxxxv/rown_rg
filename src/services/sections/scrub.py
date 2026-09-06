@@ -42,10 +42,11 @@ _ARROW_RENUMBER_RE = re.compile(r"\(출처\s*[\d,\s]+\s*→\s*([\d,\s]+?)\s*\)")
 # 안에 남는다(2026-09-06 철강 3.1 재작성 실측, HWPX 본문에 그대로 노출). 고른 번호만 남긴다.
 _PICK_MEMO_RE = re.compile(r"\(출처\s*[\d,\s]+\s*중\s*출처\s*(\d+)\s*적용\)")
 # 마커 안 설명 메모 — "(출처 39 대신 출처 35 기준의 추격그룹 진단과 함께 …)": 교체 메모에 설명이
-# 딸려 오면 종전 화살표·대신 규칙이 못 잡는다. 뒤 번호만 남긴다(2026-09-06 철강 4장 재작성 실측).
+# 딸려 오면 종전 화살표·대신 규칙이 못 잡는다. 의미 판단이 필요해 세정하지 않고 검출만 한다
+# (2026-08-31 결정 유지) — 사람이 검토 화면에서 고른다.
 _REPLACE_MEMO_RE = re.compile(r"\(출처\s*\d+\s*대신\s*출처\s*(\d+)[^)]*\)")
 # "(출처 5의 지적 대상 사업 기획 사례는 …)": 번호 뒤에 조사로 이어지는 설명 — 번호만 남긴다.
-_EXPLAIN_MEMO_RE = re.compile(r"\(출처\s*(\d+(?:\s*,\s*\d+)*)(?:의|은|는|이|가|에서)\s[^)]{4,}\)")
+_EXPLAIN_MEMO_RE = re.compile(r"\(출처\s*(\d+(?:\s*,\s*\d+)*)의\s[^)]{6,}\)")
 # 마커 바로 뒤 낙오 번호 " (11)" — 로컬 번호 표기가 마커 옆에 남은 것.
 _STRAY_LOCAL_NO_RE = re.compile(r"(?<=\))\s\(\d{1,3}\)(?=\s|$)", re.M)
 _SCOPE_MEMO_RE = re.compile(r"[^\S\n]*\(출처\s*[\d,\s]+\s*에\s*해당하지\s*않는[^()]{0,30}\)")
@@ -141,7 +142,6 @@ def scrub_leftovers(content: str) -> tuple[str, list[str]]:
     out = _sub(_REPLACE_RE, r" (출처 \1)", "출처 교체 메모 정리", out)
     out = _sub(_ARROW_RENUMBER_RE, r"(출처 \1)", "출처 재지정 화살표 메모 정리", out)
     out = _sub(_PICK_MEMO_RE, r"(출처 \1)", "출처 선택 메모 정리", out)
-    out = _sub(_REPLACE_MEMO_RE, r"(출처 \1)", "출처 교체 메모 정리", out)
     out = _sub(_EXPLAIN_MEMO_RE, r"(출처 \1)", "출처 설명 메모 정리", out)
     out = _sub(_STRAY_LOCAL_NO_RE, "", "마커 뒤 낙오 번호 제거", out)
     for i, memo in enumerate(_MEMO_RES):

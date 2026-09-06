@@ -209,13 +209,13 @@ class TestPickMemo:
 class TestMarkerMemos2026_09_06b:
     """4장 1.4·1.6 재작성 실측: 마커 안 설명 메모와 낙오 번호가 HWPX 본문에 그대로."""
 
-    def test_replace_memo_with_tail_keeps_target_number(self):
-        from src.services.sections.scrub import scrub_leftovers
+    def test_replace_memo_with_tail_is_detected_not_scrubbed(self):
+        # 의미 판단이 필요한 긴 꼴은 세정하지 않고 검출만(2026-08-31 결정 유지).
+        from src.services.sections.scrub import LEFTOVER_DETECT_PATTERNS, scrub_leftovers
 
         text = "- 제안됨(출처 39 대신 출처 35 기준의 추격그룹 진단과 함께 사업구성에 반영)\n"
-        cleaned, notes = scrub_leftovers(text)
-        assert cleaned == "- 제안됨(출처 35)\n"
-        assert any("교체 메모" in n for n in notes)
+        assert scrub_leftovers(text)[0] == text
+        assert any(p.search(text) for p, _ in LEFTOVER_DETECT_PATTERNS)
 
     def test_explain_memo_and_stray_local_number(self):
         from src.services.sections.scrub import scrub_leftovers
