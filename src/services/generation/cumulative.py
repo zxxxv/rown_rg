@@ -16,6 +16,7 @@ cache_boundaries) 절 간에는 직전 절 몫만 증분으로 쓰고, 파트 �
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from src.clients.llm.base import Message
@@ -105,6 +106,52 @@ def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:
         ' 말고 필요하면 "(n.m절 참조)" 한 문장으로 접속하라.\n'
         "말미에는 이 절이 확정해 뒤 절에 넘기는 결론을 명시적으로 정리하라."
     )
+
+
+def far_digest(prior_titles: Sequence[tuple[str, str, str]]) -> str:
+    """하이브리드 창의 먼 절 요지 블록 — 전문 대신 제목·다룬 것 한 줄(E3, 2026-09-07).
+
+    순수 탈락(E2)의 비용이 실증됐다: 4.2가 탈락한 1.1·1.2를 못 본 채 같은 근거를
+    다시 쓰며 출처가 뒤바뀌었다(정독 critical). 전문이 예산에 안 들어가는 절도
+    "무엇을 다뤘고 무엇을 확정했나"는 알려야 중복 회피·참조 접속이 성립한다.
+    내용은 S노트와 같은 결정적 재료(제목 + 브리프 owns/establishes)만 — LLM 요약 금지.
+    """
+    if not prior_titles:
+        return ""
+    lines = []
+    for label, title, digest in prior_titles:
+        line = f"- {label} {title}"
+        if digest:
+            line += f" — {digest}"
+        lines.append(line)
+    return (
+        "다음 앞 절들은 분량 관계로 전문 대신 요지만 싣는다 — 이 절들이 이미 다룬"
+        ' 토픽을 다시 서술하지 말고, 필요하면 "(해당 절 참조)"로 접속하라:\n' + "\n".join(lines)
+    )
+
+
+# 부정 목록 회피 판단이 본문에 노출된 교정 메모(E2 정독 실측 6건, 단일 최대 감점원).
+# 자기회귀 생성은 이미 쓴 토큰을 지울 수 없어 중간 교정이 주석으로 남는다 —
+# "(출처 7 미해당 — 출처 9 기준 서술은 아래 항목 참조)" 류. 출처 언급 + 회피 어휘가
+# 같은 괄호에 있어야만 잡는다(정밀 우선 — 남는 건 세정 검출층이 표시한다).
+_AVOIDANCE_MEMO_RE = re.compile(
+    r"\([^()]{0,120}?출처[^()]{0,120}?(?:미해당|미포함|해당하지\s*않|아님)[^()]{0,160}?\)"
+)
+
+
+def strip_avoidance_memos(text: str) -> tuple[str, list[str]]:
+    """교정 메모 괄호를 걷어낸다 → (본문, 지운 실물 목록).
+
+    주장·근거가 아닌 모델의 메타 발화라 괄호째 제거해도 문장은 원래 의도로 남는다.
+    지운 실물은 호출자가 meta로 노출한다(조용한 삭제 금지 계약 — citation_repair의
+    repair_log와 같은 원칙).
+    """
+    removed = _AVOIDANCE_MEMO_RE.findall(text)
+    if not removed:
+        return text, []
+    out = _AVOIDANCE_MEMO_RE.sub("", text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out, removed
 
 
 def prior_stack(

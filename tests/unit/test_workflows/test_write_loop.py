@@ -779,15 +779,20 @@ class TestCumulativeContext:
         neg = result.section_meta[plan[1].section_id]["cross_negative"]
         assert neg["numbers"] >= 2 and neg["entities"] >= 1 and neg["chars"] > 0
 
-    async def test_overflow_drops_oldest_keeps_adjacent(self, monkeypatch):
-        """예산 초과 시 최고참 절부터 탈락 - 인접 절 보존(캐시보다 우선), 발화는 meta에."""
-        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=600)
+    async def test_overflow_folds_oldest_to_digest(self, monkeypatch):
+        """예산 초과 시 최고참 절은 통째 탈락이 아니라 요지 한 줄로 강등(하이브리드 창).
+
+        E2 실측: 순수 탈락은 4.2가 못 본 절의 근거를 다시 쓰며 출처가 뒤바뀌는
+        비용을 냈다 - 전문이 안 들어가도 '무엇을 다뤘나'는 남긴다."""
+        # cap 2600 = 요지 몫 2000 + 전문 예산 600 → 최신 1개(510자)만 전문, 나머지 요지
+        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=2_600)
         texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
-        # 2.1(세 번째)의 스택: 1.2(인접)만 남고 1.1(최고참) 탈락
         assert "[앞 절 1.2 전문]" in texts[2]
         assert "[앞 절 1.1 전문]" not in texts[2]
-        assert result.section_meta[plan[2].section_id]["cumulative_dropped"] == ["1.1"]
-        assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 1
+        assert "요지만 싣는다" in texts[2] and "- 1.1 현황" in texts[2]
+        meta = result.section_meta[plan[2].section_id]
+        assert meta["cumulative_folded"] == ["1.1"]
+        assert meta["cumulative_stacked"] == 1
 
     async def test_dynamic_budget_caps_stack_below_window(self, monkeypatch):
         """동적 예산: 창이 작으면 정적 캡이 커도 스택을 얹지 않는다(400 방어).

@@ -38,9 +38,11 @@ from src.services.generation.candidates import (
     generate_section_candidates,
 )
 from src.services.generation.cumulative import (
+    far_digest,
     handoff_note,
     reserved_output_tokens,
     stack_char_budget,
+    strip_avoidance_memos,
 )
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
@@ -342,10 +344,12 @@ async def run_write_loop(
             # 이 라운드에 본문이 없는 절이다(경고로 남겨 채점이 대조한다).
             priors: list[tuple[str, str]] = []
             missing: list[str] = []
+            prev_by_label: dict[str, SectionPlan] = {}
             for prev in state.section_plan:
                 if prev.section_id == section.section_id:
                     break
                 prev_label = f"{prev.chapter_number}.{prev.section_number}"
+                prev_by_label[prev_label] = prev
                 text = completed_full.get(prev_label)
                 if text:
                     priors.append((prev_label, text))
@@ -371,61 +375,112 @@ async def run_write_loop(
                 fixed_chars=fixed_chars,
             )
             cap = min(settings.write_cumulative_max_chars, budget)
-            prior_msgs, n_stacked, dropped = build_prior_stack(priors, max_chars=cap)
+            # 하이브리드 창(E3, 2026-09-07): 예산 안은 전문, 밖은 요지 강등. E2의 순수
+            # 탈락은 비용이 실증됐다 — 4.2가 못 본 절(1.1·1.2)의 근거를 다시 쓰며
+            # 출처가 뒤바뀌었다(정독 critical). 요지 몫을 먼저 떼고 전문을 최신 우선
+            # 적재, 밀려난 절은 제목+브리프 요지 한 줄로 남긴다(far_digest).
+            digest_reserve = 2_000 if priors else 0
+            prior_msgs, n_stacked, folded = build_prior_stack(
+                priors, max_chars=max(0, cap - digest_reserve)
+            )
+            if folded:
+                plan_notes = (
+                    state.options.get("_design_plan") if isinstance(state.options, dict) else None
+                )
+
+                def _plan_digest(label: str) -> str:
+                    prev = prev_by_label.get(label)
+                    raw = (
+                        plan_notes.get(str(prev.section_id))
+                        if prev is not None and isinstance(plan_notes, dict)
+                        else None
+                    )
+                    bits = []
+                    if isinstance(raw, dict):
+                        owns = str(raw.get("owns") or "").strip()
+                        est = str(raw.get("establishes") or "").strip()
+                        if owns:
+                            bits.append(f"다룬 것: {owns[:200]}")
+                        if est:
+                            bits.append(f"확정해 넘긴 것: {est[:200]}")
+                    return " / ".join(bits)
+
+                far_note = far_digest(
+                    [
+                        (
+                            lab,
+                            prev_by_label[lab].title if lab in prev_by_label else "",
+                            _plan_digest(lab),
+                        )
+                        for lab in folded
+                    ]
+                )
+                far_msg = Message(role="user", content=far_note)
+                if prior_msgs:
+                    prior_msgs = [prior_msgs[0], far_msg, *prior_msgs[1:]]
+                else:
+                    prior_msgs = [far_msg]
             meta_entry = section_meta[section.section_id]
             meta_entry["cumulative_stacked"] = n_stacked
-            # 창 설계용 계측(2026-09-07) — E2가 창 예산 재계산의 실측을 벌어 온다.
-            meta_entry["cumulative_stack_chars"] = sum(len(t) for _, t in priors) - sum(
-                len(t) for lab, t in priors if lab in dropped
+            # 창 설계용 계측(2026-09-07) — 창 예산 재계산의 실측을 벌어 온다.
+            meta_entry["cumulative_stack_chars"] = sum(
+                len(t) for lab, t in priors if lab not in folded
             )
             meta_entry["cumulative_budget_chars"] = cap
-            if dropped:
-                # 캡 발화 = E2 판정의 전제 조건 — 조용히 지나가면 안 된다.
-                meta_entry["cumulative_dropped"] = dropped
+            if folded:
+                # 창 발화 기록 = 판정의 전제 조건 — 조용히 지나가면 안 된다.
+                meta_entry["cumulative_folded"] = folded
                 logger.warning(
-                    "write_loop.stack_overflow",
+                    "write_loop.stack_folded",
                     project_id=str(pid),
                     section=f"{section.chapter_number}.{section.section_number}",
-                    dropped=dropped,
+                    folded=folded,
                     budget_chars=cap,
                 )
             if n_stacked < len(priors):
                 meta_entry["cumulative_truncated"] = True
             if prior_msgs:
-                # 절 간 부정 목록(E2의 단독 변수, 2026-09-07) — 절 내부에서 실효가
-                # 실측된 메커니즘(파트 간 수치·소개 재사용 억제)의 절 경계 확장.
-                # E1 실측: 전문을 '참고하라'는 지시만으로는 앵커링을 못 눌렀다
-                # (재서술 7→11). 스택 텍스트에서 결정적으로 뽑고, 값 주입으로 내려온
-                # 확정값은 제외한다(주입 계약 "그 값을 그대로 사용하라"와 충돌 방지).
-                kept_texts = [t for lab, t in priors if lab not in dropped]
+                # 절 간 부정 목록(E3에서 축소·재편, 2026-09-07 사용자 결정) — 1차
+                # 제약은 토픽 소유권 지시, 목록은 고유 토큰만 보조로. E2 실측: 맨
+                # 2~3자리 숫자는 지표 문맥 없이 토큰만 금지라 다른 지표의 정당한
+                # 사용과 충돌했고, 충돌마다 회피 판단이 교정 메모로 본문에 샜다
+                # (정독 6건, 단일 최대 감점원). 값 주입 확정값은 계속 제외.
+                kept_texts = [t for lab, t in priors if lab not in folded]
                 injected_vals = {
                     str(e.get("value", ""))
                     for e in select_for_refs(list(section.builds_on), ledger_by_label)[0]
                 }
                 neg_numbers = [
-                    t for t in _numbers_used(kept_texts, limit=80) if t not in injected_vals
-                ]
+                    t
+                    for t in _numbers_used(kept_texts, limit=200)
+                    if t not in injected_vals
+                    and (sum(ch.isdigit() for ch in t) >= 4 or "." in t or "," in t)
+                ][:30]
                 neg_entities = _entities_introduced(kept_texts, limit=25)
+                neg_lines = [
+                    "앞 절이 이미 다룬 토픽의 재서술 금지가 1차 규칙이다 — 실행 계획의"
+                    " '타 절 소관 토픽'·'이어받는 전제' 지시를 따르고, 겹치는 내용은"
+                    ' "(해당 절 참조)" 한 문장으로 접속하라.'
+                ]
                 if neg_numbers or neg_entities:
-                    neg_lines = [
-                        "다음은 앞 절 본문에 이미 서술된 항목이다 — 다시 서술하지 말고,"
-                        ' 그 내용이 필요하면 "(해당 절 참조)" 한 문장으로 접속하라.'
-                        " 단 '앞 절에서 확정된 값' 블록에 명시된 값은 예외로, 그대로"
-                        " 인용해 쓴다:"
-                    ]
+                    neg_lines.append(
+                        "아래는 앞 절에 이미 쓰인 고유 수치·소개 표기다. 다시 서술하지"
+                        " 말라. 단 '앞 절에서 확정된 값' 블록의 값은 예외로 그대로"
+                        " 인용한다. 목록과 겹친다고 문장을 비틀거나 회피하지 말고,"
+                        " 겹치면 참조로 접속하라 — 회피·교정 사유를 본문에 적는 것은"
+                        " 금지다:"
+                    )
                     if neg_numbers:
                         neg_lines.append("- 이미 쓴 수치: " + ", ".join(neg_numbers))
                     if neg_entities:
                         neg_lines.append("- 이미 소개된 표기: " + ", ".join(neg_entities))
-                    neg_note = "\n".join(neg_lines)
-                    ctx = replace(
-                        ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x)
-                    )
-                    meta_entry["cross_negative"] = {
-                        "numbers": len(neg_numbers),
-                        "entities": len(neg_entities),
-                        "chars": len(neg_note),
-                    }
+                neg_note = "\n".join(neg_lines)
+                ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x))
+                meta_entry["cross_negative"] = {
+                    "numbers": len(neg_numbers),
+                    "entities": len(neg_entities),
+                    "chars": len(neg_note),
+                }
             if missing:
                 section_meta[section.section_id]["cumulative_missing"] = missing
                 logger.warning(
@@ -519,6 +574,19 @@ async def run_write_loop(
         def _normalize(text: str) -> str:
             text = strip_title_reprint(text, section.title)
             text = fix_heading_numbers(text, section.chapter_number, section.section_number)
+            if cumulative_on:
+                # 부정 목록 회피 메모 소거(E3) — 자기회귀 생성은 지우기가 없어 중간
+                # 교정이 주석으로 남는다(E2 정독 6건, 단일 최대 감점원). 지운 실물은
+                # meta로 노출한다(조용한 삭제 금지 계약).
+                text, memos = strip_avoidance_memos(text)
+                if memos:
+                    section_meta[section.section_id].setdefault("memo_scrubbed", []).extend(memos)
+                    logger.info(
+                        "write_loop.memo_scrubbed",
+                        project_id=str(pid),
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        n=len(memos),
+                    )
             return normalize_marker_spacing(text)
 
         drafts = [d.model_copy(update={"content": _normalize(d.content)}) for d in drafts]
