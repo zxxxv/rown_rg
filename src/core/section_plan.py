@@ -62,6 +62,7 @@ def dump_section_plan(plan: Sequence[SectionPlan]) -> list[dict[str, Any]]:
             "search_queries": list(s.search_queries),
             "builds_on": list(s.builds_on),
             "patent_keyword": s.patent_keyword,
+            "patent_keyword_en": s.patent_keyword_en,
             # min/max_chars가 여기 없어 절별 분량 상한이 왕복에서 소실됐다
             # (2026-09-06 발견). 필드를 하나씩 열거하는 구조라 모델에 필드를 더해도
             # 조용히 버려진다 — 새 필드를 추가하면 여기와 load_section_plan 양쪽을
@@ -97,6 +98,7 @@ def load_section_plan(items: Any) -> list[SectionPlan]:
                     search_queries=[str(q) for q in (item.get("search_queries") or [])],
                     builds_on=[str(b) for b in (item.get("builds_on") or [])],
                     patent_keyword=str(item.get("patent_keyword") or ""),
+                    patent_keyword_en=str(item.get("patent_keyword_en") or ""),
                     min_chars=_optional_int(item.get("min_chars")),
                     max_chars=_optional_int(item.get("max_chars")),
                 )

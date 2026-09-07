@@ -314,8 +314,10 @@ export type BriefChapter = z.infer<typeof BriefChapterSchema>;
  *  고칠 일이 있으면 목차를 고치고 "계획 다시 계산"을 누른다. */
 export const PatentPlanSectionSchema = z.object({
   label: z.string(),
-  /** 이 절에서 실제로 던질 KIPRIS 검색어 */
+  /** 이 절에서 실제로 던질 국내 KIPRIS 검색어 */
   keyword: z.string().default(""),
+  /** 해외 검색어(영문). 비면 수집이 국문에서 번역해 쓴다. */
+  keyword_en: z.string().default(""),
   /** true=목차에서 사람이 적음, false=절 제목에서 자동 추출 */
   from_user: z.boolean().default(false),
 });

@@ -646,29 +646,30 @@ async def _collect_patent_sources(state: ProjectState) -> list[SourceRef]:
     year_from = int(saved.get("year_from") or year_to - _PATENT_YEARS_BACK)
     # 절별 검색어로 묶는다. 사람이 목차에서 적은 값이 1순위, 없으면 절 제목에서,
     # 그것도 비면 보고서 제목에서 결정적으로 뽑는다(전부 비는 일은 없다).
-    groups: dict[str, list[SectionPlan]] = {}
+    # 국문·영문을 쌍으로 묶는다 - 같은 국문이라도 영문이 다르면 해외 결과가 달라진다.
+    groups: dict[tuple[str, str], list[SectionPlan]] = {}
     for sec in targets:
         keyword = (sec.patent_keyword or "").strip()
         keyword = keyword or keyword_from_topic(sec.title) or keyword_from_topic(topic)
         if keyword:
-            groups.setdefault(keyword, []).append(sec)
+            groups.setdefault((keyword, (sec.patent_keyword_en or "").strip()), []).append(sec)
     if not groups:
         return []
 
     indexer = await asyncio.to_thread(_web_indexer_factory)
     refs: list[SourceRef] = []
-    for keyword, sections in groups.items():
+    for (keyword, keyword_en), sections in groups.items():
         labels = [f"{s.chapter_number}.{s.section_number} {s.title}" for s in sections]
         step = f"특허 데이터 집계 · {keyword}"
         emit_step(state.project_id, "research", step, "started")
-        # 해외 조회는 영문 용어가 있어야 한다 - 해외 DB는 한글 질의에 0건을 준다
-        # (2026-09-06 실측). 국문 검색어에서 한 번만 번역하고, 그 값은 자료의 방법론
-        # 절에 그대로 인쇄돼 사람이 검증할 수 있다.
-        keyword_en = ""
-        try:
-            keyword_en = (await suggest_patent_query(keyword)).keyword_en
-        except Exception:
-            logger.warning("research.patent_en_term_failed", keyword=keyword)
+        # **사람이 목차에 적은 영문 검색어가 1순위다**(2026-09-07 지시). 특허 검색어는
+        # 결과를 통째로 가르는 값이라 자동 번역에 맡기지 않는다. 비었을 때만 국문에서
+        # 한 번 번역하고, 그 값은 자료의 방법론 절에 인쇄돼 사람이 검증할 수 있다.
+        if not keyword_en:
+            try:
+                keyword_en = (await suggest_patent_query(keyword)).keyword_en
+            except Exception:
+                logger.warning("research.patent_en_term_failed", keyword=keyword)
         query = PatentQuery(
             keyword=keyword,
             keyword_en=keyword_en,

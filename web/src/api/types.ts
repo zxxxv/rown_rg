@@ -84,6 +84,8 @@ export const OutlineSectionSchema = z.object({
   // 파싱 실패가 config.catch(DEFAULT)로 번져 설정 화면이 통째로 기본값이 된다
   // (builds_on catch와 같은 규약).
   patent_keyword: z.string().catch(""),
+  // 해외특허 검색어(영문). 해외 DB는 한글 질의에 0건을 준다.
+  patent_keyword_en: z.string().catch(""),
 });
 export type OutlineSection = z.infer<typeof OutlineSectionSchema>;
 

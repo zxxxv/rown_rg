@@ -100,6 +100,9 @@ export interface DraftSection {
   /** 특허 검색어(KIPRIS 자유검색) - 특허 관점이 배정된 절에서만 쓴다.
    *  비우면 절 제목에서 자동으로 뽑는다. */
   patent_keyword: string;
+  /** 해외특허 검색어(영문) - 해외 DB는 한글 질의에 0건을 준다.
+   *  비우면 수집이 국문에서 번역해 쓰고 그 값이 자료 방법론 절에 인쇄된다. */
+  patent_keyword_en: string;
 }
 
 export interface DraftChapter {
@@ -168,6 +171,7 @@ export function emptySection(): DraftSection {
     analysts: [],
     builds_on: [],
     patent_keyword: "",
+    patent_keyword_en: "",
   };
 }
 
@@ -187,6 +191,7 @@ export function fromPreset(detail: PresetDetail): DraftChapter[] {
       analysts: [...s.agents],
       builds_on: [...s.builds_on],
       patent_keyword: "",
+      patent_keyword_en: "",
     })),
   }));
 }
@@ -237,6 +242,7 @@ export function fromOutline(outline: Outline): DraftChapter[] {
         .map((b) => tokenToLabel(b, secLabelById, chNumById))
         .filter((b): b is string => b !== null),
       patent_keyword: s.patent_keyword ?? "",
+      patent_keyword_en: s.patent_keyword_en ?? "",
     })),
   }));
 }
@@ -258,6 +264,7 @@ export function toOutline(chapters: DraftChapter[]): Outline | undefined {
           analysts: s.analysts,
           builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
           patent_keyword: s.patent_keyword.trim(),
+          patent_keyword_en: s.patent_keyword_en.trim(),
         })),
     }))
     .filter((ch) => ch.sections.length > 0);
@@ -277,6 +284,7 @@ export function toPresetChapters(chapters: DraftChapter[]): PresetChapterDetail[
           key_points: s.key_points.map((k) => k.trim()).filter(Boolean),
           agents: s.analysts,
           patent_keyword: s.patent_keyword.trim(),
+          patent_keyword_en: s.patent_keyword_en.trim(),
           builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
         })),
     }))
@@ -1333,6 +1341,36 @@ function SectionEditor({
                     : "예: 수소환원제철 (비우면 보고서 제목에서 뽑습니다)"
                 }
                 onChange={(e) => onChange({ ...section, patent_keyword: e.target.value })}
+                className="h-8 bg-bg text-sm"
+              />
+            </Field>
+          ) : null}
+          {needsPatentData ? (
+            <Field
+              hint="해외 특허 검색어(영문) - 미국·유럽·PCT·일본·중국 특허를 찾을 때 씁니다"
+              helpTitle="영문 검색어는 왜 따로 적나요?"
+              help={
+                <>
+                  <p>
+                    해외 특허 데이터베이스는 한글로 검색하면 결과가 0건입니다. 그래서 같은 기술을
+                    가리키는 영문 용어가 따로 필요합니다.
+                  </p>
+                  <p>
+                    특허 문헌에서 실제로 쓰는 표현으로 2~4단어가 적당합니다. 예를 들어
+                    수소환원제철은 hydrogen reduction ironmaking으로 적습니다.
+                  </p>
+                  <p>
+                    비워 두면 국문 검색어를 번역해서 씁니다. 그때 실제로 쓴 영문 검색식은 만들어진
+                    자료의 검색 방법론에 그대로 적히므로 나중에 확인할 수 있습니다.
+                  </p>
+                </>
+              }
+            >
+              <Input
+                id={fieldId("patentKeywordEn")}
+                value={section.patent_keyword_en}
+                placeholder="예: hydrogen reduction ironmaking (비우면 국문에서 번역)"
+                onChange={(e) => onChange({ ...section, patent_keyword_en: e.target.value })}
                 className="h-8 bg-bg text-sm"
               />
             </Field>

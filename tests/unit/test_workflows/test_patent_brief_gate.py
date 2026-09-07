@@ -106,3 +106,37 @@ class TestPatentQueryFromOptions:
             {"_patent_query": {"domestic_keyword": "수소환원제철", "year_to": 2026}}
         )
         assert saved == {"year_to": 2026}
+
+
+class TestEnglishKeyword:
+    """해외 검색어도 사람이 넣는다(2026-09-07 지시).
+
+    자동 번역에 맡기면 담당자가 의도한 기술 용어와 다른 말로 검색되고, 화면에서
+    고칠 방법이 없다. 특허 검색어는 결과를 통째로 가르는 값이다.
+    """
+
+    def test_typed_english_keyword_is_previewed(self):
+        section = _section("특허 동향", ["특허분석"])
+        section = section.model_copy(
+            update={"patent_keyword": "수소환원제철", "patent_keyword_en": "hydrogen reduction"}
+        )
+        plan = patent_plan([section])
+        assert plan is not None
+        assert plan["sections"][0]["keyword_en"] == "hydrogen reduction"
+
+    def test_blank_english_is_left_blank_for_translation(self):
+        """비면 수집이 국문에서 번역한다 - 화면은 비었음을 그대로 보여 준다."""
+        plan = patent_plan([_section("특허 동향", ["특허분석"], keyword="수소환원제철")])
+        assert plan is not None
+        assert plan["sections"][0]["keyword_en"] == ""
+
+    def test_round_trip_keeps_both_keywords(self):
+        """dump/load가 필드 열거식이라 한쪽만 고치면 조용히 소실된다."""
+        from src.core.section_plan import dump_section_plan, load_section_plan
+
+        s = _section("특허 동향", ["특허분석"]).model_copy(
+            update={"patent_keyword": "수소환원제철", "patent_keyword_en": "hydrogen ironmaking"}
+        )
+        back = load_section_plan(dump_section_plan([s]))[0]
+        assert back.patent_keyword == "수소환원제철"
+        assert back.patent_keyword_en == "hydrogen ironmaking"

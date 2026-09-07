@@ -63,6 +63,7 @@ function toDraftChapters(sections: BriefSection[]): DraftChapter[] {
       key_points: s.key_points,
       analysts: s.analysts,
       patent_keyword: "",
+      patent_keyword_en: "",
       builds_on: s.builds_on ?? [],
     });
   }
@@ -300,6 +301,12 @@ function PatentPlanCard({
             <code className="font-mono text-fg-secondary">{s.keyword || "(없음)"}</code>
             {s.from_user ? null : (
               <span className="ml-1 text-[11px] text-fg-tertiary">(절 제목에서 자동)</span>
+            )}
+            <span className="text-fg-tertiary"> · 해외 </span>
+            {s.keyword_en ? (
+              <code className="font-mono text-fg-secondary">{s.keyword_en}</code>
+            ) : (
+              <span className="text-[11px] text-fg-tertiary">(국문에서 번역)</span>
             )}
           </li>
         ))}
