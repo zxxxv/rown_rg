@@ -32,6 +32,7 @@ from src.services.qa.heading_check import (
     strip_title_reprint,
 )
 from src.services.retrieval.section import SectionRetriever
+from src.workflows.write_loop import design_plan_note_for, design_writing_plan_for
 
 logger = structlog.get_logger(__name__)
 
@@ -52,10 +53,15 @@ async def regenerate_section(
     user_id: UUID | None = None,
     project_id: UUID | None = None,
     plan_hint: str = "",
+    options: dict[str, Any] | None = None,
 ) -> SectionDraft:
     """한 섹션을 검색→생성으로 재작성해 SectionDraft 1개를 반환한다.
 
     plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 분할이 이를 따른다(작성 루프와 동일).
+    options: 프로젝트 config. 설계 검토에서 승인된 이 절의 실행 계획(_design_plan)을 작성
+        루프와 같은 문구로 지시문에 얹고, plan_hint가 비어 있으면 구성안을 여기서 꺼낸다.
+        None이면 project_id로 config를 읽는다 — 호출부(라우터)가 안 넘겨도 재작성만 설계를
+        모르는 채 쓰는 일이 없게(2026-09-08: 목차를 고쳐 다시 써도 갱신된 설계가 안 실렸다).
 
     작성 루프(workflows/write_loop)와 같은 조건으로 쓴다 — 배정된 페르소나·분량 목표를
     얹고, 목표가 단일 호출 한계를 넘으면 분할 생성한다. 조건이 다르면 재작성한 절만
@@ -65,6 +71,15 @@ async def regenerate_section(
     규칙은 WriterContext가 그대로 유지한다.
     """
     ctx = build_writer_context(section, analyst_catalog, rules)
+    if options is None and project_id is not None:
+        options = await _load_project_options(project_id)
+    design_note = design_plan_note_for(options, section)
+    if design_note:
+        # 작성 루프(write_loop._process_section)와 같은 자리·같은 문구. 지시문보다 앞에
+        # 두어 사용자 지시가 "최우선"으로 뒤에 남는다.
+        ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, design_note) if x))
+    if not plan_hint:
+        plan_hint = design_writing_plan_for(options, section)
     search_plan = section
     if instruction.strip():
         extra = f"편집 지시(최우선 반영): {instruction.strip()}"
@@ -140,6 +155,24 @@ async def regenerate_section(
         drafts[0].model_copy(update={"split_fallback": fell_back, "volume_scaled": volume_scaled}),
         section,
     )
+
+
+async def _load_project_options(project_id: UUID) -> dict[str, Any]:
+    """프로젝트 config를 읽는다 — 실패는 빈 dict(설계 없이 쓰는 종전 동작으로 후퇴)."""
+    try:
+        from sqlalchemy import select
+
+        from src.db.models.project import Project
+        from src.db.session import async_session_maker
+
+        async with async_session_maker() as session:
+            config = (
+                await session.execute(select(Project.config).where(Project.id == project_id))
+            ).scalar_one_or_none()
+        return dict(config or {})
+    except Exception:  # noqa: BLE001 — 설계 주입은 보조. 못 읽어도 재작성은 간다.
+        logger.warning("rewrite.options_load_failed", project_id=str(project_id), exc_info=True)
+        return {}
 
 
 def _scrubbed(draft: SectionDraft, section: SectionPlan) -> SectionDraft:

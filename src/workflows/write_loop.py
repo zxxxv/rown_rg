@@ -92,7 +92,12 @@ ChunkLoader = Callable[[list[UUID]], Awaitable[list[RetrievedChunk]]]
 
 def design_writing_plan(state: ProjectState, section: SectionPlan) -> str:
     """이 절의 승인된 구성안(writing_plan)만 — 파트 소주제 계획의 입력. 없으면 빈 문자열."""
-    raw = state.options.get("_design_plan") if isinstance(state.options, dict) else None
+    return design_writing_plan_for(state.options, section)
+
+
+def design_writing_plan_for(options: Any, section: SectionPlan) -> str:
+    """options(config) 기준 — 재작성 경로처럼 ProjectState가 없는 호출부와 공유한다."""
+    raw = options.get("_design_plan") if isinstance(options, dict) else None
     note = raw.get(str(section.section_id)) if isinstance(raw, dict) else None
     if not isinstance(note, dict):
         return ""
@@ -105,7 +110,12 @@ def design_plan_note(state: ProjectState, section: SectionPlan) -> str:
     출처는 config["_design_plan"](설계 브리프 게이트에서 사람이 보고 승인한 계획).
     runner._commit_design_plan이 커밋하고, 목차가 바뀌면 함께 버려진다(어긋남 방지).
     """
-    raw = state.options.get("_design_plan") if isinstance(state.options, dict) else None
+    return design_plan_note_for(state.options, section)
+
+
+def design_plan_note_for(options: Any, section: SectionPlan) -> str:
+    """options(config) 기준 — 작성 루프와 재작성이 같은 문구를 받는다(2026-09-08 배선)."""
+    raw = options.get("_design_plan") if isinstance(options, dict) else None
     if not isinstance(raw, dict):
         return ""
     note = raw.get(str(section.section_id))
