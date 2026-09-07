@@ -20,6 +20,7 @@ from src.clients.llm.base import LLMClient, Message
 from src.clients.llm.exceptions import LLMClientError
 from src.core.builds_on import batches as builds_on_batches
 from src.core.builds_on import parse_ref
+from src.core.citations import numbers_in_order
 from src.core.config import settings
 from src.core.section_plan import dump_section_plan, load_section_plan
 from src.core.state import ProjectState
@@ -887,9 +888,23 @@ async def run_write_loop(
         for s in state.section_plan:
             label = f"{s.chapter_number}.{s.section_number}"
             if label in dedup.removed and results_by_id[s.section_id].survivors:
-                results_by_id[s.section_id].survivors[0].draft.content = dedup.contents[label]
+                draft = results_by_id[s.section_id].survivors[0].draft
+                draft.content = dedup.contents[label]
                 meta = section_meta.setdefault(s.section_id, {})
                 meta["cross_dedup_removed"] = dedup.removed[label]
+                # 본문을 지웠으면 cited도 같이 재규약(2026-09-08 E3 실사고) — 첫 등장
+                # 순서 규약을 쓰는 하위 소비자가 남아 있는 한, 줄 삭제 후 cited를 안
+                # 고치면 renumber가 절 전체를 한 칸 밀린 자료로 재귀속한다(2↔29
+                # 자리 맞바꿈). 풀 기준으로 결정적으로 다시 만든다.
+                pool = meta.get("pool_chunk_ids") or []
+                if pool:
+                    rebuilt: list[UUID] = []
+                    for num in numbers_in_order(draft.content):
+                        if 1 <= num <= len(pool):
+                            cid = UUID(pool[num - 1])
+                            if cid not in rebuilt:
+                                rebuilt.append(cid)
+                    draft.cited_chunk_ids = rebuilt
         if dedup.n_removed:
             logger.info(
                 "write_loop.cross_dedup",

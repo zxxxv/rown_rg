@@ -65,3 +65,26 @@ class TestLostEvidenceParagraphs:
         from src.services.sections.renumber import lost_evidence_paragraphs
 
         assert lost_evidence_paragraphs("가 [1].", "가 [1].") == []
+
+
+class TestPoolBasedMapping:
+    """풀 기반 매핑(2026-09-08) - 로컬 n = 근거팩 n번째. 첫 등장 순서 규약은
+    소거층의 줄 삭제에 밀려 절 전체가 오귀속됐다(E3 실사고: 2↔29 자리 맞바꿈)."""
+
+    def test_dedup_removed_line_does_not_shift_mapping(self):
+        c1, c2 = uuid4(), uuid4()
+        pool = [str(c1), str(c2)]
+        g = {c1: 10, c2: 20}
+        # 원문: (출처 2)가 먼저 등장 → cited 추출 순서 = [c2, c1]
+        cited = [c2, c1]
+        # 소거층이 첫 줄을 지운 뒤의 본문 - (출처 1)만 남음
+        after = "남은 문장 (출처 1)"
+        # 구계약(폴백): 첫 등장 1을 cited[0]=c2로 오인 → 20 (오귀속 재현)
+        assert "(출처 20)" in renumber_content(after, cited, g)
+        # 풀 경로: 1 = 풀 1번째 = c1 → 10 (정답)
+        assert "(출처 10)" in renumber_content(after, cited, g, pool_chunk_ids=pool)
+
+    def test_pool_out_of_range_marker_removed(self):
+        c1 = uuid4()
+        out = renumber_content("본문 (출처 9)", [], {c1: 10}, pool_chunk_ids=[str(c1)])
+        assert "출처" not in out
