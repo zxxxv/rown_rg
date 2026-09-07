@@ -121,6 +121,39 @@ async def _apply_design_brief(
 _PLAN_FIELD_MAX_CHARS = 2000
 
 
+async def _commit_patent_query(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    payload: dict[str, Any] | None,
+    decision: dict[str, Any] | None = None,
+) -> None:
+    """승인된 특허 검색식을 config["_patent_query"]에 커밋 — 수집이 그대로 쓴다.
+
+    _commit_design_plan과 같은 계약이다: **사람이 고친 값(decision)이 AI 원안
+    (payload)보다 우선**하고, 원안은 payload에 남아 감사 이력이 유지된다. 커밋하지
+    않으면 게이트가 보여준 검색식은 안내문일 뿐이고 수집은 그것을 본 적 없이 돈다.
+    """
+    override = (decision or {}).get("patent_plan")
+    source = override if isinstance(override, dict) else (payload or {}).get("patent_plan")
+    if not isinstance(source, dict):
+        return
+    saved = {
+        key: source[key]
+        # 검색어·CPC는 여기 없다 - 검색어 정본은 목차이고 CPC는 BigQuery 전용이다.
+        for key in ("year_from", "year_to")
+        if key in source
+    }
+    if not saved:
+        return
+    project = await session.get(Project, project_id)
+    if project is None:
+        return
+    project.config = {**(project.config or {}), "_patent_query": saved}
+    logger.info(
+        "patent_query.committed", project_id=str(project_id), **{"cpc": saved.get("cpc_prefixes")}
+    )
+
+
 async def _commit_design_plan(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -846,6 +879,8 @@ async def resume_run(project_id: uuid.UUID, decision: dict[str, Any]) -> None:
                 # 계약으로 커밋. 목차를 고친 채 곧장 진행하면 계획이 옛 목차 기준이라
                 # 커밋하지 않는다(재계산 라운드를 돌면 새 계획이 커밋된다).
                 await _commit_design_plan(session, project_id, review.payload, decision)
+                # 특허 검색식도 같은 계약으로 커밋 — 수집이 이 값을 그대로 쓴다.
+                await _commit_patent_query(session, project_id, review.payload, decision)
         # 자료 풀 확정: 사람이 제외한 출처를 같은 커밋에서 is_included=false로 반영한다.
         n_excluded = 0
         if gate == ReviewGate.SOURCE_POOL.value:

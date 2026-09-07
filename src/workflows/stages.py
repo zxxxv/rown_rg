@@ -25,6 +25,7 @@ from src.clients.llm.exceptions import LLMClientError
 from src.clients.llm.token_tracker import token_context
 from src.clients.parser.base import strip_replacement_chars
 from src.core import app_settings
+from src.core.clock import now
 from src.core.config import settings
 from src.core.exceptions import IncompleteReportError
 from src.core.state import ProjectState
@@ -32,7 +33,12 @@ from src.core.types import SectionPlan, SourceRef, SourceType
 from src.services.generation.planner import plan_from_outline, plan_sections
 from src.services.indexing.raptor import RaptorBuilder, build_raptor_builder
 from src.services.indexing.web import WebSourceIndexer, build_web_source_indexer
-from src.services.research import ResearchResult, ResearchSpec, WebResearchService
+from src.services.research import (
+    ResearchResult,
+    ResearchSpec,
+    WebResearchService,
+    unfired_queries,
+)
 from src.services.research.web_research import collection_topic
 from src.services.retrieval.section import SectionRetriever
 from src.workflows import cancel
@@ -313,23 +319,36 @@ def _section_brief(sec: SectionPlan) -> str:
         parts.append("핵심: " + ", ".join(sec.key_points[:4]))
     if sec.analysts:
         parts.append("관점: " + ", ".join(sec.analysts))
-        # 관점의 검색 질의 템플릿을 수집기에 실어 보낸다(2026-08-31 전수 조사) —
-        # 이름만 나열하면 수집기는 그 관점이 요구하는 데이터(특허 출원 통계 등)를
-        # 검색할 이유를 모른다. 철강 실사고: 특허분석 에이전트의 "patent analysis"
-        # 질의가 수집·검색 어디에서도 발화되지 않아 특허 자료가 코퍼스에 0건이었고,
-        # 4.3절은 통계 없는 계획서가 됐다.
-        anchor = " ".join(f"{sec.chapter_title} {sec.title}".split())
-        rendered: list[str] = []
-        for name in sec.analysts:
-            for template in _analyst_query_catalog().get(name, [])[:2]:
-                if not isinstance(template, str):
-                    continue
-                q = " ".join(template.replace("{topic}", anchor).split())
-                if q and q not in rendered:
-                    rendered.append(q)
+        rendered = analyst_queries_for(sec)
         if rendered:
-            parts.append("필수 검색어: " + " / ".join(rendered[:_BRIEF_ANALYST_QUERIES_MAX]))
+            parts.append("필수 검색어: " + " / ".join(rendered))
     return " — ".join(parts)
+
+
+def analyst_queries_for(sec: SectionPlan) -> list[str]:
+    """절에 배정된 관점이 요구하는 검색 질의(렌더된 문자열).
+
+    관점의 검색 질의 템플릿을 수집기에 실어 보낸다(2026-08-31 전수 조사) — 이름만
+    나열하면 수집기는 그 관점이 요구하는 데이터(특허 출원 통계 등)를 검색할 이유를
+    모른다. 철강 실사고: 특허분석 에이전트의 "patent analysis" 질의가 수집·검색
+    어디에서도 발화되지 않아 특허 자료가 코퍼스에 0건이었고, 4.3절은 통계 없는
+    계획서가 됐다.
+
+    브리프 렌더와 **질의 실행 대장이 같은 목록을 봐야 한다**(2026-09-06) — 프롬프트에
+    실은 것과 발화 여부를 대조하는 것이 갈리면 대장이 거짓말을 한다.
+    """
+    if not sec.analysts:
+        return []
+    anchor = " ".join(f"{sec.chapter_title} {sec.title}".split())
+    rendered: list[str] = []
+    for name in sec.analysts:
+        for template in _analyst_query_catalog().get(name, [])[:2]:
+            if not isinstance(template, str):
+                continue
+            q = " ".join(template.replace("{topic}", anchor).split())
+            if q and q not in rendered:
+                rendered.append(q)
+    return rendered[:_BRIEF_ANALYST_QUERIES_MAX]
 
 
 def _search_anchor(state: ProjectState) -> str:
@@ -341,6 +360,24 @@ def _search_anchor(state: ProjectState) -> str:
     맡고, 제목이 빈 옛 프로젝트만 설명문으로 눕는다.
     """
     return state.title.strip() or state.topic
+
+
+# 한 장의 필수 검색어 상한 — 절마다 관점 질의를 다 합치면 재실행 라운드가
+# 검색 예산(research_max_uses)을 통째로 넘긴다. 앞 절이 장의 주 관점이다.
+_CHAPTER_REQUIRED_QUERIES_MAX = 8
+
+
+def _chapter_required_queries(state: ProjectState, section_titles: list[str]) -> list[str]:
+    """이 장에서 반드시 발화돼야 하는 검색어 — 절별 관점 질의의 합집합(중복 제거)."""
+    wanted = set(section_titles)
+    out: list[str] = []
+    for sec in state.section_plan:
+        if sec.title not in wanted:
+            continue
+        for q in analyst_queries_for(sec):
+            if q not in out:
+                out.append(q)
+    return out[:_CHAPTER_REQUIRED_QUERIES_MAX]
 
 
 def _chapter_groups(state: ProjectState) -> list[tuple[int, str, list[str]]]:
@@ -387,14 +424,15 @@ def _is_context_overflow_error(exc: Exception) -> bool:
     return _CONTEXT_OVERFLOW_SIGNAL in str(exc).lower()
 
 
-async def _collect_chapter(
+async def _collect_chapter_once(
     spec: ResearchSpec,
     *,
     model: str,
     project_id: UUID,
     chapter: int,
+    must_fire: list[str] | None = None,
 ) -> ResearchResult:
-    """챕터 1개 수집 — 회수(web_fetch)가 원인인 400이면 회수 횟수를 1로 줄여 1회 재시도.
+    """챕터 1개 수집 1콜 — 회수(web_fetch)가 원인인 400이면 회수 횟수를 1로 줄여 1회 재시도.
 
     두 가지가 같은 처방을 쓴다:
     - PDF 100페이지 400: 재시도가 없으면 큰 PDF 하나가 챕터를 통째로 0건으로 만든다
@@ -416,6 +454,7 @@ async def _collect_chapter(
             max_uses=settings.research_max_uses,
             max_fetch_uses=settings.research_max_fetch_uses,
             max_tokens=settings.research_max_tokens,
+            must_fire=must_fire,
         )
     except LLMClientError as exc:
         overflow = _is_context_overflow_error(exc)
@@ -434,7 +473,73 @@ async def _collect_chapter(
             max_uses=settings.research_max_uses,
             max_fetch_uses=1,
             max_tokens=settings.research_max_tokens,
+            must_fire=must_fire,
         )
+
+
+async def _collect_chapter(
+    spec: ResearchSpec,
+    *,
+    model: str,
+    project_id: UUID,
+    chapter: int,
+) -> ResearchResult:
+    """챕터 1개 수집 + **미발화 필수 검색어 재실행 1라운드**(2026-09-06).
+
+    1콜만 돌던 시절에는 필수 검색어를 프롬프트로 부탁하고 끝이었다 - 던졌는지 확인할
+    방법도, 안 던졌을 때 손쓸 방법도 없었다. 어댑터가 실제 발화 질의를 대장으로
+    남기게 되면서 비로소 "안 던진 것만 다시 던진다"가 가능해졌다.
+
+    재실행은 미발화가 있을 때만 1회 돈다 - 필수 검색어가 없는 장(관점 미배정)이나
+    전부 발화된 장은 추가 비용이 0이다. 같은 브리프로 다시 부르지 않고 미발화 목록만
+    넘기는 이유는, 같은 입력이면 모델이 같은 질의를 다시 고르기 때문이다.
+    """
+    first = await _collect_chapter_once(spec, model=model, project_id=project_id, chapter=chapter)
+    if not first.missing_queries:
+        return first
+    logger.warning(
+        "research.queries_unfired",
+        project_id=str(project_id),
+        chapter=chapter,
+        n_required=len(spec.required_queries),
+        n_fired=len(first.queries),
+        missing=first.missing_queries,
+    )
+    try:
+        second = await _collect_chapter_once(
+            spec,
+            model=model,
+            project_id=project_id,
+            chapter=chapter,
+            must_fire=first.missing_queries,
+        )
+    except LLMClientError as exc:
+        # 재실행 실패가 1차 수집을 버리게 하면 안 된다 - 대장에 미발화로 남기고 간다.
+        logger.warning(
+            "research.refire_failed", project_id=str(project_id), chapter=chapter, error=str(exc)
+        )
+        return first
+
+    by_url = {s.url: s for s in first.sources}
+    for src in second.sources:
+        if src.url not in by_url:
+            by_url[src.url] = src
+    fired = first.queries + [q for q in second.queries if q not in first.queries]
+    still_missing = unfired_queries(spec.required_queries, fired)
+    logger.info(
+        "research.refire_done",
+        project_id=str(project_id),
+        chapter=chapter,
+        n_new_sources=len(by_url) - len(first.sources),
+        still_missing=still_missing,
+    )
+    return first.model_copy(
+        update={
+            "sources": list(by_url.values()),
+            "queries": fired,
+            "missing_queries": still_missing,
+        }
+    )
 
 
 def _search_scope(state: ProjectState) -> str:
@@ -450,6 +555,200 @@ def _search_scope(state: ProjectState) -> str:
     return raw if raw in SEARCH_SCOPES else DEFAULT_SEARCH_SCOPE
 
 
+# 집계 기간(년). 기술성장주기(S-curve)를 보려면 10년은 있어야 한다.
+_PATENT_YEARS_BACK = 10
+
+
+def _patent_brief(state: ProjectState) -> dict | None:
+    """설계 브리프에 실을 특허 집계 계획(수집 전 공개용). 필요 절이 없으면 None.
+
+    LLM을 부르지 않는다 - 검색어의 정본은 목차(SectionPlan.patent_keyword)이고,
+    비면 절 제목에서 결정적으로 뽑는다. 화면이 예고한 것과 수집이 던지는 것이 같아야
+    이 게이트가 장식이 아니다(collection_topic의 교훈).
+    """
+    if not settings.patent_connector_enabled or not state.section_plan:
+        return None
+    from src.services.generation.design_brief import PATENT_DEFAULT_YEARS_BACK, patent_plan
+
+    saved = _patent_query_from_options(state.options) or {}
+    year_to = int(saved.get("year_to") or now().year)
+    return patent_plan(
+        state.section_plan,
+        year_from=int(saved.get("year_from") or year_to - PATENT_DEFAULT_YEARS_BACK),
+        year_to=year_to,
+    )
+
+
+def _patent_query_from_options(options: dict | None) -> dict | None:
+    """확정된 특허 검색식(config["_patent_query"]) 읽기 — 없으면 None."""
+    if not isinstance(options, dict):
+        return None
+    saved = options.get("_patent_query")
+    if not isinstance(saved, dict):
+        return None
+    out: dict = {}
+    # 검색어는 여기 없다 - 정본은 목차(SectionPlan.patent_keyword)다. 프로젝트 단위로
+    # 남는 것은 기간뿐이고, CPC·대상국은 BigQuery를 켠 경우에만 의미가 있어 뺐다
+    # (2026-09-06 결정: 국내 KIPRIS만으로 특허 절이 성립한다).
+    for key in ("year_from", "year_to"):
+        try:
+            value = int(saved.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value:
+            out[key] = value
+    return out or None
+
+
+async def _collect_patent_sources(state: ProjectState) -> list[SourceRef]:
+    """특허 데이터가 필요한 **절마다** 집계 자료를 만들어 넣는다.
+
+    웹검색으로는 특허 '기사'만 걸리고 '데이터'는 안 걸린다 - KIPRIS의 검색 결과
+    페이지는 JS/POST라 web_fetch로 읽히지 않고, 애초에 필요한 것이 문서가 아니라
+    집계 수치(연도별 출원 건수·상위 출원인·IPC 분포)라서 어느 페이지에도 통째로
+    존재하지 않는다. 철강 4.3이 '통계 없는 계획서'가 된 구조적 이유다.
+
+    **왜 절 단위인가**(2026-09-06 재판단): 한 보고서가 다루는 기술이 절마다 갈린다
+    (예타 4장이 수소환원제철·전기로·CCUS로 나뉘는 식). 프로젝트 단위 자료 하나면
+    그중 한 절만 맞는다. 절별로 만들면 각 절의 검색 질의가 자기 자료를 집어가므로
+    배분도 낫다 - 하나로 두면 모든 절이 같은 자료를 놓고 경쟁한다.
+
+    **검색어가 같은 절끼리는 자료를 공유한다.** 같은 검색어면 같은 집계가 나오므로
+    자료를 두 벌 만들 이유가 없고, KIPRIS 콜(월 1,000회)도 그만큼 아낀다.
+
+    자격증명이 없으면 빈 목록이다 - 커넥터 부재가 수집을 죽이면 안 된다.
+    """
+    if not settings.patent_connector_enabled or not state.section_plan:
+        return []
+    from src.services.retrieval.requirements import TYPE_PATENT, required_types
+
+    targets = [s for s in state.section_plan if TYPE_PATENT in required_types(s)]
+    if not targets:
+        return []
+
+    from src.services.research.patents import ForeignPatentClient, KiprisClient, PatentQuery
+    from src.services.research.patents.connector import build_patent_source
+    from src.services.research.patents.cpc import keyword_from_topic, suggest_patent_query
+
+    kipris = KiprisClient()
+    foreign = ForeignPatentClient()
+    if not kipris.available:
+        logger.info(
+            "research.patent_connector_unavailable",
+            project_id=str(state.project_id),
+            reason="KIPRIS 키 없음",
+        )
+        return []
+
+    topic = _search_anchor(state)
+    saved = _patent_query_from_options(state.options) or {}
+    year_to = int(saved.get("year_to") or now().year)
+    year_from = int(saved.get("year_from") or year_to - _PATENT_YEARS_BACK)
+    # 절별 검색어로 묶는다. 사람이 목차에서 적은 값이 1순위, 없으면 절 제목에서,
+    # 그것도 비면 보고서 제목에서 결정적으로 뽑는다(전부 비는 일은 없다).
+    groups: dict[str, list[SectionPlan]] = {}
+    for sec in targets:
+        keyword = (sec.patent_keyword or "").strip()
+        keyword = keyword or keyword_from_topic(sec.title) or keyword_from_topic(topic)
+        if keyword:
+            groups.setdefault(keyword, []).append(sec)
+    if not groups:
+        return []
+
+    indexer = await asyncio.to_thread(_web_indexer_factory)
+    refs: list[SourceRef] = []
+    for keyword, sections in groups.items():
+        labels = [f"{s.chapter_number}.{s.section_number} {s.title}" for s in sections]
+        step = f"특허 데이터 집계 · {keyword}"
+        emit_step(state.project_id, "research", step, "started")
+        # 해외 조회는 영문 용어가 있어야 한다 - 해외 DB는 한글 질의에 0건을 준다
+        # (2026-09-06 실측). 국문 검색어에서 한 번만 번역하고, 그 값은 자료의 방법론
+        # 절에 그대로 인쇄돼 사람이 검증할 수 있다.
+        keyword_en = ""
+        try:
+            keyword_en = (await suggest_patent_query(keyword)).keyword_en
+        except Exception:
+            logger.warning("research.patent_en_term_failed", keyword=keyword)
+        query = PatentQuery(
+            keyword=keyword,
+            keyword_en=keyword_en,
+            year_from=year_from,
+            year_to=year_to,
+        )
+        try:
+            collected = await build_patent_source(keyword, query, kipris=kipris, foreign=foreign)
+        except Exception:
+            # 외부 DB 장애·권한 변경이 수집 전체를 죽이지 않게 격리한다(절 단위).
+            logger.warning(
+                "research.patent_connector_failed",
+                project_id=str(state.project_id),
+                keyword=keyword,
+                exc_info=True,
+            )
+            emit_step(state.project_id, "research", step, "failed")
+            continue
+        if collected is None or not collected.content_md:
+            emit_step(state.project_id, "research", step, "failed")
+            continue
+
+        source_id = await indexer.stage(
+            project_id=state.project_id,
+            content_md=collected.content_md,
+            url=collected.url,
+            title=collected.title,
+            reliability=collected.reliability,
+            # 이 자료가 어느 절 것인지 박아 둔다 - 자료 게이트의 절별 커버리지와
+            # 편중 판정이 이걸 읽는다.
+            matched_sections=[s.title for s in sections],
+            page_age=str(year_to),
+            # 웹 검색이 아니라 API 집계다(0053) - 참고문헌 표기와 화면 구분이 갈린다.
+            source_type=SourceType.PATENT.value,
+        )
+        emit_step(state.project_id, "research", step, "completed")
+        logger.info(
+            "research.patent_source_added",
+            project_id=str(state.project_id),
+            keyword=keyword,
+            sections=labels,
+            n_chars=len(collected.content_md),
+        )
+        refs.append(
+            SourceRef(
+                id=source_id,
+                source_type=SourceType.PATENT,
+                title=collected.title or f"{keyword} 특허 동향 집계",
+                url=collected.url,
+                reliability=collected.reliability,
+                matched_sections=[s.title for s in sections],
+                preview=collected.content_md[:300],
+                has_content=True,
+            )
+        )
+    return refs
+
+
+def _record_queries(ledger: dict, chapter: int, result: ResearchResult) -> None:
+    """질의 실행 대장에 한 장의 결과를 적립(순서 보존·중복 제거).
+
+    대장은 두 가지를 답한다: "무엇을 검색했나"(fired)와 "요구했는데 끝내 안 던진
+    것"(missing). 후자가 비어 있지 않으면 그 장의 관점 데이터는 코퍼스에 없다고
+    봐야 한다 — 자료 게이트에서 사람이 볼 수 있어야 하는 사실이다.
+    """
+    fired: list[str] = ledger.setdefault("fired", [])
+    missing: list[str] = ledger.setdefault("missing", [])
+    for q in result.queries:
+        if q not in fired:
+            fired.append(q)
+    for q in result.missing_queries:
+        if q not in missing:
+            missing.append(q)
+    ledger.setdefault("by_chapter", {})[str(chapter)] = {
+        "fired": list(result.queries),
+        "missing": list(result.missing_queries),
+        "required": list(result.spec.required_queries),
+    }
+
+
 async def _collect_sources(
     state: ProjectState,
     *,
@@ -457,6 +756,7 @@ async def _collect_sources(
     target: int | None = None,
     ensure_coverage: bool = True,
     focus_titles: set[str] | None = None,
+    ledger: dict | None = None,
 ) -> list[SourceRef]:
     """챕터당 1콜 분할 수집 → URL 중복 제거 → 스테이징 → SourceRef 목록.
 
@@ -523,6 +823,12 @@ async def _collect_sources(
                     for sec in state.section_plan
                     if sec.title in set(section_titles)
                 ],
+                # 보충 패스는 필수 검색어 대조에서 뺀다 - 1차 패스가 이미 던졌는데
+                # _collect_chapter는 자기 콜의 발화만 보므로, 넘기면 같은 질의를
+                # 매 라운드 다시 던지는 낭비가 된다.
+                required_queries=(
+                    [] if supplement else _chapter_required_queries(state, section_titles)
+                ),
             )
             try:
                 with token_context(
@@ -573,6 +879,8 @@ async def _collect_sources(
                 continue
             n_ok += 1
             emit_step(pid, "research", label, "completed")
+            if ledger is not None:
+                _record_queries(ledger, ch_num, result)
             if result.coverage_gaps:
                 logger.warning(
                     "research.coverage_gaps",
@@ -715,6 +1023,7 @@ async def plan_brief(state: ProjectState) -> ProjectState:
         catalog=catalog,
         model_mode=mode,
         domain_context=domain_context,
+        patent=_patent_brief(state),
     )
     # 근거팩 겹침 실측(리허설 산출) — 첫 게이트(색인 전)엔 빈 목록, 재개방·재열람부터
     # 실린다. 질의 문자열 중복 경고가 못 보는 '결과 수렴' 재탕의 전조를 사람과
@@ -798,13 +1107,27 @@ async def collect(state: ProjectState) -> ProjectState:
     }
     usable_existing = sum(1 for s in state.sources if s.has_content)
     remaining = max(0, settings.research_min_sources - usable_existing)
-    refs = await _collect_sources(state, exclude_keys=exclude, target=remaining or None)
+    ledger: dict = {}
+    refs = await _collect_sources(
+        state, exclude_keys=exclude, target=remaining or None, ledger=ledger
+    )
     logger.info(
         "research.collected",
         project_id=str(state.project_id),
         n_sources=len(refs),
         n_existing=len(state.sources),
+        n_queries_fired=len(ledger.get("fired", [])),
+        queries_unfired=ledger.get("missing", []),
     )
+    state = state.model_copy(update={"research_ledger": ledger or None})
+    # 특허 집계 자료 - 웹검색이 구조적으로 못 찾는 종류라 별도 경로로 넣는다.
+    # 실패·미설정은 None이고 수집 결과에 영향이 없다.
+    try:
+        refs.extend(await _collect_patent_sources(state))
+    except Exception:
+        logger.warning(
+            "research.patent_stage_failed", project_id=str(state.project_id), exc_info=True
+        )
     emit_phase(pid, "research", "completed")
     # 재회수 승격분은 기존 껍데기 항목과 id가 같다 — 옛 버전을 걷어내고 병합.
     new_ids = {r.id for r in refs}
@@ -1170,6 +1493,12 @@ async def _rehearse(state: ProjectState) -> ProjectState:
         plan_fingerprint,
         store_rehearsal,
     )
+    from src.services.retrieval.requirements import (
+        concentration,
+        describe,
+        missing_types,
+        required_types,
+    )
     from src.services.retrieval.section import _rerank_query
 
     pid = state.project_id
@@ -1218,6 +1547,12 @@ async def _rehearse(state: ProjectState) -> ProjectState:
             flows_in.get(f"{section.chapter_number}.{section.section_number}", 0)
             >= _CONSTRUCTIVE_MIN_INFLOWS
         )
+        # 종류 판정 - 개수가 충분해도 그 절이 요구하는 **종류**의 근거가 없으면
+        # 그 절은 못 쓴다(철강 4.3: 특허 통계 0건인 특허분석 절이 ok로 통과).
+        # 결정적 패턴 판정이라 게이트를 흔드는 신호가 요동하지 않는다.
+        wanted = required_types(section)
+        type_gap = missing_types(section, citable) if band != BAND_EMPTY else wanted
+        conc = concentration(citable)
         raptor_gap = False
         if band == BAND_EMPTY and probe is not None:
             try:
@@ -1234,7 +1569,13 @@ async def _rehearse(state: ProjectState) -> ProjectState:
                 floor_passed=len(citable),
                 needed=needed,
                 hyde_used=hyde_used,
-                warnings={"constructive": constructive, "raptor_gap": raptor_gap},
+                warnings={
+                    "constructive": constructive,
+                    "raptor_gap": raptor_gap,
+                    "required_types": wanted,
+                    "missing_types": type_gap,
+                    "concentration": conc,
+                },
                 plan_hash=plan_fingerprint(section),
             )
         except Exception:
@@ -1255,8 +1596,27 @@ async def _rehearse(state: ProjectState) -> ProjectState:
                 "hyde_used": hyde_used,
                 "constructive": constructive,
                 "raptor_gap": raptor_gap,
+                "required_types": wanted,
+                "missing_types": type_gap,
+                "concentration": conc,
             }
         )
+        if type_gap and band != BAND_EMPTY:
+            logger.warning(
+                "rehearsal.type_gap",
+                project_id=str(pid),
+                section=label,
+                missing=describe(type_gap),
+                floor_passed=len(citable),
+            )
+        if conc.get("concentrated"):
+            logger.warning(
+                "rehearsal.concentrated",
+                project_id=str(pid),
+                section=label,
+                share=conc.get("share"),
+                top=conc.get("top_title"),
+            )
     if n_hyde and n_hyde / n_total > _HYDE_OVERUSE_RATIO:
         # 부족 절이 이만큼 많으면 개별 절 보강이 아니라 질의 설계 문제다 — HyDE 킬 기준
         # 판단(20절 중 15절 발동)에 쓰는 신호라 경고로 남긴다.
@@ -1277,12 +1637,24 @@ async def _rehearse(state: ProjectState) -> ProjectState:
             shared=o.get("shared_sources"),
         )
     gap_sections = [s for s in sections_report if s["band"] == BAND_EMPTY and not s["constructive"]]
+    # 개수는 찼는데 **종류**가 빈 절 - 지금까지 이 상태가 ok로 통과했다.
+    # 공백 절(gap_sections)과 같은 재개방 예산 안에서 다룬다: 재개방은 사람에게
+    # 자료 보강 기회를 주는 것이고, 예산을 넘으면 경고만 남기고 진행한다.
+    type_gap_sections = [
+        s
+        for s in sections_report
+        if s["missing_types"] and not s["constructive"] and s["band"] != BAND_EMPTY
+    ]
+    concentrated_sections = [s for s in sections_report if s["concentration"].get("concentrated")]
     opts = state.options if isinstance(state.options, dict) else {}
     try:
         reopens = int(opts.get("_rehearsal_reopens") or 0)
     except (TypeError, ValueError):
         reopens = 0
-    reopen = bool(gap_sections) and reopens < 2
+    blocking = bool(gap_sections) or bool(
+        type_gap_sections and settings.rehearsal_type_gate_enabled
+    )
+    reopen = blocking and reopens < 2
     report = {
         "index_version": version,
         "sections": sections_report,
@@ -1291,7 +1663,13 @@ async def _rehearse(state: ProjectState) -> ProjectState:
         "reopen": reopen,
         "reopens_used": reopens,
         # 재개방 예산 소진 후에도 공백 — 경고만 남기고 진행한다(분량은 작성이 깎는다).
-        "escalated": bool(gap_sections) and reopens >= 2,
+        "escalated": blocking and reopens >= 2,
+        "type_gap_sections": [
+            {"label": s["label"], "missing_types": s["missing_types"]} for s in type_gap_sections
+        ],
+        "concentrated_sections": [
+            {"label": s["label"], **s["concentration"]} for s in concentrated_sections
+        ],
     }
     logger.info(
         "rehearsal.done",
@@ -1300,6 +1678,8 @@ async def _rehearse(state: ProjectState) -> ProjectState:
             b: sum(1 for s in sections_report if s["band"] == b) for b in ("ok", "hyde", "empty")
         },
         n_hyde_used=sum(1 for s in sections_report if s["hyde_used"]),
+        n_type_gap=len(type_gap_sections),
+        n_concentrated=len(concentrated_sections),
         reopen=reopen,
     )
     update: dict = {"rehearsal": report}

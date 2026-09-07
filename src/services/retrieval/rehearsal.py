@@ -69,6 +69,7 @@ def plan_fingerprint(plan: SectionPlan) -> str:
             list(plan.key_points),
             list(plan.search_queries),
             list(plan.analysts),
+            plan.patent_keyword,
         ],
         ensure_ascii=False,
     )

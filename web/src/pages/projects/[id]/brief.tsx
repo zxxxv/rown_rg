@@ -20,6 +20,7 @@ import {
   type DesignBriefPayload,
   decideDesignBrief,
   getDesignBrief,
+  type PatentPlan,
   parseDesignBriefPayload,
 } from "@/api/checkpoints";
 import { ApiError } from "@/api/client";
@@ -32,13 +33,9 @@ import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HelpTip } from "@/components/ui/help-tip";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   type DraftChapter,
   draftId,
@@ -65,6 +62,7 @@ function toDraftChapters(sections: BriefSection[]): DraftChapter[] {
       direction: s.direction,
       key_points: s.key_points,
       analysts: s.analysts,
+      patent_keyword: "",
       builds_on: s.builds_on ?? [],
     });
   }
@@ -258,6 +256,78 @@ function ReviewSummary({
           {resolvedNote}
         </p>
       ) : null}
+    </div>
+  );
+}
+
+/** 특허 집계 계획 - 수집 **전에** 절별로 무엇을 검색할지 예고한다.
+
+    일반 검색 질의(절의 검색:)는 이미 이 화면에서 사전 공개되는데 특허만 사후에
+    보여주면 "무엇이 검색될지 미리 본다"는 이 게이트의 약속이 특허에서만 깨진다.
+
+    검색어는 **읽기 전용**이다 - 정본은 목차의 절별 입력이고, 여기서도 고치게 하면
+    정본이 둘이 되어 어긋난다. 표의 수치는 전부 DB 집계값이라 AI가 만들지 않는다. */
+function PatentPlanCard({
+  plan,
+  editable,
+  value,
+  onChange,
+}: {
+  plan: PatentPlan;
+  editable: boolean;
+  value: PatentEdits;
+  onChange: (next: PatentEdits) => void;
+}) {
+  const yearFrom = value.year_from ?? plan.year_from;
+  const yearTo = value.year_to ?? plan.year_to;
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-bg-secondary p-4">
+      <div className="flex items-start gap-2">
+        <Search className="mt-0.5 h-4 w-4 shrink-0 text-fg-secondary" />
+        <div className="flex flex-col gap-1">
+          <p className="text-sm font-medium text-fg">특허 데이터 수집 계획</p>
+          <p className="text-xs text-fg-secondary">
+            아래 절은 특허 통계가 있어야 쓸 수 있습니다. 검색어는 목차 화면에서 절마다 정합니다 -
+            고치려면 목차를 수정한 뒤 계획을 다시 계산하세요.
+          </p>
+        </div>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {plan.sections.map((s) => (
+          <li key={s.label} className="rounded-md bg-bg px-3 py-2 text-xs">
+            <span className="text-fg">{s.label}</span>
+            <span className="text-fg-tertiary"> - 검색어 </span>
+            <code className="font-mono text-fg-secondary">{s.keyword || "(없음)"}</code>
+            {s.from_user ? null : (
+              <span className="ml-1 text-[11px] text-fg-tertiary">(절 제목에서 자동)</span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label htmlFor="patent-year-from" className="flex flex-col gap-1">
+          <span className="text-[11px] text-fg-tertiary">출원연도 시작</span>
+          <Input
+            id="patent-year-from"
+            type="number"
+            value={yearFrom || ""}
+            disabled={!editable}
+            onChange={(e) => onChange({ ...value, year_from: Number(e.target.value) || 0 })}
+          />
+        </label>
+        <label htmlFor="patent-year-to" className="flex flex-col gap-1">
+          <span className="text-[11px] text-fg-tertiary">출원연도 끝</span>
+          <Input
+            id="patent-year-to"
+            type="number"
+            value={yearTo || ""}
+            disabled={!editable}
+            onChange={(e) => onChange({ ...value, year_to: Number(e.target.value) || 0 })}
+          />
+        </label>
+      </div>
+      <p className="text-[11px] text-fg-tertiary">조회 대상: {plan.databases.join(" · ")}</p>
+      <p className="text-[11px] text-fg-tertiary">{plan.note}</p>
     </div>
   );
 }
@@ -617,6 +687,9 @@ function FlowGraph({ brief }: { brief: DesignBriefPayload }) {
   );
 }
 
+/** 사람이 고친 특허 검색식(빈 필드는 원안 유지) */
+type PatentEdits = Partial<Pick<PatentPlan, "year_from" | "year_to">>;
+
 interface PlanFields {
   goal: string;
   source_strategy: string;
@@ -822,6 +895,7 @@ export default function BriefPage() {
   const [submitting, setSubmitting] = useState(false);
   // 절별 계획 수정본(label → fields) - 승인 시 AI 원안 대신 이것이 작성 계약으로 커밋된다.
   const [planEdits, setPlanEdits] = useState<Record<string, PlanFields>>({});
+  const [patentEdits, setPatentEdits] = useState<PatentEdits>({});
   const reviewId = gate?.review_point_id;
   // 재계산으로 게이트가 갈리면 수정본은 옛 계획 기준이라 버린다.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reviewId 변경만 감지
@@ -970,6 +1044,15 @@ export default function BriefPage() {
         outline,
         action,
         aiPlan: action === "replan" ? undefined : planOverride,
+        // 특허 검색식은 사람 수정본이 원안을 덮는다 - 안 고쳤으면 원안 그대로 보낸다
+        // (커밋이 있어야 수집이 그 값을 쓴다. 안 보내면 화면과 실행이 갈라진다).
+        patentPlan:
+          action === "replan" || !brief?.patent_plan
+            ? undefined
+            : {
+                year_from: patentEdits.year_from ?? brief.patent_plan.year_from,
+                year_to: patentEdits.year_to ?? brief.patent_plan.year_to,
+              },
       });
       // 재조회는 기다리지 않는다 - 결정 직후 서버가 다음 단계를 여는 동안 응답이 몇 초
       // 늦을 수 있고(모델 로드 등), 그동안 화면이 멈춘 것처럼 보였다(2026-08-15 지적).
@@ -1073,6 +1156,14 @@ export default function BriefPage() {
             />
             <div className="flex min-w-0 flex-col gap-4">
               <div id="check-dupq" className="scroll-mt-4">
+                {brief.patent_plan ? (
+                  <PatentPlanCard
+                    plan={brief.patent_plan}
+                    editable={gateOpen}
+                    value={patentEdits}
+                    onChange={setPatentEdits}
+                  />
+                ) : null}
                 <DuplicateWarning brief={brief} />
               </div>
               <div id="check-overlaps" className="scroll-mt-4">
@@ -1168,15 +1259,13 @@ export default function BriefPage() {
                                   </span>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-sm">
-                                  <p className="mb-1 font-medium">
-                                    경고가 걸린 절 {warnCount}개
-                                  </p>
+                                  <p className="mb-1 font-medium">경고가 걸린 절 {warnCount}개</p>
                                   <ul className="space-y-1 text-xs">
-                                    {(
-                                      warnDetailsByChapter.get(group.chapter_number) ?? []
-                                    ).map((line) => (
-                                      <li key={line}>{line}</li>
-                                    ))}
+                                    {(warnDetailsByChapter.get(group.chapter_number) ?? []).map(
+                                      (line) => (
+                                        <li key={line}>{line}</li>
+                                      ),
+                                    )}
                                   </ul>
                                 </TooltipContent>
                               </Tooltip>

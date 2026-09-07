@@ -79,6 +79,11 @@ export const OutlineSectionSchema = z.object({
   // required로 두면 파싱 실패가 ProjectSchema의 config.catch(DEFAULT)로 번져
   // **기존 프로젝트의 설정 화면이 통째로 기본값으로 둔갑**한다(조용한 열화).
   builds_on: z.array(z.string()).catch([]),
+  // 특허 검색어(KIPRIS 자유검색) - 특허 관점이 배정된 절에서만 의미가 있다.
+  // catch(""): 이 필드 이전 프로젝트의 config.outline에는 키가 없다. required면
+  // 파싱 실패가 config.catch(DEFAULT)로 번져 설정 화면이 통째로 기본값이 된다
+  // (builds_on catch와 같은 규약).
+  patent_keyword: z.string().catch(""),
 });
 export type OutlineSection = z.infer<typeof OutlineSectionSchema>;
 
@@ -187,6 +192,8 @@ export const SourceKindSchema = z.enum([
   "library",
   "upload",
   "web_search",
+  // 특허 커넥터의 KIPRIS API 집계(백엔드 0053). 백엔드 VALID_SOURCE_KINDS의 거울이다.
+  "patent",
 ]);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 

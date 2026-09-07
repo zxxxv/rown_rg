@@ -44,6 +44,50 @@ import {
 // 편집기가 둘로 갈리면 반드시 어긋나므로, 폼 결합(react-hook-form)은 전부
 // 래퍼 몫이고 여기는 순수 상태만 다룬다.
 
+// 보고서 제목·절 제목에 붙지만 특허 문헌에는 안 나오는 어휘.
+// 백엔드 patents/cpc._REPORT_WORDS의 거울이다 - 화면이 예고하는 자동 검색어와
+// 수집이 실제로 던지는 값이 갈라지면 미리보기가 거짓말이 된다.
+const REPORT_WORDS = new Set([
+  "동향",
+  "분석",
+  "방안",
+  "연구",
+  "조사",
+  "계획",
+  "수립",
+  "전략",
+  "검토",
+  "대응",
+  "활성화",
+  "추진",
+  "사업",
+  "과제",
+  "보고서",
+  "현황",
+  "전망",
+  "정책",
+  "관련",
+  "기술개발",
+  "개발",
+  "및",
+  "위한",
+  "통한",
+  "중심",
+  "기반",
+  "제고",
+  "확대",
+]);
+
+/** 절 제목에서 특허 검색어를 뽑는다 - 보고서 어휘를 걷고 가장 긴 토큰을 쓴다.
+ *  한국어 기술 용어는 합성어라 길수록 구체적이다(수소환원제철 vs 철강). */
+export function patentKeywordFromTitle(title: string): string {
+  const tokens = title
+    .split(/[^0-9A-Za-z가-힣]+/)
+    .filter((t) => t.length >= 2 && !REPORT_WORDS.has(t));
+  if (tokens.length === 0) return "";
+  return tokens.reduce((a, b) => (b.length > a.length ? b : a));
+}
+
 // 편집기 내부 초안 - _id는 리렌더·재정렬 안정용 클라이언트 전용 키(제출 시 제거).
 export interface DraftSection {
   _id: string;
@@ -53,6 +97,9 @@ export interface DraftSection {
   analysts: string[];
   /** 의존 계약("4.1"|"4.1(지표)"|"4.*") - 앞 절 확정값을 받아 쓴다(사실 대장 주입) */
   builds_on: string[];
+  /** 특허 검색어(KIPRIS 자유검색) - 특허 관점이 배정된 절에서만 쓴다.
+   *  비우면 절 제목에서 자동으로 뽑는다. */
+  patent_keyword: string;
 }
 
 export interface DraftChapter {
@@ -120,6 +167,7 @@ export function emptySection(): DraftSection {
     key_points: [""],
     analysts: [],
     builds_on: [],
+    patent_keyword: "",
   };
 }
 
@@ -138,6 +186,7 @@ export function fromPreset(detail: PresetDetail): DraftChapter[] {
       key_points: [...s.key_points],
       analysts: [...s.agents],
       builds_on: [...s.builds_on],
+      patent_keyword: "",
     })),
   }));
 }
@@ -187,6 +236,7 @@ export function fromOutline(outline: Outline): DraftChapter[] {
       builds_on: s.builds_on
         .map((b) => tokenToLabel(b, secLabelById, chNumById))
         .filter((b): b is string => b !== null),
+      patent_keyword: s.patent_keyword ?? "",
     })),
   }));
 }
@@ -207,6 +257,7 @@ export function toOutline(chapters: DraftChapter[]): Outline | undefined {
           key_points: s.key_points.map((k) => k.trim()).filter(Boolean),
           analysts: s.analysts,
           builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
+          patent_keyword: s.patent_keyword.trim(),
         })),
     }))
     .filter((ch) => ch.sections.length > 0);
@@ -225,6 +276,7 @@ export function toPresetChapters(chapters: DraftChapter[]): PresetChapterDetail[
           direction: s.direction.trim(),
           key_points: s.key_points.map((k) => k.trim()).filter(Boolean),
           agents: s.analysts,
+          patent_keyword: s.patent_keyword.trim(),
           builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
         })),
     }))
@@ -629,6 +681,16 @@ export function OutlineEditor({
         </div>
       </div>
 
+      {/* 제목이 결과 어디에 쓰이는지 - placeholder에만 두면 한 글자만 쳐도 사라져서,
+          나중에 돌아와 고칠 때는 볼 수 없다(2026-08-28 지적). 장·절마다 물음표를
+          달면 35절 프리셋에서 아이콘만 수십 개라, 목차 머리에 한 줄로 상주시킨다. */}
+      <p className="text-[11px] leading-relaxed text-fg-tertiary">
+        <span className="font-medium text-fg-secondary">장 제목</span>은 자료를 찾는 검색어에 함께
+        들어갑니다. <span className="font-medium text-fg-secondary">절 제목</span>은 목차와 본문
+        소제목에 그대로 실리고, 검색어에도 들어갑니다. 둘 다 무엇에 대한 것인지 드러나게 적을수록
+        좋습니다.
+      </p>
+
       {chapters.map((chapter, ci) => (
         <ChapterEditor
           key={chapter._id}
@@ -997,6 +1059,10 @@ function SectionEditor({
     section.analysts,
     analystsQuery.data ?? [],
   );
+  // 특허 관점이 배정됐는지 - 백엔드 판정(requirements._ANALYST_HINTS)의 거울이다.
+  // 개인 에이전트도 이름에 '특허'가 들어가면 같은 취급을 받으므로 부분 일치로 본다.
+  const needsPatentData = section.analysts.some((a) => a.includes("특허"));
+  const autoPatentKeyword = needsPatentData ? patentKeywordFromTitle(section.title) : "";
   // 접힌 줄에도 그 절의 상태가 보여야 한다 - 35절을 접어 두고도 어디가 비었는지 안다.
   const rowIssues = (["sectionTitle", "direction", "keyPoints", "analysts", "buildsOn"] as const)
     .map((f) => issueOf(f))
@@ -1079,7 +1145,7 @@ function SectionEditor({
           id={fieldId("sectionTitle")}
           value={section.title}
           maxLength={LIMITS.sectionTitle}
-          placeholder="절 제목을 적으세요. 목차와 본문 헤딩에 그대로 실립니다"
+          placeholder="절 제목을 적으세요. 목차와 본문 소제목에 그대로 실립니다"
           onChange={(e) => onChange({ ...section, title: e.target.value })}
           aria-invalid={titleIssue?.level === "blocker" ? "true" : undefined}
           className={cn("h-8 bg-bg", issueRing(titleIssue))}
@@ -1122,19 +1188,30 @@ function SectionEditor({
       {expanded ? (
         <>
           <Field
-            hint="작성 방향(권장). 이 절이 무엇을 논증해야 하는지 한 줄로 적습니다"
+            hint="작성 방향(권장) - 이 절에서 무엇을 밝힐지 한 줄로 적습니다"
             helpTitle="작성 방향은 무엇인가요?"
             help={
               <>
                 <p>
-                  이 절이 <b>무엇을 밝혀야 하는 글인지</b> 한 줄로 적는 칸입니다. 적은 문장이 본문을
+                  이 절이 <b>무엇을 밝히는 글인지</b> 한 줄로 적는 칸입니다. 여기 적은 문장이 본문을
                   쓰는 지시문에 그대로 들어갑니다.
                 </p>
                 <p>
-                  비워도 만들어지지만 그러면 절 제목만 보고 씁니다. 같은 제목이라도 "현황을
-                  나열"할지 "타당성을 논증"할지가 갈리므로 한 줄 적는 편이 낫습니다.
+                  비워 둬도 글은 만들어집니다. 다만 그때는 절 제목만 보고 쓰기 때문에, 제목이 같아도
+                  "현황을 나열"할지 "타당성을 논증"할지에 따라 결과가 달라집니다. 한 줄이라도 적어
+                  두는 편이 좋습니다.
                 </p>
-                <p>예: "관련 법령과 상위 계획에 비춘 국고 지원의 당위성 논증"</p>
+                <p>
+                  <b>프리셋이 적어 둔 문장은 일반론입니다.</b> "동 사업", "관련 법령"처럼 어느
+                  사업에나 맞는 말을 <b>내 사업 이름과 실제 법령 이름으로</b> 바꿔야 이 절이 내
+                  보고서의 글이 됩니다.
+                </p>
+                <p>
+                  일반: "관련 법령과 상위 계획에 비춘 국고 지원의 당위성 논증"
+                  <br />
+                  구체: "「수소경제법」과 제3차 기본계획(2026~2030)에 비춘 본 실증단지의 국고 지원
+                  당위성 논증"
+                </p>
               </>
             }
             issue={directionIssue}
@@ -1148,22 +1225,32 @@ function SectionEditor({
             />
           </Field>
           <Field
-            hint="핵심 포인트(필수). 이 절에서 반드시 다룰 항목입니다"
+            hint="핵심 포인트(필수) - 이 절에서 반드시 다룰 항목을 한 줄에 하나씩 적습니다"
             helpTitle="핵심 포인트는 무엇인가요?"
             help={
               <>
                 <p>
-                  이 절에 <b>반드시 들어가야 할 항목</b>을 한 줄에 하나씩 적습니다. 두 가지 일을
+                  이 절에 <b>반드시 들어가야 할 항목</b>을 한 줄에 하나씩 적습니다. 두 가지 역할을
                   합니다.
                 </p>
                 <p>
-                  첫째, <b>항목마다 자료 검색이 한 번씩</b> 돕니다. 항목이 곧 검색어가 되므로
-                  구체적일수록 좋은 자료가 붙습니다.
+                  첫째, <b>항목마다 자료 검색을 한 번씩</b> 합니다. 적은 항목이 그대로 검색어가
+                  되므로, 구체적으로 적을수록 좋은 자료가 붙습니다.
                 </p>
                 <p>
-                  둘째, 다 썼는지 확인하는 <b>체크리스트</b>가 됩니다.
+                  둘째, 빠뜨린 내용이 없는지 확인하는 <b>체크리스트</b>가 됩니다.
                 </p>
-                <p>예: "상위 계획 연계", "추진 경위", "총사업비 규모"</p>
+                <p>
+                  그래서 <b>프리셋 문구를 그대로 두면 안 됩니다.</b> "상위 계획 연계"로 검색하면
+                  아무 사업의 아무 계획이나 걸립니다. <b>고유명사·연도·수치</b>를 넣어야 내 사업
+                  자료가 붙습니다.
+                </p>
+                <p>
+                  일반: "상위 계획 연계", "추진 경위", "총사업비 규모"
+                  <br />
+                  구체: "제3차 수소경제 기본계획 연계", "2024년 예타 통과 경위", "총사업비 4,200억원
+                  산출근거"
+                </p>
               </>
             }
             issue={keyPointsIssue}
@@ -1178,23 +1265,30 @@ function SectionEditor({
           </Field>
           <div id={fieldId("analysts")}>
             <p className="mb-1 flex items-center gap-1 text-[11px] text-fg-tertiary">
-              <span>담당 에이전트(권장). 이 절을 쓰는 관점과 목표 분량을 정합니다</span>
+              <span>담당 에이전트(권장) - 이 절을 어떤 관점에서 얼마나 길게 쓸지 정합니다</span>
               <HelpTip title="담당 에이전트란?">
                 <p>
                   사람이 아니라 <b>글을 쓰는 관점</b>입니다. "시장분석"을 고르면 시장 분석가의
-                  시각과 분량 기준으로, "정책동향"을 고르면 정책 담당자의 시각으로 그 절을 씁니다.
+                  시각으로, "정책동향"을 고르면 정책 담당자의 시각으로 그 절을 씁니다. 관점마다 목표
+                  분량도 함께 정해집니다.
                 </p>
                 <p>
-                  고른 에이전트는 <b>검색어도 함께 정합니다</b>. 관점마다 찾는 자료가 다릅니다.
+                  고른 관점에 따라 <b>찾아오는 자료도 달라집니다</b>. 에이전트마다 자기 관점의
+                  검색어를 따로 쓰기 때문입니다.
                 </p>
                 <p>
-                  안 고르면 기본 규칙만 적용되고 <b>목표 분량이 없어 절이 짧아집니다</b>.
-                  <b> 절당 2~3개를 권장합니다</b> - 실측에서 1개짜리 절은 근거 20~24개로 목표
-                  분량의 60~75%에 그쳤고, 여러 관점을 준 절은 근거 75개로 목표를 채웠습니다.
+                  <b>절당 2~{AGENTS_WARN_THRESHOLD}개를 권장합니다.</b> 하나만 고른 절은 자료가
+                  모자라 목표 분량의 60~75%밖에 채우지 못했고, 여러 관점을 준 절은 목표를
+                  채웠습니다. 하나도 고르지 않으면 목표 분량이 없어 절이 더 짧아집니다.
                 </p>
                 <p>
-                  많이 넣을수록 검색이 여러 벌 돌아 <b>비용이 늘고</b>(실측 절당 +50~70%) 효율은
-                  3개 언저리부터 꺾입니다. 3개 초과는 경고가 뜨고, 8개 초과는 저장되지 않습니다.
+                  다만 많이 고를수록 검색을 여러 번 하게 되어 <b>비용이 늘어납니다</b>(하나 늘
+                  때마다 그 절 비용이 50~70% 증가). {AGENTS_WARN_THRESHOLD}개를 넘으면 경고가 뜨고,{" "}
+                  {MAX_AGENTS_PER_SECTION}개를 넘으면 저장되지 않습니다.
+                </p>
+                <p>
+                  고른 순서대로 칩에 번호가 붙습니다. 그 순서 그대로 관점이 실리니, 이 절에서 가장
+                  중요한 관점을 먼저 고르세요.
                 </p>
               </HelpTip>
             </p>
@@ -1204,6 +1298,45 @@ function SectionEditor({
             />
             <IssueNote issue={analystIssue} />
           </div>
+          {/* 특허 검색어는 **담당 에이전트 바로 아래**에 둔다(2026-09-07 실측).
+            절 블록 맨 아래에 뒀더니 관점을 고른 순간 칸이 화면 밖(top 2086px)에
+            생겨, 사용자에게는 "골랐는데 아무 일도 안 일어난" 것으로 보였다.
+            고르는 자리와 반응하는 자리가 떨어지면 반응이 없는 것과 같다. */}
+          {needsPatentData ? (
+            <Field
+              hint="특허 검색어 - 이 절의 특허 통계를 KIPRIS에서 찾을 핵심 기술 용어입니다"
+              helpTitle="특허 검색어는 어떻게 적나요?"
+              help={
+                <>
+                  <p>
+                    특허 관점을 배정한 절이라 특허 출원 통계가 필요합니다. 여기 적은 말로 KIPRIS를
+                    검색해 연도별 출원 건수·상위 출원인·IPC 분포·대표 특허의 청구항을 자료로 만들어
+                    넣습니다.
+                  </p>
+                  <p>
+                    핵심 기술 용어 한두 단어가 좋습니다(예: 수소환원제철). 검색이 단어를 모두
+                    포함하는 문헌만 찾으므로 "동향·분석·방안" 같은 말을 붙이면 결과가 0건이 됩니다.
+                  </p>
+                  <p>
+                    비워 두면 절 제목에서 자동으로 뽑고, 절 제목에서 뽑을 말이 없으면 보고서
+                    제목에서 뽑습니다.
+                  </p>
+                </>
+              }
+            >
+              <Input
+                id={fieldId("patentKeyword")}
+                value={section.patent_keyword}
+                placeholder={
+                  autoPatentKeyword
+                    ? `예: 수소환원제철 (비우면 "${autoPatentKeyword}")`
+                    : "예: 수소환원제철 (비우면 보고서 제목에서 뽑습니다)"
+                }
+                onChange={(e) => onChange({ ...section, patent_keyword: e.target.value })}
+                className="h-8 bg-bg text-sm"
+              />
+            </Field>
+          ) : null}
           {/* '앞 절 이어받기' 입력 칸은 걷어냈다(2026-08-26 결정).
               이어받기와 **작성 순서는 한 질문**이다 - 앞 절 내용이 있어야 쓸 수 있으니
               순차로 쓰는 것이고, 그래서 둘을 따로 물으면 사람이 두 번 답해야 한다.
@@ -1212,27 +1345,64 @@ function SectionEditor({
               안 적었다 - 예타 프리셋 146절 중 5절, v6 런 주입 적립 0건.
               프리셋이 이미 적어 둔 값은 그대로 정본이라 AI가 덮지 않는다. */}
           {section.builds_on.length > 0 ? (
-            <p className="pl-8 text-[11px] text-fg-tertiary">
-              이어받기: <span className="text-fg-secondary">{section.builds_on.join(", ")}</span>
+            <p className="flex flex-wrap items-center gap-1 pl-8 text-[11px] text-fg-tertiary">
+              <span>
+                이어받기: <span className="text-fg-secondary">{section.builds_on.join(", ")}</span>
+              </span>
+              <HelpTip title="이어받기란?">
+                <p>
+                  이 절이 <b>앞의 다른 절 내용을 받아 이어 쓴다</b>는 표시입니다. 옆에 적힌 번호가
+                  그 대상 절입니다.
+                </p>
+                <p>
+                  그래서 이 절은 <b>가리킨 절들보다 나중에 쓰입니다</b>. 앞 절에서 이미 말한 것을
+                  다시 설명하지 않고, 그 내용을 전제로 삼아 이어 갑니다.
+                </p>
+                <p>
+                  이 값은 여기서 고치지 않습니다. 프리셋이 적어 둔 값이 있으면 그대로 쓰고,
+                  <b>목차 전체에 한 곳도 없을 때만</b> 본문 작성이 시작될 때 AI가 절 사이 순서를 한
+                  번 뽑아 채웁니다.
+                </p>
+                <p>
+                  절을 지우거나 순서를 바꾸면 번호가 밀려 엉뚱한 절을 가리킬 수 있습니다. 그럴 때는
+                  오른쪽 '생성 준비'에 사유가 뜨니 그 안내대로 고쳐 주세요.
+                </p>
+              </HelpTip>
             </p>
           ) : null}
           {/* 이 절이 실제로 무엇으로 검색되는지 - 장 제목이 함께 들어간다는 사실을
             설명문으로 말하는 대신 결과를 보여준다. 확정 값은 실행 후 설계 검토 화면이
             서버에서 계산해 다시 보여준다. */}
           {query ? (
-            <p className="pl-8 text-[11px] text-fg-tertiary">
-              검색:{" "}
-              <code
-                className={cn("font-mono", duplicated ? "text-fg-danger" : "text-fg-secondary")}
-              >
-                {query}
-              </code>
-              {duplicated ? <span className="text-fg-danger"> (다른 절과 겹칩니다)</span> : null}
+            <p className="flex flex-wrap items-center gap-1 pl-8 text-[11px] text-fg-tertiary">
+              <span>
+                이 절 검색어:{" "}
+                <code
+                  className={cn("font-mono", duplicated ? "text-fg-danger" : "text-fg-secondary")}
+                >
+                  {query}
+                </code>
+                {duplicated ? <span className="text-fg-danger"> (다른 절과 겹칩니다)</span> : null}
+              </span>
+              <HelpTip title="이 검색어는 어디서 나온 건가요?">
+                <p>
+                  <b>장 제목과 절 제목을 합쳐</b> 만든 말입니다. 자료를 모을 때 실제로 이 말로
+                  찾습니다. 위에서 제목을 고치면 여기도 바로 바뀝니다.
+                </p>
+                <p>
+                  <b>"다른 절과 겹칩니다"</b>는 두 절이 똑같은 말로 찾는다는 뜻입니다. 검색 결과도
+                  똑같이 나오므로 두 절이 같은 자료를 인용하고 비슷한 글이 됩니다.
+                </p>
+                <p>
+                  고치는 방법은 <b>절 제목을 서로 다르게</b> 적는 것입니다. "현황"·"현황 분석"처럼
+                  비슷하면 갈라지지 않으니, 각 절이 무엇을 다루는지가 제목에 드러나게 바꿔 주세요.
+                </p>
+              </HelpTip>
             </p>
           ) : null}
           {agentQueries.length > 0 ? (
             <p className="pl-8 text-[11px] text-fg-tertiary">
-              에이전트 검색:{" "}
+              에이전트별 검색어:{" "}
               <code className="font-mono text-fg-secondary">{agentQueries.join(" · ")}</code>
             </p>
           ) : null}
@@ -1380,6 +1550,9 @@ function KeyPointsEditor({
         <Plus className="mr-1 h-3.5 w-3.5" aria-hidden />
         핵심 포인트 추가
       </Button>
+      <p className="text-[11px] text-fg-tertiary">
+        Enter를 누르면 다음 항목이 생기고, 여러 줄을 한 번에 붙여넣으면 줄마다 항목으로 나뉩니다.
+      </p>
     </div>
   );
 }
@@ -1518,14 +1691,20 @@ function AnalystPicker({
   const n = selected.length;
   const countHint =
     n > MAX_AGENTS_PER_SECTION
-      ? { text: `상한 ${MAX_AGENTS_PER_SECTION}명 초과 - 저장 불가`, cls: "text-fg-danger" }
+      ? {
+          text: `${n}명 - ${MAX_AGENTS_PER_SECTION}명까지만 저장됩니다`,
+          cls: "text-fg-danger",
+        }
       : n > AGENTS_WARN_THRESHOLD
-        ? { text: `${n}명 - 권장(2~3명) 초과, 비용 증가`, cls: "text-fg-warning" }
+        ? {
+            text: `${n}명 - 권장(2~${AGENTS_WARN_THRESHOLD}명)보다 많아 비용이 늘어납니다`,
+            cls: "text-fg-warning",
+          }
         : n >= 2
-          ? { text: `${n}명 - 적정`, cls: "text-fg-success" }
+          ? { text: `${n}명 - 적당합니다`, cls: "text-fg-success" }
           : n === 1
-            ? { text: "1명 - 분량 목표에 근거가 부족합니다, 2~3명 권장", cls: "text-fg-warning" }
-            : { text: "권장 2~3명", cls: "text-fg-tertiary" };
+            ? { text: "1명 - 자료가 모자라 절이 짧아집니다, 2~3명 권장", cls: "text-fg-warning" }
+            : { text: "2~3명 권장", cls: "text-fg-tertiary" };
 
   return (
     <details className="group rounded border border-border bg-bg">
@@ -1541,6 +1720,10 @@ function AnalystPicker({
         <span className={countHint.cls}>{countHint.text}</span>
       </summary>
       <div className="flex flex-wrap gap-1.5 border-t border-border p-3">
+        <p className="w-full text-[11px] text-fg-tertiary">
+          고른 순서대로 번호가 붙고, 그 순서 그대로 관점이 실립니다. 가장 중요한 관점을 먼저
+          고르세요.
+        </p>
         {analystsQuery.isLoading ? (
           <p className="text-xs text-fg-tertiary">카탈로그 불러오는 중…</p>
         ) : (

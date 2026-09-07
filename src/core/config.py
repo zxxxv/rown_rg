@@ -148,16 +148,13 @@ class Settings(BaseSettings):
     research_min_sources: int = 40
     # ── 특허 커넥터 ────────────────────────────────────────────────────
     # 웹검색으로는 특허 '기사'만 걸리고 '데이터'는 안 걸린다(철강 4.3: 코퍼스
-    # 특허 자료 0건). 두 소스는 서로 독립이라 한쪽만 설정해도 그쪽 표는 실린다.
+    # 특허 자료 0건). 자료원은 KIPRIS Plus 하나이고, 같은 키로 국내(특허·실용)와
+    # 해외(US·EP·WO·JP·CN)를 조회한다 — BigQuery는 출원국 축 때문에 붙였다가
+    # KIPRIS 해외특허가 같은 것을 준다는 실측(2026-09-06)으로 걷어냈다.
     patent_connector_enabled: bool = True
-    # Google Patents Public Data를 조회할 GCP 프로젝트. 비면 BigQuery 경로 비활성.
-    patent_bigquery_project: str = ""
-    # 쿼리 1건이 스캔해도 되는 상한(GB). BigQuery는 스캔 컬럼 크기로 과금되고
-    # 무료분이 월 1 TiB다 — dry-run으로 먼저 재서 넘으면 아예 안 돌린다.
-    # 50GB면 무료분의 5%이고, CPC 기반 집계는 보통 이 훨씬 아래다.
-    patent_bigquery_max_scan_gb: float = 50.0
-    # KIPRIS Plus(공공데이터포털) 서비스키. 개발계정은 월 1,000회 무료라
-    # 연도별 건수는 totalCount만 읽어 연도당 1콜로 쓴다(kipris.MAX_CALLS_PER_RUN).
+    # KIPRIS Plus 서비스키(plus.kipris.or.kr → 데이터 신청 → Open API).
+    # 월 1,000회 무료라 연도별 건수는 totalCount만 읽어 연도당 1콜로 쓴다
+    # (kipris.MAX_CALLS_PER_RUN이 런당 상한).
     kipris_service_key: str = ""
     # 리허설의 **종류** 판정으로도 자료 게이트를 다시 열지(개수 판정과 같은 예산 안).
     # 끄면 종류 공백은 경고·게이트 표시로만 남고 흐름을 멈추지 않는다. 켜 두는 이유:

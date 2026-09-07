@@ -30,6 +30,23 @@ _MIN_KEEP = 3
 # 이게 없으면 캡이 작은 절(top_k가 작을 때)에서 한 자료당 1~2개로 쪼개져 맥락이 끊긴다.
 _MIN_PER_SOURCE = 3
 
+# 자료 등급 → 리랭커 점수 가중치. **감점만 한다** — 등급이 없는 자료(업로드·라이브러리)가
+# 기본값 1.0으로 중립이 되어야 하기 때문이다. 올려주는 방식이면 사용자가 직접 올린
+# 파일이 이유 없이 뒤로 밀린다.
+#
+# 크기는 동점 처리 수준으로 작게 잡았다. 등급은 도메인으로 정해지는 거친 신호라
+# 관련성을 뒤집을 권한을 주면 안 된다 — 개인 블로그의 정확한 수치가 정부 보도자료의
+# 일반론에 밀리는 것은 개선이 아니다. 실측 후 조정한다.
+_RELIABILITY_WEIGHTS: dict[str, float] = {"high": 1.0, "medium": 0.95, "low": 0.85}
+# low 자료가 한 절의 근거를 몰아 가지 못하게 출처별 상한을 절반으로 조인다.
+_LOW_SOURCE_CAP_RATIO = 0.5
+
+
+def reliability_weight(hit: SearchHit) -> float:
+    """청크가 속한 자료의 등급 가중치(미상·미지정은 1.0)."""
+    grade = hit.metadata.get("reliability")
+    return _RELIABILITY_WEIGHTS.get(grade, 1.0) if isinstance(grade, str) else 1.0
+
 
 def _cap_per_source(ranked: list[SearchHit], cap: int) -> list[SearchHit]:
     """한 출처가 절당 근거 슬롯을 독점하지 못하게 나눈다(순위 순서는 보존).
@@ -47,13 +64,17 @@ def _cap_per_source(ranked: list[SearchHit], cap: int) -> list[SearchHit]:
     다양성은 고를 게 있을 때만 사는 것이다.
     """
     per_source = max(_MIN_PER_SOURCE, int(cap * settings.retrieval_source_cap_ratio))
+    # 등급이 낮은 자료는 상한을 절반으로 — 한 블로그 글이 절 근거의 절반을 차지하는
+    # 것을 막는다. 상한 자체를 없애지는 않는다(자료가 그것뿐인 절도 있다).
+    low_cap = max(1, int(per_source * _LOW_SOURCE_CAP_RATIO))
     picked: list[int] = []
     deferred: list[int] = []
     used: dict[UUID, int] = {}
     for i, hit in enumerate(ranked):
         if len(picked) >= cap:
             break
-        if used.get(hit.source_id, 0) >= per_source:
+        limit = low_cap if hit.metadata.get("reliability") == "low" else per_source
+        if used.get(hit.source_id, 0) >= limit:
             deferred.append(i)
             continue
         picked.append(i)
@@ -187,10 +208,17 @@ async def rerank_hits(
             "original_score": hit.score,
             "original_score_source": hit.score_source,
         }
+        # 자료 등급을 점수 축에 태운다(2026-09-06). 그전까지 reliability는 수집이
+        # 라벨만 붙이고 게이트 화면에만 보이던 죽은 신호였다 — 개인 블로그 청크와
+        # 국책연구원 PDF 청크가 리랭커 점수만으로 동등하게 경쟁했다.
+        weight = reliability_weight(hit)
+        if weight != 1.0:
+            merged_metadata["reranker_score"] = new_score
+            merged_metadata["reliability_weight"] = weight
         rescored.append(
             hit.model_copy(
                 update={
-                    "score": new_score,
+                    "score": new_score * weight,
                     "score_source": "reranker",
                     "metadata": merged_metadata,
                 }

@@ -203,6 +203,10 @@ def plan_from_outline(outline: dict[str, Any]) -> list[SectionPlan]:
                     if isinstance(analysts, list)
                     else [],
                     builds_on=builds_on,
+                    # 특허 검색어 — 목차 화면에서 사람이 적는다(특허분석 절만 해당).
+                    patent_keyword=(
+                        kw.strip() if isinstance(kw := sec.get("patent_keyword"), str) else ""
+                    ),
                     min_chars=_volume_field(sec, "min_chars"),
                     max_chars=_volume_field(sec, "max_chars"),
                 )

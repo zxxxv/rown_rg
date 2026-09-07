@@ -55,7 +55,9 @@ class ProjectSource(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "source_type IN ('library', 'upload', 'web_search')",
+            # 'patent' = 특허 커넥터 API 집계(0053). 웹 검색이 아니라서 참고문헌
+            # 표기와 게이트 표시가 갈린다 — 값이 사실과 맞아야 그 분기가 성립한다.
+            "source_type IN ('library', 'upload', 'web_search', 'patent')",
             name="project_sources_source_type_check",
         ),
         CheckConstraint(

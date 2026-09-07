@@ -46,7 +46,8 @@ export type OutlineField =
   | "direction"
   | "keyPoints"
   | "analysts"
-  | "buildsOn";
+  | "buildsOn"
+  | "patentKeyword";
 
 export type IssueTarget =
   | { kind: "field"; elementId: string }
@@ -311,7 +312,7 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
       // 옮길 때 어긋나고, 위치와 다른 번호는 본문 제목이 그 번호로 쓰인다(2026-09-04
       // 실사고: 핵심 포인트 "2.1.1 글로벌…"이 1.1절 본문 헤딩 "# 2.1"로 출력됐다).
       const posLabel = `${ci + 1}.${si + 1}`;
-      const leadingNumber = (text: string) => /^\d+(?:[.\-]\d+)+/.exec(text)?.[0] ?? null;
+      const leadingNumber = (text: string) => /^\d+(?:[.-]\d+)+/.exec(text)?.[0] ?? null;
       const isForeign = (num: string) => num !== posLabel && !num.startsWith(`${posLabel}.`);
       const titleNum = leadingNumber(title);
       if (titleNum) {

@@ -41,6 +41,10 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+# 원문을 project_sources.metadata_에 담아 두고 게이트 뒤에 색인하는 유형.
+# 파일 소스(upload·library)는 파싱 결과가 chunks에만 있어 이 경로를 타지 않는다.
+INLINE_CONTENT_TYPES = ("web_search", "patent")
+
 Track = str  # "content" | "style"
 Reliability = str  # "high" | "medium" | "low"
 
@@ -81,6 +85,7 @@ class WebSourceIndexer:
         reliability: Reliability | None = None,
         matched_sections: list[str] | None = None,
         page_age: str | None = None,
+        source_type: str = "web_search",
     ) -> UUID:
         """웹 출처 1건을 project_sources에 저장하고 source_id를 반환(임베딩 안 함).
 
@@ -130,7 +135,7 @@ class WebSourceIndexer:
                 ProjectSource(
                     id=source_id,
                     project_id=project_id,
-                    source_type="web_search",
+                    source_type=source_type,
                     title=title,
                     url=url,
                     reliability=reliability,
@@ -152,7 +157,10 @@ class WebSourceIndexer:
                     await session.execute(
                         select(ProjectSource).where(
                             ProjectSource.project_id == project_id,
-                            ProjectSource.source_type == "web_search",
+                            # 특허 커넥터 산출물(patent)도 본문을 metadata에 담아
+                            # 같은 경로로 색인된다 - 여기서 빠지면 그 자료가 조용히
+                            # 코퍼스에서 사라진다(2026-09-07 유형 분리 시 발견).
+                            ProjectSource.source_type.in_(INLINE_CONTENT_TYPES),
                             ProjectSource.is_included.is_(True),
                         )
                     )
