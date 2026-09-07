@@ -117,6 +117,32 @@ class TestMethodology:
         """자유검색은 초록 언급까지 센다 - 과대 해석을 막는 단서다."""
         assert "초록·청구범위" in _doc(domestic_counts=[KiprisYearCount(2024, 5)])
 
+    def test_morpheme_caveat_is_dropped_when_quoted(self):
+        """따옴표로 묶었으면 조각으로 나뉘지 않는다 - 그 단서를 달면 거짓이다."""
+        doc = build_document(
+            "수소환원제철",
+            PatentQuery(keyword='"수소환원제철"'),
+            domestic_counts=[KiprisYearCount(2024, 5)],
+            domestic_records=[],
+        )
+        assert "조각으로 나뉘어" not in doc
+
+    def test_field_qualified_search_is_described_as_narrow(self):
+        """`TL=[...]`은 명칭만 훑는다.
+
+        범위 설명을 자유검색 기준으로 박아 두면, 1건짜리 좁은 검색을 "초록·청구범위까지
+        포함해 넓게 잡힌다"고 소개하게 된다(2026-09-07).
+        """
+        doc = build_document(
+            "수소환원제철",
+            PatentQuery(keyword="TL=[수소환원]*IPC=[C21B]"),
+            domestic_counts=[KiprisYearCount(2024, 5)],
+            domestic_records=[],
+        )
+        assert "검색 필드를 지정했다" in doc
+        assert "넓게 잡히므로" not in doc
+        assert "조각으로 나뉘어" not in doc
+
 
 class TestDetailSection:
     def test_claims_and_national_rnd_are_rendered(self):

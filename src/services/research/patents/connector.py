@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import re
+
 import structlog
 
 from src.core.clock import now
@@ -38,6 +40,11 @@ from src.services.research.patents.query import PatentQuery
 from src.services.research.web_research import CollectedSource
 
 logger = structlog.get_logger(__name__)
+
+# KIPRIS 검색식의 필드 지정(`TL=[...]` 명칭 · `AB=[]` 초록 · `CL=[]` 청구범위 ·
+# `IPC=[]` 분류). 담당자가 KIPRIS 화면에서 쓰던 식을 그대로 붙여 넣으므로 여기까지
+# 온다 — 방법론 절의 범위 설명이 이 여부에 따라 갈린다.
+_FIELD_QUALIFIED = re.compile(r"[A-Za-z]{2,4}\s*=\s*\[")
 
 # 이 자료의 참고문헌 표기용 식별자 — URL이 아니라 DB 이름이 출처다.
 KIPRIS_SOURCE_URL = "https://plus.kipris.or.kr/"
@@ -258,16 +265,25 @@ def _methodology(
         f"- 검색식: {query.describe()}",
     ]
     if domestic:
-        lines.append(
-            "- 국내 자유검색은 발명의 명칭뿐 아니라 **초록·청구범위에 해당 용어가 언급된 "
-            "건**을 포함한다 — 핵심 특허만 센 수치보다 넓게 잡히므로 해석에 유의."
-        )
-        if '"' not in query.keyword:
+        # 범위 설명은 **검색식이 실제로 무엇을 훑었는지**에 맞춘다. 담당자가
+        # `TL=[...]`로 명칭만 지정했는데 "초록·청구범위까지 포함해 넓게 잡힌다"고
+        # 적으면, 1건짜리 검색을 넓은 검색으로 소개하는 셈이다(2026-09-07).
+        if _FIELD_QUALIFIED.search(query.keyword):
             lines.append(
-                "- 한국어 검색어는 조각으로 나뉘어 대조되므로, 용어가 통째로 쓰인 문헌보다 "
-                '넓게 잡힌다(실측: `수소환원제철` 266건 vs 큰따옴표로 묶은 `"수소환원제철"` '
-                "10건, 2024년 출원). 좁게 세려면 검색식에 큰따옴표를 쓴다."
+                "- 국내 검색식이 검색 필드를 지정했다(TL 명칭·AB 초록·CL 청구범위·IPC 분류). "
+                "지정한 필드 안에서만 대조하므로 전체 자유검색보다 좁게 잡힌다."
             )
+        else:
+            lines.append(
+                "- 국내 자유검색은 발명의 명칭뿐 아니라 **초록·청구범위에 해당 용어가 언급된 "
+                "건**을 포함한다 — 핵심 특허만 센 수치보다 넓게 잡히므로 해석에 유의."
+            )
+            if '"' not in query.keyword:
+                lines.append(
+                    "- 한국어 검색어는 조각으로 나뉘어 대조되므로, 용어가 통째로 쓰인 문헌보다 "
+                    '넓게 잡힌다(실측: `수소환원제철` 266건 vs 큰따옴표로 묶은 `"수소환원제철"` '
+                    "10건, 2024년 출원). 좁게 세려면 검색식에 큰따옴표를 쓴다."
+                )
     if foreign:
         lines.append(
             "- 해외 검색은 관청별로 따로 던진다(관청당 1회). 총 건수는 검색이 보고한 "

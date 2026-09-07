@@ -126,3 +126,34 @@ class TestBalanceCheck:
     def test_paired_quotes(self):
         assert _is_balanced('"a"*"b"')
         assert not _is_balanced('"a"*"b')
+
+
+class TestKiprisFieldSyntax:
+    """KIPRIS 화면에서 쓰던 식을 그대로 붙여 넣는다(2026-09-07 사용자 지시·실측).
+
+    `word`/`free` 파라미터가 필드 지정과 근접 연산자를 그대로 받는다(국내·해외 동일):
+    자유 266 / `TL=[수소환원제철]` 1 / `CL=[수소환원제철]` 10 / `IPC=[C21B]` 164 /
+    `TL=[수소환원]*IPC=[C21B]` 2 (전부 2024년 출원, resultCode 00).
+    """
+
+    def test_field_qualified_term_is_left_alone(self):
+        assert normalize_keyword("TL=[수소환원제철]") == "TL=[수소환원제철]"
+
+    def test_field_and_ipc_combination_survives(self):
+        expr = "TL=[수소환원]*IPC=[C21B]"
+        assert _clean_expression(expr) == expr
+
+    def test_multiple_fields_are_not_capped_to_two_tokens(self):
+        """`TL=[a] AB=[b] CL=[c]`는 3토큰이지만 잘리면 조건 하나가 사라진다."""
+        expr = "TL=[수소환원] AB=[철강] CL=[환원로]"
+        assert _clean_expression(expr) == expr
+
+    def test_proximity_operator_survives(self):
+        assert _clean_expression("수소^2제철") == "수소^2제철"
+
+    def test_unclosed_bracket_is_dropped(self):
+        """필드 지정이 열린 채 끝나면 KIPRIS는 오류가 아니라 0건을 준다."""
+        assert _clean_expression("TL=[수소환원제철") == ""
+
+    def test_mismatched_bracket_kind_is_dropped(self):
+        assert _clean_expression("TL=[수소환원제철)") == ""

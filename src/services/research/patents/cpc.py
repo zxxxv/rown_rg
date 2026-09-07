@@ -40,11 +40,18 @@ _CPC_SUBCLASS = re.compile(r"\b([A-HY]\d{2}[A-Z])\b")
 # 연산자를 쓴 검색식에는 적용하지 않는다(normalize_keyword 참조).
 MAX_KEYWORD_TOKENS = 2
 
-# KIPRIS 검색식 연산자 — 2026-09-07 국내·해외 엔드포인트 양쪽에서 실측했다.
-#   `*` AND / `+` OR / `!` NOT / `()` 묶음 / 접미 `*` 절단 / `""` 구문
+# **이 칸은 KIPRIS 검색식을 그대로 받는다.** 2026-09-07 국내·해외 엔드포인트 양쪽에서
+# 실측했다 — 담당자가 KIPRIS 화면에서 쓰던 식을 붙여 넣으면 그대로 돈다.
+#   `*` AND / `+` OR / `!` NOT / `()` 묶음 / 접미 `*` 절단 / `""` 구문 / `말^2말` 근접
+#   `TL=[]` 명칭 / `AB=[]` 초록 / `CL=[]` 청구범위 / `IPC=[]` 분류
+#   (같은 기술, 2024년 출원: 자유 266 · `"수소환원제철"` 10 · `TL=[수소환원제철]` 1 ·
+#    `TL=[수소환원]*IPC=[C21B]` 2 · 해외 `AB=[hydrogen reduction]*IPC=[C21B]` 121)
 # 영문 AND·OR는 연산자가 아니라 **평범한 검색어**로 취급된다(같이 AND로 묶여
 # 오히려 건수가 준다: `수소환원제철 OR 전기로` 66건 < `수소환원제철` 266건).
-_OPERATORS = re.compile(r'[*+!()"]')
+#
+# 그래서 IPC 필터에 코드를 새로 배선할 이유가 없다 — 사람이 식에 `IPC=[C21B]`를
+# 적으면 그만이다(`cpc_prefixes`가 죽은 필드로 남은 배경).
+_OPERATORS = re.compile(r'[*+!()\[\]="^]')
 
 # 검색식 길이 상한. 단어 하나였던 시절의 80자는 검색식을 **문장 중간에서 잘라**
 # `...*("semiconductor desig` 같은 깨진 식을 만들었고, KIPRIS는 오류 대신 0건을
@@ -53,19 +60,20 @@ MAX_EXPRESSION_CHARS = 240
 
 
 def _is_balanced(expr: str) -> bool:
-    """괄호와 큰따옴표가 맞는지 — 안 맞으면 KIPRIS가 조용히 0건을 준다.
+    """괄호·대괄호·큰따옴표가 맞는지 — 안 맞으면 KIPRIS가 조용히 0건을 준다.
 
     깨진 식은 실패로 보이지 않는다. 표가 비어 보일 뿐이라 아무도 원인을 못 찾는다.
+    대괄호도 센다 — 필드 지정(`TL=[...]`)이 열린 채 끝나면 같은 일이 벌어진다.
     """
-    depth = 0
+    pairs = {"(": ")", "[": "]"}
+    stack: list[str] = []
     for ch in expr:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in pairs.values():
+            if not stack or stack.pop() != ch:
                 return False
-    return depth == 0 and expr.count('"') % 2 == 0
+    return not stack and expr.count('"') % 2 == 0
 
 
 # 보고서 제목에 붙지만 특허에는 안 나오는 어휘 — 결정적 폴백에서 걷어낸다.
