@@ -18,7 +18,7 @@ import {
   Table2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -29,12 +29,13 @@ import {
 } from "@/api/checkpoints";
 import { ApiError } from "@/api/client";
 import { estimateLabel, formatUsd, useCostBasis } from "@/api/cost";
+import { useRewriteBatch, useRewriteBatchStatus } from "@/api/drift";
 import { progressKeys, useConfirmedStalled, useProgressSnapshot } from "@/api/progress";
 import { useProject } from "@/api/projects";
 import {
+  invalidateSection,
   useProjectSections,
   useRewriteBlock,
-  useRewriteSection,
   useSaveSection,
   useSectionContent,
   useSectionEvidence,
@@ -993,7 +994,17 @@ function SectionView({
   // 본문 마커에 근거 원문을 붙이려면 절과 함께 받아야 한다(패널과 같은 캐시를 쓴다).
   const evidenceQuery = useSectionEvidence(projectId, sectionId, EVIDENCE_UI_ENABLED);
   const save = useSaveSection(projectId, sectionId);
-  const rewrite = useRewriteSection(projectId, sectionId);
+  // 절 전체 재작성은 백그라운드 작업으로 건다. 요청 안에서 돌리면 파트 5개에 4~5분이
+  // 걸려 브라우저 30초 타임아웃이 먼저 끊고 "재작성 실패"로 보였다(2026-09-07 실사용 -
+  // 서버는 끝까지 써서 저장했는데 화면만 실패였다). 묶음 재작성의 작업 큐를 한 절짜리로
+  // 쓰고, 상태를 폴링해 끝나면 본문을 다시 받는다. 화면을 떠나도 서버 작업은 계속된다.
+  const sectionQc = useQueryClient();
+  const rewriteBatch = useRewriteBatch(projectId);
+  const [rewriteWatching, setRewriteWatching] = useState(false);
+  const rewriteStatus = useRewriteBatchStatus(projectId, rewriteWatching);
+  // 폴링 첫 응답이 옛 작업의 잔상(running=false)일 수 있어, 도는 것을 한 번 본 뒤의
+  // 멈춤만 완료로 읽는다.
+  const sawRewriteRunning = useRef(false);
   const setLock = useSetSectionLock(projectId, sectionId);
   const costBasis = useCostBasis(projectId);
   const rewriteBlock = useRewriteBlock(projectId, sectionId);
@@ -1016,6 +1027,35 @@ function SectionView({
   const [instruction, setInstruction] = useState("");
   // 표→그래프 변환 중인 블록 위치 - 대화상자에서 유형·축을 고르고 저장한다.
   const [convertIdx, setConvertIdx] = useState<number | null>(null);
+
+  // 절 재작성 작업의 끝을 받는다 - 실패면 그 이유를, 성공이면 새 본문을.
+  const rewriteStatusData = rewriteStatus.data;
+  useEffect(() => {
+    if (!rewriteWatching || !rewriteStatusData) return;
+    if (rewriteStatusData.running) {
+      sawRewriteRunning.current = true;
+      return;
+    }
+    if (!sawRewriteRunning.current) return;
+    sawRewriteRunning.current = false;
+    setRewriteWatching(false);
+    const failures = Object.values(rewriteStatusData.failures ?? {});
+    if (rewriteStatusData.cancelled) {
+      toast.info("재작성이 중단되었습니다.");
+      return;
+    }
+    if (failures.length > 0) {
+      toast.error("재작성 실패", { description: failures[0] });
+      return;
+    }
+    void invalidateSection(sectionQc, projectId, sectionId);
+    toast.success("AI가 이 섹션을 다시 작성했습니다.");
+    setSelectedIdx(new Set());
+    setEditingIdx(null);
+    setBlockDraft("");
+    setInstruction("");
+    setEditing(false);
+  }, [rewriteWatching, rewriteStatusData, sectionQc, projectId, sectionId]);
 
   // 옛 원고를 보는 중이면 본문 자리에 그 내용을 편다. 편집·선택은 그동안 막는다
   // (읽는 것과 고치는 것을 섞으면 어느 원고를 고치는지 알 수 없다).
@@ -1153,7 +1193,8 @@ function SectionView({
 
   if (!data) return null;
 
-  const busy = save.isPending || rewrite.isPending || rewriteBlock.isPending;
+  const busy =
+    save.isPending || rewriteBatch.isPending || rewriteWatching || rewriteBlock.isPending;
 
   const clearBlockSelection = () => {
     setSelectedIdx(new Set());
@@ -1330,10 +1371,21 @@ function SectionView({
 
   const onRewriteSection = async () => {
     try {
-      await rewrite.mutateAsync(instruction.trim());
-      toast.success("AI가 이 섹션을 다시 작성했습니다.");
-      clearBlockSelection();
-      setEditing(false);
+      const res = (await rewriteBatch.mutateAsync({
+        sectionIds: [sectionId],
+        instruction: instruction.trim(),
+      })) as { started?: boolean };
+      if (!res.started) {
+        toast.info("다른 재작성이 아직 진행 중입니다", {
+          description: "끝난 뒤 다시 시도하세요.",
+        });
+        return;
+      }
+      sawRewriteRunning.current = false;
+      setRewriteWatching(true);
+      toast.info("AI가 이 절을 다시 쓰고 있습니다", {
+        description: "보통 2~5분 걸립니다. 화면을 떠나도 계속되고, 끝나면 본문이 갱신됩니다.",
+      });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : "재작성에 실패했습니다.";
       toast.error("재작성 실패", { description: msg });
@@ -1529,14 +1581,15 @@ function SectionView({
               오른쪽 일부가 가려지는 것은 감수한다(부모가 절 트리를 접어 본문을 왼쪽으로
               넓혀 주는 보정만 유지). */}
           <div className="min-w-0 px-6 py-4">
-            {(rewrite.isPending || rewriteBlock.isPending) && (
+            {(rewriteWatching || rewriteBlock.isPending) && (
               <div className="mb-3 flex items-center gap-2 rounded border border-border-info bg-bg-info px-3 py-2 text-xs text-fg-info">
                 <Sparkles className="h-4 w-4 animate-pulse" />
                 AI가 {rewriteBlock.isPending ? "선택한 블록을" : "이 섹션을"} 다시 작성하고
                 있습니다…
+                {rewriteWatching ? " 보통 2~5분 걸리고, 화면을 떠나도 계속됩니다." : null}
               </div>
             )}
-            {blocks.length === 0 && !rewrite.isPending ? (
+            {blocks.length === 0 && !rewriteWatching ? (
               // 작성 실패로 빈 절 - 본문이 없으니 블록 편집 대신 재작성 진입점을 바로 준다
               // (2026-08-14 지적: 빈 절에서 재작성 버튼이 없어 복구 경로가 막혔다).
               <EmptyState
