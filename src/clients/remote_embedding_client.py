@@ -29,6 +29,7 @@ from src.clients.onnx_text_embedder import DIMENSION, clamp_input
 from src.clients.remote_stats import RemoteCallStats
 from src.core.clock import now
 from src.core.config import settings
+from src.core.degradation import KIND_EMBEDDING, notify_fallback
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -293,6 +294,9 @@ class RemoteEmbeddingClient(EmbeddingClient):
 
     async def _fallback_embed(self, texts: list[str], *, reason: str) -> list[EmbeddingResult]:
         self.stats.record_fallback(reason, items=len(texts))
+        # 조용한 폴백 금지(2026-09-07): 지금 도는 보고서의 사용자에게 알린다. 백그라운드
+        # 태스크라 여기를 기다리지 않고, 어떤 실패도 raise하지 않는다(폴백까지 죽으면 안 된다).
+        notify_fallback(KIND_EMBEDDING, reason=reason, detail=self.stats.last_error)
         if self._fallback == FALLBACK_ERROR:
             logger.error(
                 "embedding.remote.fallback.error",
