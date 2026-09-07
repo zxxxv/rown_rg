@@ -39,11 +39,13 @@ from src.services.generation.candidates import (
     generate_section_candidates,
 )
 from src.services.generation.cumulative import (
+    FOLDED_SOURCE_RULE,
     far_digest,
     handoff_note,
     reserved_output_tokens,
     stack_char_budget,
     strip_avoidance_memos,
+    tidy_conjunctions,
 )
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
@@ -70,7 +72,9 @@ from src.services.qa.heading_check import (
 )
 from src.services.qa.keypoints import RETRY_MIN_MISSED, missed_keypoints
 from src.services.retrieval.section import SectionRetriever
+from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
+from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
 
@@ -431,6 +435,16 @@ async def run_write_loop(
                     prior_msgs = [prior_msgs[0], far_msg, *prior_msgs[1:]]
                 else:
                     prior_msgs = [far_msg]
+                # (A)형 오귀속 예방(2026-09-08): 요지만 받은 절의 내용엔 번호를 새로
+                # 달지 않게 — 정답 청크가 이 절 풀에 없으면 번호를 지어낸다(출처 22 사건).
+                ctx = replace(
+                    ctx,
+                    guidance="\n\n".join(
+                        x
+                        for x in (ctx.guidance, FOLDED_SOURCE_RULE.format(labels=", ".join(folded)))
+                        if x
+                    ),
+                )
             meta_entry = section_meta[section.section_id]
             meta_entry["cumulative_stacked"] = n_stacked
             # 창 설계용 계측(2026-09-07) — 창 예산 재계산의 실측을 벌어 온다.
@@ -484,7 +498,12 @@ async def run_write_loop(
                     if neg_numbers:
                         neg_lines.append("- 이미 쓴 수치: " + ", ".join(neg_numbers))
                     if neg_entities:
-                        neg_lines.append("- 이미 소개된 표기: " + ", ".join(neg_entities))
+                        # 회피 동기 제거(E3 정독: 이름 언급까지 피하려다 "이외에도 또한
+                        # 보에스타핀" 비문 7곳) — 금지는 괄호 영문 병기의 재소개뿐이다.
+                        neg_lines.append(
+                            "- 이미 소개된 표기(괄호 영문 병기를 다시 달지 말라는 뜻이며,"
+                            " 이름 자체는 자유롭게 써라): " + ", ".join(neg_entities)
+                        )
                 neg_note = "\n".join(neg_lines)
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x))
                 meta_entry["cross_negative"] = {
@@ -597,6 +616,12 @@ async def run_write_loop(
                         project_id=str(pid),
                         section=f"{section.chapter_number}.{section.section_number}",
                         n=len(memos),
+                    )
+                # 회피 '행동'의 비문(이중 접속·표 셀 선두 접속사) 잔존분 안전망.
+                text, n_conj = tidy_conjunctions(text)
+                if n_conj:
+                    section_meta[section.section_id]["conjunctions_tidied"] = (
+                        section_meta[section.section_id].get("conjunctions_tidied", 0) + n_conj
                     )
             return normalize_marker_spacing(text)
 
@@ -893,28 +918,58 @@ async def run_write_loop(
         for s in state.section_plan
         if results_by_id[s.section_id].survivors
     ]
+
+    def _rebuild_cited(draft: SectionDraft, meta: dict) -> None:
+        # 본문을 지웠으면 cited도 같이 재규약(2026-09-08 E3 실사고) — 첫 등장 순서
+        # 규약을 쓰는 하위 소비자가 남아 있는 한, 줄 삭제 후 cited를 안 고치면
+        # renumber가 절 전체를 한 칸 밀린 자료로 재귀속한다(2↔29 자리 맞바꿈).
+        # 풀 기준으로 결정적으로 다시 만든다.
+        pool = meta.get("pool_chunk_ids") or []
+        if not pool:
+            return
+        rebuilt: list[UUID] = []
+        for num in numbers_in_order(draft.content):
+            if 1 <= num <= len(pool):
+                cid = UUID(pool[num - 1])
+                if cid not in rebuilt:
+                    rebuilt.append(cid)
+        draft.cited_chunk_ids = rebuilt
+
     if len(labeled) >= 2:
+        original_by_label = dict(labeled)
         dedup = dedup_across_sections(labeled)
         for s in state.section_plan:
             label = f"{s.chapter_number}.{s.section_number}"
             if label in dedup.removed and results_by_id[s.section_id].survivors:
                 draft = results_by_id[s.section_id].survivors[0].draft
-                draft.content = dedup.contents[label]
+                # 선행사 보호(E3 정독): 지운 줄 뒤가 지시어면 그 줄은 되살린다.
+                content, restored = restore_antecedents(
+                    original_by_label[label], dedup.contents[label], dedup.removed[label]
+                )
+                draft.content = content
                 meta = section_meta.setdefault(s.section_id, {})
-                meta["cross_dedup_removed"] = dedup.removed[label]
-                # 본문을 지웠으면 cited도 같이 재규약(2026-09-08 E3 실사고) — 첫 등장
-                # 순서 규약을 쓰는 하위 소비자가 남아 있는 한, 줄 삭제 후 cited를 안
-                # 고치면 renumber가 절 전체를 한 칸 밀린 자료로 재귀속한다(2↔29
-                # 자리 맞바꿈). 풀 기준으로 결정적으로 다시 만든다.
-                pool = meta.get("pool_chunk_ids") or []
-                if pool:
-                    rebuilt: list[UUID] = []
-                    for num in numbers_in_order(draft.content):
-                        if 1 <= num <= len(pool):
-                            cid = UUID(pool[num - 1])
-                            if cid not in rebuilt:
-                                rebuilt.append(cid)
-                    draft.cited_chunk_ids = rebuilt
+                meta["cross_dedup_removed"] = [r for r in dedup.removed[label] if r not in restored]
+                if restored:
+                    meta["antecedent_restored"] = restored
+                _rebuild_cited(draft, meta)
+        # 표 재게재 소거 — 문장 소거층이 못 보는 표 블록(E3 정독: 1.2 표가 4.3에 통째).
+        after = [
+            (
+                f"{s.chapter_number}.{s.section_number}",
+                results_by_id[s.section_id].survivors[0].draft.content,
+            )
+            for s in state.section_plan
+            if results_by_id[s.section_id].survivors
+        ]
+        new_tables, removed_tables = dedup_tables_across(after)
+        for s in state.section_plan:
+            label = f"{s.chapter_number}.{s.section_number}"
+            if label in new_tables and results_by_id[s.section_id].survivors:
+                draft = results_by_id[s.section_id].survivors[0].draft
+                draft.content = new_tables[label]
+                meta = section_meta.setdefault(s.section_id, {})
+                meta["table_dedup_removed"] = removed_tables[label]
+                _rebuild_cited(draft, meta)
         if dedup.n_removed:
             logger.info(
                 "write_loop.cross_dedup",

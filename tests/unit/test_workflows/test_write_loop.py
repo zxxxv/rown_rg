@@ -790,6 +790,8 @@ class TestCumulativeContext:
         assert "[앞 절 1.2 전문]" in texts[2]
         assert "[앞 절 1.1 전문]" not in texts[2]
         assert "요지만 싣는다" in texts[2] and "- 1.1 현황" in texts[2]
+        # (A)형 예방 규칙 - 요지 절 내용엔 번호를 새로 달지 말라는 지시가 같이 실린다
+        assert "요지만 받은 앞 절(1.1)" in texts[2]
         meta = result.section_meta[plan[2].section_id]
         assert meta["cumulative_folded"] == ["1.1"]
         assert meta["cumulative_stacked"] == 1

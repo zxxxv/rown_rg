@@ -139,6 +139,29 @@ _AVOIDANCE_MEMO_RE = re.compile(
 )
 
 
+# 부정 목록 회피 '행동'의 비문(E3 정독 7곳): 소개 표기를 다시 소개하지 않으려다
+# "이외에도 또한 보에스타핀" 같은 이중 접속을 얹고, 표 셀 선두에까지 "이외에도"를
+# 넣었다. 회피 메모(E2)를 막자 형태만 바꿔 이동한 병리 — 근본은 목록 지시를 좁히는
+# 것이고(괄호 병기 재소개만 금지), 이 후처리는 잔존분 안전망이다.
+_CONJ = r"(?:이외에도|그 외에도|또한|아울러)"
+_DOUBLE_CONJ_RE = re.compile(_CONJ + r"\s+" + _CONJ + r"\s+")
+_CELL_LEAD_CONJ_RE = re.compile(r"\|\s*(?:이외에도|그 외에도|또한|아울러)\s+")
+
+
+def tidy_conjunctions(text: str) -> tuple[str, int]:
+    """이중 접속·표 셀 선두 접속사를 걷어낸다 → (본문, 교정 수)."""
+    out, n1 = _DOUBLE_CONJ_RE.subn("또한 ", text)
+    out, n2 = _CELL_LEAD_CONJ_RE.subn("| ", out)
+    return out, n1 + n2
+
+
+FOLDED_SOURCE_RULE = (
+    "요지만 받은 앞 절({labels})의 내용을 다시 서술할 때는 출처 번호를 새로 달지 말고"
+    ' "(해당 절 참조)"로만 표기하라 — 그 절의 원 자료가 이 절의 근거 목록에 없을 수'
+    " 있어, 번호를 붙이면 엉뚱한 자료에 귀속된다."
+)
+
+
 def strip_avoidance_memos(text: str) -> tuple[str, list[str]]:
     """교정 메모 괄호를 걷어낸다 → (본문, 지운 실물 목록).
 
