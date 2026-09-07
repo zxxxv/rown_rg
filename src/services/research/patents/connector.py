@@ -200,7 +200,8 @@ def _foreign_section(stats: ForeignStats, query: PatentQuery) -> str:
         "### 표. 관청별 출원 건수와 점유율\n\n"
         f"{_table(['관청', '출원 건수', '점유율'], rows)}\n\n"
         f"{len(stats.countries)}개 관청 합계 {total:,}건. WO는 국가가 아니라 PCT "
-        "국제출원이다.\n\n"
+        "국제출원이다. 해외 검색에는 **기간 필터가 없어 전 기간이 집계**되므로, "
+        "국내 연도별 표와 건수를 직접 견주면 안 된다.\n\n"
         f"출처: KIPRIS Plus 해외특허 검색, 검색어 `{stats.term}`\n",
     ]
     # 글로벌 출원인 — 관청별 표본을 합쳐 센다(전수가 아님을 반드시 밝힌다).
@@ -248,7 +249,8 @@ def _methodology(
     if domestic:
         databases.append("KIPRIS Plus 특허·실용(국내)")
     if foreign:
-        databases.append("KIPRIS Plus 해외특허(US·EP·WO·JP·CN)")
+        # 관청은 조회 대상에서 읽는다 — 여기 박아 두면 대상이 바뀐 날 방법론이 거짓말한다.
+        databases.append(f"KIPRIS Plus 해외특허({'·'.join(query.countries)})")
     lines = [
         "## 검색 방법론\n",
         f"- 수집 일시: {collected_at}",
@@ -260,10 +262,17 @@ def _methodology(
             "- 국내 자유검색은 발명의 명칭뿐 아니라 **초록·청구범위에 해당 용어가 언급된 "
             "건**을 포함한다 — 핵심 특허만 센 수치보다 넓게 잡히므로 해석에 유의."
         )
+        if '"' not in query.keyword:
+            lines.append(
+                "- 한국어 검색어는 조각으로 나뉘어 대조되므로, 용어가 통째로 쓰인 문헌보다 "
+                '넓게 잡힌다(실측: `수소환원제철` 266건 vs 큰따옴표로 묶은 `"수소환원제철"` '
+                "10건, 2024년 출원). 좁게 세려면 검색식에 큰따옴표를 쓴다."
+            )
     if foreign:
         lines.append(
             "- 해외 검색은 관청별로 따로 던진다(관청당 1회). 총 건수는 검색이 보고한 "
-            "전체 건수이고, 출원인 분포는 첫 페이지 표본이다."
+            "전체 건수이고, 출원인 분포는 첫 페이지 표본이다. 이 조회에는 출원일 범위 "
+            "파라미터가 없어 **전 기간**이 집계된다 — 국내 연도별 표와 창이 다르다."
         )
     lines.append(
         "- 기간 기준: 출원일(filing date). 공개 시차로 최근 1~2개 연도는 과소계상된다 "

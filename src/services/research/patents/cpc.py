@@ -37,7 +37,36 @@ MAX_PREFIXES = 6
 _CPC_SUBCLASS = re.compile(r"\b([A-HY]\d{2}[A-Z])\b")
 
 # 국내 검색어의 단어 수 상한. 자유검색이 AND라 3단어부터 급격히 0으로 수렴한다.
+# 연산자를 쓴 검색식에는 적용하지 않는다(normalize_keyword 참조).
 MAX_KEYWORD_TOKENS = 2
+
+# KIPRIS 검색식 연산자 — 2026-09-07 국내·해외 엔드포인트 양쪽에서 실측했다.
+#   `*` AND / `+` OR / `!` NOT / `()` 묶음 / 접미 `*` 절단 / `""` 구문
+# 영문 AND·OR는 연산자가 아니라 **평범한 검색어**로 취급된다(같이 AND로 묶여
+# 오히려 건수가 준다: `수소환원제철 OR 전기로` 66건 < `수소환원제철` 266건).
+_OPERATORS = re.compile(r'[*+!()"]')
+
+# 검색식 길이 상한. 단어 하나였던 시절의 80자는 검색식을 **문장 중간에서 잘라**
+# `...*("semiconductor desig` 같은 깨진 식을 만들었고, KIPRIS는 오류 대신 0건을
+# 준다(2026-09-07 실측). 자르는 대신 버리는 쪽이 안전하다 — 아래 _is_balanced 참조.
+MAX_EXPRESSION_CHARS = 240
+
+
+def _is_balanced(expr: str) -> bool:
+    """괄호와 큰따옴표가 맞는지 — 안 맞으면 KIPRIS가 조용히 0건을 준다.
+
+    깨진 식은 실패로 보이지 않는다. 표가 비어 보일 뿐이라 아무도 원인을 못 찾는다.
+    """
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0 and expr.count('"') % 2 == 0
+
 
 # 보고서 제목에 붙지만 특허에는 안 나오는 어휘 — 결정적 폴백에서 걷어낸다.
 _REPORT_WORDS = frozenset(
@@ -79,12 +108,26 @@ _SYSTEM = (
     '{"cpc": ["C21B", "..."], "keyword": "...", "keyword_en": "..."}\n'
     f"- cpc: 주제의 핵심 기술에 해당하는 CPC 서브클래스 4자리만(예: C21B, H01M). "
     f"그룹까지 내려가지 말고 최대 {MAX_PREFIXES}개. 넓게 잡으면 무관한 특허가 섞인다.\n"
-    "- keyword: 한국 특허 검색용 핵심 기술 용어. **한 단어를 강하게 권한다**"
-    f"(최대 {MAX_KEYWORD_TOKENS}단어). 자유검색이 단어를 AND로 묶으므로 '동향·분석·"
-    "방안·연구' 같은 보고서 어휘를 넣으면 검색 결과가 0이 된다. "
-    "예: '철강산업 탄소중립 대응 방안 연구' → '수소환원제철'\n"
-    "- keyword_en: 같은 기술의 **영문 검색어**(해외특허 DB용, 2~4단어). 특허 문헌에서 "
-    "쓰이는 표현이어야 한다. 예: '수소환원제철' → 'hydrogen reduction ironmaking'"
+    "연산자: `*`(그리고) `+`(또는) `!`(제외) `()`(묶음), 큰따옴표는 그 말이 붙어 있는 "
+    "문헌만. 띄어쓰기는 `*`와 같다. 영문 AND·OR는 연산자가 아니라 평범한 검색어로 "
+    "취급되니 쓰지 마라.\n"
+    "제목이 아니라 기술을 적어라 - '동향·분석·방안·연구' 같은 보고서 어휘를 넣으면 "
+    "결과가 0이 된다.\n"
+    "**아래 세 가지는 실측으로 확인된 함정이다(어기면 표가 통째로 못 쓰게 된다).**\n"
+    "  (1) `+`로 묶는 가지는 하나하나가 그 기술을 특정해야 한다. 'hydrogen'·'iron'처럼 "
+    "흔한 단어를 단독 가지로 두면 백만 건이 잡힌다"
+    '(`(hydrogen+H2)*(ironmaking+"direct reduction")` 115만건 vs '
+    '`("hydrogen reduction"+"direct reduction")*ironmaking` 218건).\n'
+    "  (2) 영문에서 두 단어 이상인 말은 반드시 큰따옴표로 묶어라. 안 묶으면 단어가 "
+    "흩어져 있어도 걸린다.\n"
+    "  (3) 절단(`단어*`)은 다른 연산자와 섞으면 **결과가 0이 된다**"
+    "(`hydrogen*` 171만건이지만 `hydrogen*+H2`는 0건). 절단은 단독으로만 쓰거나 아예 쓰지 마라.\n"
+    "- keyword: 한국 특허 검색식. 같은 기술을 부르는 말이 여럿일 때만 `+`로 묶어라. "
+    "예: '철강산업 탄소중립 대응 방안 연구' → '(수소환원제철+수소환원)*철강'. "
+    f"묶을 말이 하나뿐이면 연산자 없이 기술 용어 {MAX_KEYWORD_TOKENS}단어까지만 적어라.\n"
+    "- keyword_en: 같은 기술의 **영문 검색식**(해외특허 DB용). 특허 문헌에서 쓰이는 "
+    "표현이어야 한다. 예: '수소환원제철' → "
+    '\'("hydrogen reduction"+"direct reduction")*ironmaking\''
 )
 
 
@@ -110,12 +153,33 @@ def normalize_keyword(text: str) -> str:
     """검색어 정규화 — 보고서 어휘를 걷어내고 단어 수를 상한까지 자른다.
 
     LLM 응답에도 적용한다(지시를 어기고 '수소환원제철 기술 동향'을 줄 수 있다).
+
+    **연산자가 보이면 손대지 않는다.** 자르기는 "단어를 나열하면 AND라 3단어부터
+    0건"이라는 사정 때문인데, 검색식은 애초에 그 사정을 사람이 직접 다룬 결과다.
+    `(수소환원제철+수소환원)*철강`에서 앞 2토큰만 남기면 괄호가 깨진 문자열이
+    KIPRIS로 간다(2026-09-07).
     """
+    if _OPERATORS.search(text or ""):
+        return (text or "").strip()
     tokens = [t for t in re.split(r"\s+", (text or "").strip()) if t]
     kept = [t for t in tokens if t not in _REPORT_WORDS]
     if not kept:
         kept = tokens
     return " ".join(kept[:MAX_KEYWORD_TOKENS])
+
+
+def _clean_expression(text: str) -> str:
+    """LLM이 준 검색식을 다듬는다 — 못 쓸 것은 자르지 말고 버린다.
+
+    깨진 검색식은 KIPRIS에서 **오류가 아니라 0건**으로 돌아온다. 잘린 식을 그대로
+    던지면 "그 기술은 특허가 없다"는 거짓 결론이 표로 인쇄된다. 빈 문자열을 주면
+    호출부가 결정적 폴백(국문)이나 해외 조회 생략으로 내려간다.
+    """
+    expr = " ".join((text or "").split())
+    if len(expr) > MAX_EXPRESSION_CHARS or not _is_balanced(expr):
+        logger.warning("patents.query.expression_rejected", expression=expr[:120])
+        return ""
+    return normalize_keyword(expr)
 
 
 def keyword_from_topic(topic: str) -> str:
@@ -144,7 +208,9 @@ async def suggest_patent_query(
                 model=model,
                 system=_SYSTEM,
                 messages=[Message(role="user", content=topic)],
-                max_tokens=200,
+                # 검색식은 단어 하나보다 길다. 200으로는 JSON이 끊겨 괄호가 안 맞고,
+                # 그러면 _clean_expression이 통째로 버려 해외 표가 사라진다(2026-09-07).
+                max_tokens=600,
             )
         )
     except Exception:
@@ -158,8 +224,8 @@ async def suggest_patent_query(
     if match:
         try:
             data = json.loads(match.group())
-            keyword = normalize_keyword(str(data.get("keyword") or ""))
-            keyword_en = " ".join(str(data.get("keyword_en") or "").split())[:80]
+            keyword = _clean_expression(str(data.get("keyword") or ""))
+            keyword_en = _clean_expression(str(data.get("keyword_en") or ""))
         except (json.JSONDecodeError, TypeError):
             pass
     suggestion = PatentSuggestion(

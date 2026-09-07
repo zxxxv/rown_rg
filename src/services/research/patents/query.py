@@ -27,9 +27,16 @@ class PatentQuery:
     year_to: int = 2026
 
     def describe(self) -> str:
-        """사람이 읽는 검색식 한 줄 — 방법론 절에 그대로 싣는다."""
-        parts = [f"국내 자유검색 `{self.keyword}`"]
+        """사람이 읽는 검색식 한 줄 — 방법론 절에 그대로 싣는다.
+
+        **기간은 국내에만 붙인다.** 해외 조회(freeSearch)에는 출원일 범위 파라미터가
+        없어 전 기간이 잡히는데, 기간을 공통으로 적으면 두 표가 같은 창을 본 것처럼
+        읽힌다(2026-09-07 발견). 검색식 줄이 실제와 다르면 독자가 국가별 비교와 국내
+        추이를 같은 기준으로 놓고 해석하게 된다.
+        """
+        parts = [f"국내 자유검색 `{self.keyword}` (출원연도 {self.year_from}~{self.year_to})"]
         if self.keyword_en:
-            parts.append(f"해외 자유검색 `{self.keyword_en}` ({', '.join(self.countries)})")
-        parts.append(f"출원연도 {self.year_from}~{self.year_to}")
+            parts.append(
+                f"해외 자유검색 `{self.keyword_en}` ({', '.join(self.countries)}, 기간 제한 없음)"
+            )
         return " / ".join(parts)

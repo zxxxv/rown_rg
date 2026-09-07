@@ -13,6 +13,8 @@
 
 from src.services.research.patents.cpc import (
     MAX_KEYWORD_TOKENS,
+    _clean_expression,
+    _is_balanced,
     keyword_from_topic,
     normalize_keyword,
     parse_cpc_codes,
@@ -57,3 +59,70 @@ class TestCpcParsing:
 
     def test_garbage_returns_empty(self):
         assert parse_cpc_codes("잘 모르겠습니다") == []
+
+
+class TestSearchExpressions:
+    """연산자를 쓴 검색식은 자르지 않는다(2026-09-07 실측).
+
+    KIPRIS는 `*`(AND) `+`(OR) `!`(NOT) `()` 절단 `""`를 받는다. 담당자가 짠 검색식을
+    2토큰으로 자르면 괄호가 깨진 채로 API에 간다.
+    """
+
+    def test_expression_survives_untouched(self):
+        expr = "(수소환원제철+수소환원)*철강"
+        assert normalize_keyword(expr) == expr
+
+    def test_spaced_expression_is_not_truncated(self):
+        """공백이 섞여도 연산자가 보이면 손대지 않는다 - 자르면 식이 깨진다."""
+        expr = "수소환원제철 + 수소환원 * 철강"
+        assert normalize_keyword(expr) == expr
+
+    def test_report_words_are_kept_inside_an_expression(self):
+        """검색식 안의 말은 사람이 고른 것이라 어휘 필터를 적용하지 않는다."""
+        assert normalize_keyword('"기술개발"*수소환원제철') == '"기술개발"*수소환원제철'
+
+    def test_truncation_suffix_is_kept(self):
+        assert normalize_keyword("수소환원*") == "수소환원*"
+
+    def test_plain_keywords_are_still_capped(self):
+        """연산자가 없으면 종전대로 - AND 나열은 3단어부터 0건으로 수렴한다."""
+        assert normalize_keyword("수소환원제철 기술개발 동향 분석") == "수소환원제철"
+
+
+class TestExpressionCleaning:
+    """LLM이 준 검색식은 **자르지 말고 버린다**(2026-09-07 실측).
+
+    깨진 식은 KIPRIS에서 오류가 아니라 0건으로 돌아온다. 80자에서 잘린
+    `...*("semiconductor desig`가 그대로 던져져 "특허가 없다"는 거짓 표가 나왔다.
+    """
+
+    def test_balanced_expression_passes(self):
+        expr = '("hydrogen reduction"+"direct reduction")*ironmaking'
+        assert _clean_expression(expr) == expr
+
+    def test_unbalanced_paren_is_dropped(self):
+        assert _clean_expression('("AI accelerator"+"AI processor")*("semiconductor desig') == ""
+
+    def test_unclosed_quote_is_dropped(self):
+        assert _clean_expression('"hydrogen reduction*ironmaking') == ""
+
+    def test_overlong_expression_is_dropped_not_cut(self):
+        assert _clean_expression("(" + "가" * 300 + ")") == ""
+
+    def test_whitespace_is_collapsed(self):
+        assert _clean_expression("  수소환원제철   기술개발  동향 ") == "수소환원제철"
+
+    def test_closing_before_opening_is_dropped(self):
+        assert _clean_expression(")수소환원제철(") == ""
+
+
+class TestBalanceCheck:
+    def test_plain_text_is_balanced(self):
+        assert _is_balanced("수소환원제철")
+
+    def test_nested_groups(self):
+        assert _is_balanced("((a+b)*c)")
+
+    def test_paired_quotes(self):
+        assert _is_balanced('"a"*"b"')
+        assert not _is_balanced('"a"*"b')

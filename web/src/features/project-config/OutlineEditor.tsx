@@ -1312,18 +1312,46 @@ function SectionEditor({
             고르는 자리와 반응하는 자리가 떨어지면 반응이 없는 것과 같다. */}
           {needsPatentData ? (
             <Field
-              hint="특허 검색어 - 이 절의 특허 통계를 KIPRIS에서 찾을 핵심 기술 용어입니다"
-              helpTitle="특허 검색어는 어떻게 적나요?"
+              hint="국내 특허 검색식 - KIPRIS에 그대로 던집니다. 연산자를 쓸 수 있습니다"
+              helpTitle="국내 특허 검색식은 어떻게 적나요?"
               help={
                 <>
                   <p>
-                    특허 관점을 배정한 절이라 특허 출원 통계가 필요합니다. 여기 적은 말로 KIPRIS를
-                    검색해 연도별 출원 건수·상위 출원인·IPC 분포·대표 특허의 청구항을 자료로 만들어
-                    넣습니다.
+                    특허 관점을 배정한 절이라 특허 출원 통계가 필요합니다. 여기 적은 식을 KIPRIS에
+                    그대로 던져 연도별 출원 건수·상위 출원인·IPC 분포·대표 특허의 청구항을 자료로
+                    만들어 넣습니다.
                   </p>
                   <p>
-                    핵심 기술 용어 한두 단어가 좋습니다(예: 수소환원제철). 검색이 단어를 모두
-                    포함하는 문헌만 찾으므로 "동향·분석·방안" 같은 말을 붙이면 결과가 0건이 됩니다.
+                    연산자를 쓸 수 있습니다. 띄어쓰기는 AND와 같습니다.
+                  </p>
+                  <ul className="flex list-disc flex-col gap-1 pl-4">
+                    <li>
+                      <b>*</b> 그리고 · <b>+</b> 또는 · <b>!</b> 제외 · <b>( )</b> 묶음
+                    </li>
+                    <li>
+                      <b>"큰따옴표"</b> 는 그 말이 붙어 있는 문헌만 찾습니다
+                    </li>
+                    <li>
+                      <b>단어*</b> 로 끝을 열어 둡니다(수소환원* → 수소환원제철·수소환원로 등).
+                      다만 <b>다른 연산자와 섞으면 결과가 0건이 되니</b> 단독으로만 쓰세요.
+                    </li>
+                  </ul>
+                  <p>
+                    예: (수소환원제철+수소환원)*철강!연료전지 - 수소환원제철 또는 수소환원이면서
+                    철강을 다루되 연료전지는 뺍니다.
+                  </p>
+                  <p>
+                    <b>또는(+)로 묶는 말은 하나하나가 그 기술을 가리켜야 합니다.</b> 흔한 낱말을
+                    한 가지로 두면 수십만 건이 잡혀 표가 못 쓰게 됩니다.
+                  </p>
+                  <p>
+                    따옴표 없이 적으면 한국어가 조각으로 나뉘어 검색됩니다. 실제로 수소환원제철은
+                    266건이지만 "수소환원제철"은 10건입니다(2024년 출원 기준) - 넓게 훑을지 좁게
+                    집을지를 따옴표로 정하세요.
+                  </p>
+                  <p>
+                    검색은 발명의 명칭뿐 아니라 초록·청구범위까지 봅니다. "동향·분석·방안" 같은
+                    보고서 말을 붙이면 결과가 0건이 됩니다.
                   </p>
                   <p>
                     비워 두면 절 제목에서 자동으로 뽑고, 절 제목에서 뽑을 말이 없으면 보고서
@@ -1337,8 +1365,8 @@ function SectionEditor({
                 value={section.patent_keyword}
                 placeholder={
                   autoPatentKeyword
-                    ? `예: 수소환원제철 (비우면 "${autoPatentKeyword}")`
-                    : "예: 수소환원제철 (비우면 보고서 제목에서 뽑습니다)"
+                    ? `예: (수소환원제철+수소환원)*철강 (비우면 "${autoPatentKeyword}")`
+                    : "예: (수소환원제철+수소환원)*철강 (비우면 보고서 제목에서 뽑습니다)"
                 }
                 onChange={(e) => onChange({ ...section, patent_keyword: e.target.value })}
                 className="h-8 bg-bg text-sm"
@@ -1347,8 +1375,8 @@ function SectionEditor({
           ) : null}
           {needsPatentData ? (
             <Field
-              hint="해외 특허 검색어(영문) - 미국·유럽·PCT·일본·중국 특허를 찾을 때 씁니다"
-              helpTitle="영문 검색어는 왜 따로 적나요?"
+              hint="해외 특허 검색식(영문) - 미국·유럽·PCT·일본·중국 특허를 찾을 때 씁니다"
+              helpTitle="영문 검색식은 왜 따로 적나요?"
               help={
                 <>
                   <p>
@@ -1356,8 +1384,14 @@ function SectionEditor({
                     가리키는 영문 용어가 따로 필요합니다.
                   </p>
                   <p>
-                    특허 문헌에서 실제로 쓰는 표현으로 2~4단어가 적당합니다. 예를 들어
-                    수소환원제철은 hydrogen reduction ironmaking으로 적습니다.
+                    연산자는 국내 칸과 같습니다 - <b>*</b> 그리고 · <b>+</b> 또는 · <b>!</b> 제외 ·{" "}
+                    <b>( )</b> 묶음 · <b>단어*</b> 끝 열기 · <b>"큰따옴표"</b> 붙어 있는 말.
+                  </p>
+                  <p>
+                    영문은 <b>두 단어 이상인 말을 반드시 큰따옴표로 묶으세요.</b> 안 묶으면 단어가
+                    따로 흩어져 있어도 걸립니다 - 실측으로 (hydrogen+H2)*(ironmaking+"direct
+                    reduction")은 115만건이지만 ("hydrogen reduction"+"direct
+                    reduction")*ironmaking은 218건입니다.
                   </p>
                   <p>
                     비워 두면 국문 검색어를 번역해서 씁니다. 그때 실제로 쓴 영문 검색식은 만들어진
@@ -1369,7 +1403,7 @@ function SectionEditor({
               <Input
                 id={fieldId("patentKeywordEn")}
                 value={section.patent_keyword_en}
-                placeholder="예: hydrogen reduction ironmaking (비우면 국문에서 번역)"
+                placeholder={'예: ("hydrogen reduction"+"direct reduction")*ironmaking'}
                 onChange={(e) => onChange({ ...section, patent_keyword_en: e.target.value })}
                 className="h-8 bg-bg text-sm"
               />
