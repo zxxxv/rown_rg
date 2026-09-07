@@ -7,7 +7,7 @@ function url(path: string): string {
 }
 
 // 실계약 미러(GET /changelog) - src/api/routers/changelog.py ChangelogResponse와 1:1.
-// 태그 6종·요청자 배지·요청 번호·화면 링크·상세 접기가 한 번에 보이는 최소 표본.
+// 태그 6종·요청 번호·화면 링크·상세 접기가 한 번에 보이는 최소 표본.
 export const changelogHandlers = [
   http.get(url("changelog"), () => {
     return HttpResponse.json({
@@ -25,7 +25,6 @@ export const changelogHandlers = [
                 areas: ["보고서 작성"],
                 title: "서술 구성 통계를 한 번에 하나씩 크게 보도록 바꿨습니다",
                 body: "파이 그래프 6개를 늘어놓던 화면을 걷어냈습니다. 장과 절을 드롭다운으로 고르면 그 절의 구성만 크게 보이고, 오른쪽에 칸별 문장 수·비율·막대를 함께 적습니다.",
-                credit: "홍길동",
                 refs: [7],
               },
               {

@@ -52,9 +52,8 @@ class ChangeEntry(BaseModel):
     body: str | None = None
     # 앱 안 화면으로 데려가는 링크. 파라미터 없는 라우트만(아래 검증).
     link: str | None = None
-    # 요청한 사람 - 있으면 '요청 반영' 배지가 붙는다.
-    credit: str | None = None
-    # 요청 게시판 번호(3단계). 지금은 비워 둔다.
+    # 접수 시트의 요청 번호(NO). 있으면 '요청 #n' 배지가 시트로 이어진다.
+    # 요청자 이름은 담지 않는다 - 누가 말했는지가 아니라 무엇이 반영됐는지가 소식이다.
     refs: list[int] = Field(default_factory=list)
 
     @field_validator("areas")

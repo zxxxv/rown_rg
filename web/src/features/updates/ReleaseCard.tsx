@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Sparkles } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { Link } from "react-router-dom";
@@ -50,19 +50,13 @@ function EntryRow({ entry, sheetUrl }: { entry: ChangeEntry; sheetUrl?: string |
             <span className="block pl-[18px] text-sm text-fg">{entry.title}</span>
           )}
 
-          {/* 영역·요청자·링크는 제목 아래 한 줄로 - 제목 옆에 붙이면 한글이 세로로 꺾인다 */}
+          {/* 영역·요청 번호·링크는 제목 아래 한 줄로 - 제목 옆에 붙이면 한글이 세로로 꺾인다 */}
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 pl-[18px]">
             {entry.areas.map((area) => (
               <span key={area} className="text-[11px] text-fg-tertiary">
                 {area}
               </span>
             ))}
-            {entry.credit ? (
-              <span className="inline-flex items-center gap-1 rounded-sm bg-bg-secondary px-1.5 py-0.5 text-[11px] text-fg-secondary">
-                <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
-                {entry.credit}님 요청 반영
-              </span>
-            ) : null}
             {refLabel ? (
               sheetUrl ? (
                 <a

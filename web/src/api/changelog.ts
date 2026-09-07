@@ -14,8 +14,6 @@ export const ChangeEntrySchema = z.object({
   body: z.string().nullish(),
   /** 앱 안 고정 경로. 서버가 파라미터 경로를 막는다 */
   link: z.string().nullish(),
-  /** 요청한 사람 - 있으면 '요청 반영' 배지 */
-  credit: z.string().nullish(),
   refs: z.array(z.number()).default([]),
 });
 export type ChangeEntry = z.infer<typeof ChangeEntrySchema>;
