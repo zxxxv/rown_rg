@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import structlog
 
@@ -114,6 +114,16 @@ _last_event_at: dict[uuid.UUID, datetime] = {}
 def last_event_at(project_id: uuid.UUID) -> datetime | None:
     """이 프로젝트로 마지막 진행 이벤트를 발행한 시각 — 없으면 None."""
     return _last_event_at.get(project_id)
+
+
+def recent_projects(*, within_seconds: float) -> list[uuid.UUID]:
+    """최근 within_seconds 안에 진행 이벤트를 낸 프로젝트 — "지금 도는 런"의 근사(단일 워커).
+
+    GPU 폴백 알림(core/degradation)이 쓴다: 싱글턴 클라이언트는 어느 런의 호출인지 모르고,
+    장애는 그 순간 도는 런 전부의 일이라 이 목록 전부에 알린다.
+    """
+    cutoff = clock_now() - timedelta(seconds=within_seconds)
+    return [pid for pid, at in _last_event_at.items() if at >= cutoff]
 
 
 def _publish(project_id: uuid.UUID, message: dict) -> None:
