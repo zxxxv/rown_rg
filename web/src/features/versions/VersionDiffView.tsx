@@ -568,15 +568,14 @@ export function VersionDiffView({
     },
     [onChange],
   );
-  const [showUnchanged, setShowUnchanged] = useState(false);
   const [mode, setMode] = useState<"split" | "inline">("split");
   const [activeId, setActiveId] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const diff = query.data;
-  const entries = useMemo(
-    () => (diff?.entries ?? []).filter((e) => showUnchanged || e.status !== "unchanged"),
-    [diff, showUnchanged],
-  );
+  // 동일한 절도 늘 보인다(회색·접힘). 바뀐 절만 보이면 목차의 나머지 절이 "사라진"
+  // 것으로 읽힌다 - 2026-09-07 실사용: 1.3·2.1이 v1과 같아 숨겨지자 "2.1이 없어졌다"로
+  // 알았다. 비교는 목차 전체 위에서 바뀐 곳을 짚는 화면이라 숨김 스위치를 두지 않는다.
+  const entries = useMemo(() => diff?.entries ?? [], [diff]);
   const leftLabel = `v${base} (그때)`;
   const rightLabel = target === null ? "현재 본문" : `v${target}`;
 
@@ -659,15 +658,6 @@ export function VersionDiffView({
             <Rows3 className="h-3.5 w-3.5" aria-hidden />한 줄
           </button>
         </div>
-        <label className="flex cursor-pointer items-center gap-1.5 text-xs text-fg-secondary">
-          <input
-            type="checkbox"
-            checked={showUnchanged}
-            onChange={(e) => setShowUnchanged(e.target.checked)}
-            className="h-3.5 w-3.5 accent-accent"
-          />
-          동일 절도 표시
-        </label>
         <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={onClose}>
           <X className="mr-1 h-3.5 w-3.5" aria-hidden />
           비교 닫기
