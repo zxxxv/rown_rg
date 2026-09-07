@@ -197,6 +197,10 @@ class Table:
     caption: str = ""
     unit: str = ""
     source: str = ""
+    # 파서가 마지막 행 꼬리 "|(출처 n)"에서 떼어 둔 출처 번호 — 조립이 실서지 출처 줄로
+    # 푼다. 꼬리를 떼기만 하고 버리던 사이(2026-08-21~09-06) 철강 4장 표 42개 중 36개가
+    # 출처 없이 나갔다. 파생값이라 블록 비교에서는 뺀다.
+    source_marks: tuple[int, ...] = field(default=(), compare=False)
     # 표 목차 줄이 가리킬 이름. 내용이 아니라 연결용이라 블록 비교에서는 뺀다.
     caption_bookmark: str = field(default="", compare=False)
     # 열 폭 비율을 직접 지정한다(미지정 시 내용 비례로 자동 배분). 같은 성격의 표가
@@ -231,6 +235,9 @@ class Chart:
 
     spec: object  # src.core.charts.ChartSpec — 순환 import를 피해 느슨하게 받는다
     caption: str  # 예: "<그림 2-1> 주요국 SMR 투자 현황"
+    # 그림 아래 출처 줄(표와 같은 서식). 이 필드가 없던 동안 표를 그래프로 바꾸면 출처가
+    # 문서에서 사라졌다(2026-09-06 철강 4장 실측: 그래프 6개 전부 출처 없음).
+    source: str = ""
     caption_bookmark: str = field(default="", compare=False)
     # 못 그렸을 때 대신 실을 원본 표. 스펙에서 파생되는 값이라 블록 비교에서는 뺀다.
     fallback: Table | None = field(default=None, compare=False)
@@ -856,6 +863,7 @@ def _add_chart(doc: HwpxDocument, chart: Chart) -> None:
                 chart.fallback,
                 caption=chart.caption,
                 caption_bookmark=chart.caption_bookmark,
+                source=chart.source or chart.fallback.source,
             ),
         )
         return
@@ -877,6 +885,15 @@ def _add_chart(doc: HwpxDocument, chart: Chart) -> None:
     except Exception:  # noqa: BLE001 — 서식 리셋 실패해도 그림은 유효
         pass
     _add_caption_below(doc, chart.caption, chart.caption_bookmark)
+    if chart.source:
+        # 그림 출처 — 표 아래 출처 줄과 같은 자리·같은 서식(캡션 아래, ※ 시작·들여쓰기).
+        _add_table_note(
+            doc,
+            chart.source,
+            align="LEFT",
+            after_pt=BODY_SPACING_AFTER_PT,
+            indent_mm=SOURCE_NOTE_INDENT_MM,
+        )
     _add_block_gap(doc)
 
 

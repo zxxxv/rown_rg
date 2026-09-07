@@ -3,13 +3,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  ExternalLink,
   FolderTree,
   Globe,
   KeyRound,
   Library,
+  MessageSquarePlus,
   ScrollText,
   Settings2,
   ShieldCheck,
+  Sparkles,
   SquareStack,
   Users,
 } from "lucide-react";
@@ -17,6 +20,7 @@ import { NavLink } from "react-router-dom";
 import { useProjectList } from "@/api/projects";
 import type { UserRole } from "@/components/auth/RequireAuth";
 import { BrandMark } from "@/components/BrandMark";
+import { useUnreadReleases } from "@/features/updates/useUnreadReleases";
 import { cn } from "@/lib/utils";
 
 interface NavItem {
@@ -33,6 +37,9 @@ const MAIN_NAV: NavItem[] = [
   { to: "/library", label: "라이브러리", icon: Library },
   { to: "/prompts", label: "프롬프트", icon: ScrollText, minRole: "worker" },
 ];
+
+// 주 메뉴가 아니라 바닥 - 매일 쓰는 길이 아니고, 안 읽은 게 있을 때만 눈에 띄면 된다.
+const UPDATES_NAV: NavItem = { to: "/updates", label: "업데이트 소식", icon: Sparkles };
 
 const ADMIN_NAV: NavItem[] = [
   { to: "/admin/dashboard", label: "대시보드", icon: ShieldCheck, minRole: "admin" },
@@ -77,6 +84,7 @@ export function Sidebar({ role, collapsed, onToggleCollapsed, onNavigate }: Side
   const activeQuery = useProjectList({ status: "writing", limit: 3 });
   const activeProjects = activeQuery.data ?? [];
   const showAdmin = ROLE_RANK[role] >= ROLE_RANK.admin;
+  const { unreadCount, requestSheetUrl, latestVersion } = useUnreadReleases();
 
   return (
     <aside
@@ -167,6 +175,42 @@ export function Sidebar({ role, collapsed, onToggleCollapsed, onNavigate }: Side
             ))}
           </div>
         ) : null}
+
+        {/* 메뉴 맨 끝 - aside는 본문 길이만큼 늘어나므로 화면 바닥에 붙이면 프로젝트
+            목록처럼 긴 페이지에서 스크롤 밖으로 밀린다(안 읽음 배지가 안 보이면
+            달아 둔 뜻이 없다). 접힌 상태에서는 아이콘 위 점으로 알린다. */}
+        <div className="mt-3 flex flex-col gap-1 border-t border-border pt-3">
+          <SideLink
+            item={UPDATES_NAV}
+            collapsed={collapsed}
+            onNavigate={onNavigate}
+            badge={unreadCount > 0 ? unreadCount : undefined}
+          />
+          {requestSheetUrl ? (
+            // 접수 창구는 앱 밖(구글 시트)에 이미 있다 - 새로 만들지 않고 길만 낸다.
+            <a
+              href={requestSheetUrl}
+              target="_blank"
+              rel="noreferrer"
+              title="요청·문의 시트를 새 탭으로 엽니다"
+              className="inline-flex items-center gap-3 rounded px-3 py-2 text-sm text-fg-secondary transition-colors hover:bg-bg-tertiary hover:text-fg"
+            >
+              <MessageSquarePlus className="h-4 w-4 shrink-0" aria-hidden />
+              {!collapsed ? (
+                <>
+                  <span className="flex-1">요청·문의</span>
+                  <ExternalLink className="h-3 w-3 shrink-0 text-fg-tertiary" aria-hidden />
+                </>
+              ) : null}
+            </a>
+          ) : null}
+          {/* 지금 쓰고 있는 버전 - 문제를 알릴 때 "어느 버전에서"가 저절로 붙는다 */}
+          {!collapsed && latestVersion ? (
+            <span className="px-3 pt-1 font-mono text-[10px] text-fg-tertiary">
+              v{latestVersion}
+            </span>
+          ) : null}
+        </div>
       </nav>
     </aside>
   );
@@ -176,10 +220,13 @@ function SideLink({
   item,
   collapsed,
   onNavigate,
+  badge,
 }: {
   item: NavItem;
   collapsed: boolean;
   onNavigate?: () => void;
+  /** 안 읽은 개수 - 0이면 넘기지 않는다 */
+  badge?: number;
 }) {
   if (item.disabled) {
     return (
@@ -217,8 +264,18 @@ function SideLink({
         )
       }
     >
-      <item.icon className="h-4 w-4 shrink-0" />
-      {!collapsed && <span>{item.label}</span>}
+      <span className="relative shrink-0">
+        <item.icon className="h-4 w-4" />
+        {collapsed && badge ? (
+          <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-accent" aria-hidden />
+        ) : null}
+      </span>
+      {!collapsed && <span className="flex-1">{item.label}</span>}
+      {!collapsed && badge ? (
+        <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-accent-foreground">
+          {badge}
+        </span>
+      ) : null}
     </NavLink>
   );
 }

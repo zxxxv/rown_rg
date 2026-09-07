@@ -41,11 +41,22 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-PART_MAX_TOKENS = 10_000  # 파트 출력 상한 — 실측 파트 산출 2~3.3천자(3~5천 토큰)의 헤드룸
+# 파트 출력 상한 — 실측 파트 산출 2~3.3천자(3~5천 토큰)에 추론 토큰이 같은 상한을
+# 나눠 쓴다. 10,000에서 표 밀도 높은 산출물형 파트(격차표·과제 카드)가 잘렸다
+# (2026-09-06 철강 신규 런: 절 5개가 stop=max_tokens로 미완결 폐기, 런 실패).
+# 상한은 예약이 아니라 한도라 올려도 실사용분만 과금된다 — 넉넉히 둔다.
+PART_MAX_TOKENS = 16_000
 # 계획 출력 상한 — 600은 Sonnet 기준이었다. Opus는 소제목을 1.7배 길게 써서 6개를
 # 넘기다 상한에 잘렸고, 잘린 JSON은 파서가 통째로 버려 분할이 무너졌다(2026-08-11 실측:
 # 출력 정확히 600 = 상한). 계획은 절당 1콜이라 상한을 올려도 비용이 무의미하다.
-PLAN_MAX_TOKENS = 1_200
+# 계획 응답 자체는 200토큰 안팎이지만, 추론형 모델은 추론 토큰이 같은 상한을 쓴다.
+# 1,200에서 Opus 5가 추론만 하다 본문 0자로 잘렸다(2026-09-06 철강 4.5: stop=max_tokens,
+# output 1,200, content ''). 상한을 넉넉히 두고, 그래도 잘리면 한 번 더 넓혀 재시도한다.
+PLAN_MAX_TOKENS = 6_000
+PLAN_RETRY_MULTIPLIER = 3
+# 파트 미완결 재시도의 상한 배수 — 같은 상한으로 다시 부르면 컷 원인일 때 또 잘린다
+# (2026-09-06 철강 런 실측 후 지시: "이런 일이 없도록"). 계획 콜 재시도와 같은 무늬.
+PART_RETRY_MULTIPLIER = 2
 MIN_CHUNKS_PER_PART = 3  # 배정 근거가 이보다 적은 파트는 병합(빈약 파트가 침범 유혹의 원천)
 _NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
 
@@ -60,6 +71,15 @@ _PLAN_SYSTEM = (
 # 파트 하나가 한 번의 호출로 낼 수 있는 현실 상한(실측 4~8천자) — 이보다 큰 목표를
 # 파트에 주면 지시만 크고 결과는 안 늘어난다.
 _MAX_PART_GOAL_CHARS = 4000
+
+
+def part_goal_chars(min_chars: int | None, n_parts: int) -> int:
+    """파트당 목표 분량(자) — 출력 예약 산정(write_loop 스택 예산)과 본문 생성이
+    같은 값을 봐야 예약이 실제 출력을 덮는다."""
+    goal = settings.write_split_chars_per_part
+    if min_chars:
+        goal = max(goal, min(_MAX_PART_GOAL_CHARS, -(-min_chars // max(1, n_parts))))
+    return goal
 
 
 def plan_part_count(min_chars: int | None) -> int:
@@ -244,14 +264,29 @@ async def _plan_subtopics(
     *,
     n_parts: int,
     model: str,
+    plan_hint: str = "",
 ) -> list[str]:
-    """파트 소주제 계획 1콜 — 제목 수준 산출이라 전사 오염 리스크가 낮다."""
+    """파트 소주제 계획 1콜 — 제목 수준 산출이라 전사 오염 리스크가 낮다.
+
+    plan_hint: 설계 브리프가 절마다 만들고 설계 검토에서 사람이 본 구성안(writing_plan).
+    이게 없던 동안 파트 계획은 근거 미리보기 8줄만 보고 소주제를 따로 정했고, 검토에서
+    본 구성과 실제 분할이 달랐다(2026-09-06 철강 4장 실측: 4.1.2 후반 80행 절 이탈 등).
+    구성안이 있으면 소주제는 그 순서·단위를 따르되 근거로 못 채우는 항목만 뺀다.
+    """
     previews = "\n".join(f"- {c.content[:80]}" for c in citable[:8])
     key_points = ", ".join(section.key_points) or "(없음)"
+    hint = ""
+    if plan_hint.strip():
+        hint = (
+            f"설계 검토에서 승인된 구성안: {plan_hint.strip()}\n"
+            "소주제는 이 구성안의 순서와 단위를 따르라. 근거 미리보기로 채울 수 없는 항목만 빼고,"
+            " 구성안에 없는 소주제를 새로 만들지 마라.\n"
+        )
     prompt = (
         f"절 제목: {section.prompt_label()}\n"
         f"작성 방향: {section.direction or '(없음)'}\n"
-        f"핵심 포인트: {key_points}\n\n근거 미리보기:\n{previews}"
+        f"핵심 포인트: {key_points}\n"
+        f"{hint}\n근거 미리보기:\n{previews}"
     )
     request = CompletionRequest(
         messages=[Message(role="user", content=prompt)],
@@ -261,7 +296,22 @@ async def _plan_subtopics(
         max_tokens=PLAN_MAX_TOKENS,
     )
     response = await client.complete(request)
-    return parse_plan_titles(response.content, n_parts)
+    titles = parse_plan_titles(response.content, n_parts)
+    if not titles and incomplete_stop(response.stop_reason):
+        # 잘려서 빈손이면 상한을 넓혀 한 번만 더 — 계획이 무너지면 절 전체가 단일
+        # 호출로 떨어져 설계 구성안이 통째로 무시된다(재시도 1콜이 훨씬 싸다).
+        logger.warning(
+            "split_writer.plan_truncated",
+            section=section.prompt_label(),
+            stop_reason=response.stop_reason,
+            max_tokens=request.max_tokens,
+        )
+        retry = request.model_copy(
+            update={"max_tokens": int(request.max_tokens) * PLAN_RETRY_MULTIPLIER}
+        )
+        response = await client.complete(retry)
+        titles = parse_plan_titles(response.content, n_parts)
+    return titles
 
 
 # 잘린 JSON에서도 완성된 항목은 건진다 — 닫는 대괄호를 못 찾으면 통째로 버리던 파서가
@@ -329,8 +379,16 @@ async def generate_section_split(
     user_id: UUID | None = None,
     project_id: UUID | None = None,
     embedder: EmbeddingClient | None = None,
+    plan_hint: str = "",
+    prior_stack: Sequence[Message] = (),
 ) -> SectionDraft | None:
     """절 1개를 파트로 분할 생성해 결합한 SectionDraft를 돌려준다. 실패 시 None(폴백 신호).
+
+    plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 소주제 계획이 이를 따른다.
+
+    prior_stack: 누적 전문 스택(실험 E, generation/cumulative.py) — 파트 메시지 앞에
+    그대로 실린다. 계획 콜에는 안 싣는다: 계획 콜은 system이 달라 캐시 프리픽스를
+    공유하지 못해, 실으면 같은 스택의 캐시 쓰기를 두 벌 낸다.
 
     파트 호출은 순차다 — 부정 목록이 앞 파트에 의존하고, 프롬프트 캐시도 첫 응답
     이후에야 읽을 수 있다(병렬이면 캐시 미적중). 결합본의 [n]은 전체 근거 풀 번호
@@ -351,8 +409,19 @@ async def generate_section_split(
     operation = f"section_write:{section.chapter_number}.{section.section_number}"
     with token_context(user_id=user_id, project_id=project_id, operation=operation):
         part_titles = await _plan_subtopics(
-            client, section, citable, n_parts=n_parts, model=plan_model or model
+            client,
+            section,
+            citable,
+            n_parts=n_parts,
+            model=plan_model or model,
+            plan_hint=plan_hint,
         )
+    logger.info(
+        "split_writer.plan",
+        section=f"{section.chapter_number}.{section.section_number}",
+        titles=part_titles,
+        hinted=bool(plan_hint.strip()),
+    )
     if len(part_titles) < 2:
         logger.warning(
             "split_writer.plan_failed",
@@ -385,11 +454,7 @@ async def generate_section_split(
     parts: list[str] = []
     # 계획이 요청보다 적은 파트를 돌려주면(자주 있다) 파트당 목표를 그만큼 올려
     # 절 목표를 지킨다. 상한은 단일 호출 출력 한계(실측 4~8천자) 근처로 묶는다.
-    goal_per_part = settings.write_split_chars_per_part
-    if context.min_chars:
-        goal_per_part = max(
-            goal_per_part, min(_MAX_PART_GOAL_CHARS, -(-context.min_chars // len(part_titles)))
-        )
+    goal_per_part = part_goal_chars(context.min_chars, len(part_titles))
     headers: list[str] = []
     violations = 0
     with token_context(user_id=user_id, project_id=project_id, operation=operation):
@@ -407,6 +472,7 @@ async def generate_section_split(
             )
             request = CompletionRequest(
                 messages=[
+                    *prior_stack,
                     Message(role="user", content=prefix),
                     Message(role="user", content=tail),
                 ],
@@ -414,12 +480,18 @@ async def generate_section_split(
                 system=context.system,
                 temperature=base_temperature,
                 max_tokens=PART_MAX_TOKENS,
-                cache_prefix_messages=1,  # 프리픽스 공유 — 파트 2+부터 캐시 읽기
+                # 스택이 있으면 경계 2개: 스택 끝(다음 절이 증분으로 잇는 지점)과
+                # 절 프리픽스 끝(파트 2+가 전부를 캐시로 읽는 지점).
+                **(
+                    {"cache_boundaries": [len(prior_stack) - 1, len(prior_stack)]}
+                    if prior_stack
+                    else {"cache_prefix_messages": 1}  # 프리픽스 공유 — 파트 2+부터 캐시 읽기
+                ),
                 effort=write_effort(model, synthesis=bool(section.builds_on)),
             )
             response = await client.complete(request)
             # 파트 미완결(max_tokens 컷·refusal 등)은 결합본 중간에 문장 토막을 심는다
-            # — 같은 호출 1회 재시도, 그래도 미완결이면 분할 포기(None) → 단일 호출
+            # — 상한을 넓혀 1회 재시도, 그래도 미완결이면 분할 포기(None) → 단일 호출
             # 폴백. 폴백 초안의 미완결은 후보 게이트(check_complete)가 다시 본다.
             reason = incomplete_stop(response.stop_reason)
             if reason:
@@ -429,7 +501,29 @@ async def generate_section_split(
                     part=i,
                     stop_reason=reason,
                 )
-                response = await client.complete(request)
+                # 재시도 확장 상한 = 창 − 실측 프롬프트 − 여유. 32k 고정 확장은 누적
+                # 스택이 큰 콜에서 창을 넘겨 400을 만든다(2026-09-07 검토: E1 4.2절이
+                # 여유 1.4만 토큰이라 확장 재시도가 났다면 즉사). 첫 시도의 usage가
+                # 실제 프롬프트 크기를 주므로 들어가는 만큼만 넓힌다.
+                prompt_tokens = (
+                    response.input_tokens
+                    + response.cached_input_tokens
+                    + response.cache_write_input_tokens
+                )
+                headroom = settings.write_context_window_tokens - prompt_tokens - 1_000
+                widened_cap = max(
+                    PART_MAX_TOKENS, min(PART_MAX_TOKENS * PART_RETRY_MULTIPLIER, headroom)
+                )
+                if widened_cap < PART_MAX_TOKENS * PART_RETRY_MULTIPLIER:
+                    logger.warning(
+                        "split_writer.retry_widen_clamped",
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        part=i,
+                        prompt_tokens=prompt_tokens,
+                        widened_cap=widened_cap,
+                    )
+                widened = request.model_copy(update={"max_tokens": widened_cap})
+                response = await client.complete(widened)
                 reason = incomplete_stop(response.stop_reason)
                 if reason:
                     logger.warning(

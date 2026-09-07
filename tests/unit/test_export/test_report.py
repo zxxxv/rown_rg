@@ -914,3 +914,57 @@ class TestExportReport:
         assert path == tmp_path / export_filename(state.project_id)
         assert path.exists()
         assert path.stat().st_size > 0
+
+
+class TestTailAndChartSources:
+    """2026-09-06 철강 4장 실측: 표 42개 중 36개가 행 꼬리 "|(출처 n)" 형태라 출처 없이
+    나갔고, 그래프 6개는 Chart 블록에 출처 필드가 없어 어떤 보고서에서도 출처가 없었다."""
+
+    def _sources(self):
+        return [
+            SourceRef(
+                id=uuid4(), source_type=SourceType.WEB_SEARCH, title="정부 통계", url="https://x"
+            ),
+            SourceRef(id=uuid4(), source_type=SourceType.UPLOAD, title="실태 조사", url=None),
+        ]
+
+    def test_row_tail_source_becomes_bibliography(self):
+        plan = [SectionPlan(chapter_number=1, section_number=1, title="현황")]
+        body = "표: 국가별 현황\n| 국가 | 값 |\n|---|---|\n| 미국 | 1 |\n| 일본 | 2 |(출처 1, 2)\n"
+        blocks = report_blocks(_state("표 꼬리 출처", plan, [body], self._sources()))
+        table = next(b for b in blocks if isinstance(b, Table) and b.headers[0] != "약어")
+        assert table.rows == [["미국", "1"], ["일본", "2"]]  # 꼬리는 칸이 아니다
+        assert table.source == "※ 출처: 정부 통계; 실태 조사"
+
+    def test_standalone_source_line_wins_over_tail(self):
+        plan = [SectionPlan(chapter_number=1, section_number=1, title="현황")]
+        body = "표: 국가별 현황\n| 국가 | 값 |\n|---|---|\n| 미국 | 1 |(출처 2)\n\n(출처 1)\n"
+        blocks = report_blocks(_state("표 출처 우선", plan, [body], self._sources()))
+        table = next(b for b in blocks if isinstance(b, Table) and b.headers[0] != "약어")
+        assert table.source == "※ 출처: 정부 통계"
+
+    def test_chart_gets_source_from_fence_number(self):
+        plan = [SectionPlan(chapter_number=1, section_number=1, title="현황")]
+        fence = "`" * 3
+        body = (
+            f"{fence}chart\ntype: bar\ntitle: 주요국 투자\nx: 미국 | 한국\n"
+            f"series: 투자액 = 120 | 30\nsource: 2\n{fence}\n"
+        )
+        blocks = report_blocks(_state("차트 출처", plan, [body], self._sources()))
+        chart = next(b for b in blocks if isinstance(b, Chart))
+        assert chart.source == "※ 출처: 실태 조사"
+
+    def test_chart_ghost_number_falls_back_to_embedded_table_marks(self):
+        """펜스 번호가 참고문헌 범위 밖(절 로컬 번호 잔존)이면 원본 표의 (출처 n)에서 건진다."""
+        plan = [SectionPlan(chapter_number=1, section_number=1, title="현황")]
+        fence = "`" * 3
+        body = (
+            f"{fence}chart\ntype: bar\ntitle: 주요국 투자\nx: 미국 | 한국\n"
+            "series: 투자액 = 120 | 30\nsource: 34\n"
+            "table: |\n  표: 주요국 투자\n  | 국가 | 투자액 |\n  |---|---|\n  | 미국 | 120 |\n"
+            f"  | 한국 | 30 |\n  * 출처:(출처 1)\n{fence}\n"
+        )
+        blocks = report_blocks(_state("차트 유령 번호", plan, [body], self._sources()))
+        chart = next(b for b in blocks if isinstance(b, Chart))
+        assert chart.source == "※ 출처: 정부 통계"
+        assert "자료 34" not in chart.source

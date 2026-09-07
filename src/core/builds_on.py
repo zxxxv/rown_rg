@@ -22,11 +22,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from src.core.types import SectionPlan
 
-# 위상 깊이 하드캡. 처음 2로 잡았던 건 당시 실측이 전부 "별 모양"(레벨 0→1)이어서였는데,
-# 장 간 데이터 전달을 되살리면서(2026-08-20 사용자 결정) 사슬이 생겼다 —
-# 1.1→4.1(비교 기준점)→4.5(4.* 종합) = 레벨 3. 3이면 "앞 장 승계 → 장 내 종합"까지
-# 담고, 그 이상은 순차 배치만 길어져 병렬 손실이 커진다. 초과분은 절단+경고(막지 않음).
-MAX_DEPTH = 3
+# 위상 깊이는 캡을 두지 않는다(2026-09-06 철강 A팔 실사고로 캡 3 폐기). 캡 초과분을
+# "마지막 배치로 강등"하던 처방이 깊은 사슬(3.2→3.3→4.1/4.2→4.3, 깊이 6)의 강등 절
+# 4개를 한 배치에서 병렬로 돌렸고, 절마다 직전 의존의 적립값이 없는 채 작성됐다
+# (주입 경고 4건 실측 — 값 전달이 이 계약의 존재 이유인데 캡이 그걸 무너뜨렸다).
+# 의존은 전부 앞 참조라(sanitize·normalize가 후방을 걷어냄) 깊이 상한은 절 수이고,
+# 깊이만큼 순차가 되는 것은 저작자가 선언한 비용이다 — 지켜서 실행한다.
 # 절당 의존 상한 — 플래너 과잉 가드. 사람 입력(폼·프리셋)도 같은 상한을 쓴다:
 # 의존이 셋 이상이면 그 절은 사실상 문서 요약이라 "4.*"가 맞다.
 MAX_REFS_PER_SECTION = 2
@@ -141,9 +142,9 @@ def _dep_labels(plan_labels: dict[str, list[str]], label: str) -> set[str]:
 def assign_levels(plan: list[SectionPlan]) -> tuple[dict[str, int], list[str]]:
     """절 → 실행 레벨(0부터). 레벨 n은 n-1까지 전부 끝난 뒤 시작한다.
 
-    깊이 MAX_DEPTH 하드캡: 넘치는 절은 마지막 레벨로 강등하고 경고 — 의존 사슬이
-    길다고 실행을 막으면 목차 실수 하나가 런 전체를 죽인다. 순환은 참여 절 전부를
-    절단(의존 무시, 레벨 0 취급)하고 경고 — 순환 안에서는 어느 순서든 계약 위반이다.
+    깊이 캡 없음 — 캡 강등이 사슬 후반의 순서를 뭉개 주입 공백을 만든 실사고
+    (2026-09-06, 파일 머리 주석). 순환은 참여 절 전부를 절단(의존 무시, 레벨 0
+    취급)하고 경고 — 순환 안에서는 어느 순서든 계약 위반이다.
     """
     labels = [f"{s.chapter_number}.{s.section_number}" for s in plan]
     plan_labels = {f"{s.chapter_number}.{s.section_number}": list(s.builds_on) for s in plan}
@@ -176,12 +177,6 @@ def assign_levels(plan: list[SectionPlan]) -> tuple[dict[str, int], list[str]]:
         for label in sorted(cyclic):
             levels[label] = 0
             warnings.append(f"builds_on 순환을 절단(의존 무시): {label}")
-    over = [label for label, lv in levels.items() if lv > MAX_DEPTH - 1]
-    for label in sorted(over):
-        warnings.append(
-            f"의존 깊이가 {MAX_DEPTH}를 넘어 마지막 배치로 강등: {label} (레벨 {levels[label]})"
-        )
-        levels[label] = MAX_DEPTH - 1
     return levels, warnings
 
 

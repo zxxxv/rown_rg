@@ -282,3 +282,30 @@ class TestInterleaveByQuery:
 
     def test_empty_input_is_empty(self):
         assert interleave_by_query([], limit=5) == []
+
+
+class TestKeypointQueryBudget:
+    """2026-09-06 철강 4.1.1 실측: 핵심 포인트 10개 중 2개만 질의가 되어 저자가 항목별로
+    적은 2026년 규제 수치(TRQ·CBAM·NDC)의 소재가 검색 자체에서 빠졌다 — 상한 6."""
+
+    def test_six_key_points_become_queries(self):
+        points = [f"항목 {i} 고유한 서술 내용" for i in range(10)]
+        qs = section_query_set(_section(key_points=points))
+        matched = [p for p in points if any(p in q for q in qs)]
+        assert len(matched) == 6
+        assert matched == points[:6]  # 앞쪽이 저자가 중요하게 적은 순서
+
+    def test_standard_composition_fits_under_cap(self):
+        """1(기본) + 6(핵심 포인트) + 3(브리프) + 2(에이전트) = 12가 잘리지 않는다."""
+        catalog = {"SWOT분석": _spec("SWOT분석", ["{topic} SWOT", "{topic} 경쟁 분석"])}
+        qs = section_query_set(
+            _section(
+                key_points=[f"포인트 {i}" for i in range(6)],
+                search_queries=["브리프 1", "브리프 2", "브리프 3"],
+                analysts=["SWOT분석"],
+            ),
+            "주제",
+            catalog,
+        )
+        assert len(qs) == 12 == MAX_SECTION_QUERIES
+        assert any("경쟁 분석" in q for q in qs)  # 마지막 에이전트 질의까지 산다

@@ -34,6 +34,29 @@ _MEMO_RES = (
 )
 # 마커 오염 — "(출превод처 25" → "(출처 25". 뒤에 숫자가 와야 마커다.
 _CORRUPT_MARKER_RE = re.compile(r"\(출[^\s처()]{1,12}처(?=\s*\d)")
+# 화살표 재지정 메모 — "(출처 24 → 21)" → "(출처 21)"(2026-09-06 철강 2.2 실측). 재번호
+# 과정의 화살표가 그대로 남은 형태로, 위 _REASSIGN_RE("… → (출처 n))")와 괄호 구조가 다르다.
+_ARROW_RENUMBER_RE = re.compile(r"\(출처\s*[\d,\s]+\s*→\s*([\d,\s]+?)\s*\)")
+# 범위 한정 메모 — "(출처 16, 18에 해당하지 않는 범위로 한정)"(2026-09-06 철강 3.3 실측).
+# 출처 선택 메모 — "(출처 13, 17 중 출처 13 적용)": 후보 중 하나를 골랐다는 작성 메모가 마커
+# 안에 남는다(2026-09-06 철강 3.1 재작성 실측, HWPX 본문에 그대로 노출). 고른 번호만 남긴다.
+_PICK_MEMO_RE = re.compile(r"\(출처\s*[\d,\s]+\s*중\s*출처\s*(\d+)\s*적용\)")
+# 마커 안 설명 메모 — "(출처 39 대신 출처 35 기준의 추격그룹 진단과 함께 …)": 교체 메모에 설명이
+# 딸려 오면 종전 화살표·대신 규칙이 못 잡는다. 의미 판단이 필요해 세정하지 않고 검출만 한다
+# (2026-08-31 결정 유지) — 사람이 검토 화면에서 고른다.
+_REPLACE_MEMO_RE = re.compile(r"\(출처\s*\d+\s*대신\s*출처\s*(\d+)[^)]*\)")
+# "(출처 5의 지적 대상 사업 기획 사례는 …)": 번호 뒤에 조사로 이어지는 설명 — 번호만 남긴다.
+_EXPLAIN_MEMO_RE = re.compile(r"\(출처\s*(\d+(?:\s*,\s*\d+)*)의\s[^)]{6,}\)")
+# 마커 바로 뒤 낙오 번호 " (11)" — 로컬 번호 표기가 마커 옆에 남은 것.
+_STRAY_LOCAL_NO_RE = re.compile(r"(?<=\))\s\(\d{1,3}\)(?=\s|$)", re.M)
+_SCOPE_MEMO_RE = re.compile(r"[^\S\n]*\(출처\s*[\d,\s]+\s*에\s*해당하지\s*않는[^()]{0,30}\)")
+# 자료 부재 자백 줄 — 작성 안내문이 시키는 검증용 한 줄("(다음 항목은 확보된 자료에 관련
+# 내용이 없어 다루지 못함: …)"). 검증 카드는 커버리지 판정으로 같은 정보를 따로 얻으므로
+# 납품 본문에는 남기지 않는다(2026-09-06 철강 4장 실측 14곳). 줄 통째로, 뒤따르는 빈 줄까지.
+_COVERAGE_GAP_LINE_RE = re.compile(
+    r"^[ \t]*\(다음 항목은 확보된 자료에 관련 내용이 없어 다루지 못함:.*\)[ \t]*\n*",
+    re.M,
+)
 
 # 게이트(leftover_artifacts)와 공유하는 검출 표면 — 세정이 걷는 것과 게이트가
 # 경고하는 것이 같은 패턴이어야 "세정 밖 경로의 가시화"라는 분업이 성립한다.
@@ -45,6 +68,11 @@ LEFTOVER_DETECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_MEMO_RES[2], "출처 배정 메모(생략)"),
     (_MEMO_RES[3], "출처 배정 메모(해당 없음)"),
     (_CORRUPT_MARKER_RE, "오염된 출처 마커"),
+    (_ARROW_RENUMBER_RE, "출처 재지정 화살표 메모('(출처 n → m)')"),
+    (_PICK_MEMO_RE, "출처 선택 메모('(출처 n, m 중 출처 n 적용)')"),
+    (_REPLACE_MEMO_RE, "출처 교체 메모('(출처 n 대신 출처 m …)')"),
+    (_EXPLAIN_MEMO_RE, "출처 설명 메모('(출처 n의 …)')"),
+    (_SCOPE_MEMO_RE, "출처 배정 메모(범위 한정)"),
 )
 # 기형 callout 태그 → 정식 펜스. 타입은 (warn)·type="warn" 어느 쪽이든 보존.
 _CALLOUT_OPEN_RE = re.compile(r'<callout\s*(?:\(([a-z]+)\)|type="([a-z]+)")?\s*>')
@@ -112,9 +140,15 @@ def scrub_leftovers(content: str) -> tuple[str, list[str]]:
     out = _sub(VARIANT_MARK_RE, r"(출처 \1)", "마커 라벨 정본화(근거·자료→출처)", out)
     out = _sub(_REASSIGN_RE, r" (출처 \1)", "출처 재지정 메모 정리", out)
     out = _sub(_REPLACE_RE, r" (출처 \1)", "출처 교체 메모 정리", out)
+    out = _sub(_ARROW_RENUMBER_RE, r"(출처 \1)", "출처 재지정 화살표 메모 정리", out)
+    out = _sub(_PICK_MEMO_RE, r"(출처 \1)", "출처 선택 메모 정리", out)
+    out = _sub(_EXPLAIN_MEMO_RE, r"(출처 \1)", "출처 설명 메모 정리", out)
+    out = _sub(_STRAY_LOCAL_NO_RE, "", "마커 뒤 낙오 번호 제거", out)
     for i, memo in enumerate(_MEMO_RES):
         out = _sub(memo, "", f"출처 배정 메모 제거({i + 1})", out)
+    out = _sub(_SCOPE_MEMO_RE, "", "출처 배정 메모 제거(범위 한정)", out)
     out = _sub(_CORRUPT_MARKER_RE, "(출처", "오염 마커 복구", out)
+    out = _sub(_COVERAGE_GAP_LINE_RE, "", "자료 부재 자백 줄 제거", out)
 
     def _open(m: re.Match[str]) -> str:
         kind = m.group(1) or m.group(2) or "warn"

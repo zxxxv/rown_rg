@@ -151,3 +151,51 @@ class TestOutcome:
     def test_변경_없음_판별(self) -> None:
         assert not RepairOutcome("x", []).changed
         assert RepairOutcome("x", [], n_fixed=1).changed
+
+
+class TestIntraDedupEnumerations:
+    """2026-09-06 철강 4장 실측: 개요의 총괄 줄과 상세의 열거 줄이 0.85~0.96으로 잡혀
+    '확정 개발기술 목록(20개 품목)' 아래가 통째로 지워졌다 — 열거의 재기술은 구조다."""
+
+    def test_라벨_콜론_열거는_남긴다(self) -> None:
+        overview = (
+            "①-1 저탄소 원료·철원 전환: 부산물 순환원료, 철스크랩 선별 디지털화, DRI/HBI,"
+            " 저탄소 부원료, 바이오카본, 청록수소 등 6개 품목(출처 1)"
+        )
+        listing = (
+            "원료·철원 구간: 철강 부산물 기반 저탄소 순환원료 제조, 철스크랩 고도 선별·품질관리"
+            " 디지털화, DRI/HBI 제조·활용 공정, 저탄소 부원료, 바이오카본, 청록수소(출처 1)"
+        )
+        content = f"{overview}\n\n중간의 다른 서술이 하나 있음 근거와 함께(출처 1)\n\n{listing}"
+        out = dedup_intra_section(content, [A])
+        assert out.n_removed == 0
+        assert listing in out.content
+        assert out.n_kept_enumerations >= 1
+        assert out.audit().get("kept_enumerations") == out.n_kept_enumerations
+
+    def test_쉼표_나열_열거는_남긴다(self) -> None:
+        a = (
+            "내역②는 건설·인프라용 고부가강, 로봇·모터용 특수강, 자동차·모빌리티용 특수강,"
+            " 방산·항공·조선용 특수강, 에너지·플랜트용 특수강의 5개 중과제로 구성됨(출처 1)"
+        )
+        b = (
+            "내역② 고부가 철강재 개발은 건설·인프라용 고부가강, 로봇·모터용 특수강,"
+            " 자동차·모빌리티용 특수강, 방산·항공·조선용 특수강, 에너지·플랜트용 특수강으로"
+            " 구성됨(출처 1)"
+        )
+        out = dedup_intra_section(f"{a}\n\n{b}", [A])
+        assert out.n_removed == 0
+
+    def test_가운뎃점만_많은_복사_문장은_여전히_걷는다(self) -> None:
+        """합성어의 가운뎃점(산·학·연)은 열거 판정에 안 쓴다 — 실제 복사 문장은 계속 잡힌다."""
+        dup = (
+            "압연·강관·도금·열처리 위주 하공정 중소·중견기업의 경쟁력 약화는 철강산업"
+            " 밀집지역의 산업위기와 고용 위축으로 직결되는 구조임(출처 1)"
+        )
+        near = (
+            "압연·강관·도금·열처리 위주 하공정 중소·중견기업의 경쟁력 약화는 철강산업"
+            " 밀집지역의 산업위기와 고용 위축으로 직결됨(출처 1)"
+        )
+        content = f"{dup}\n\n중간의 다른 서술이 하나 있음 근거와 함께(출처 1)\n\n{near}"
+        out = dedup_intra_section(content, [A])
+        assert out.n_removed == 1

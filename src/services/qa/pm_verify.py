@@ -127,6 +127,14 @@ def _residue_tokens(s: str) -> set[str]:
 _CURRENCY_WORDS = frozenset({"원", "달러", "유로", "엔", "위안", "파운드"})
 
 
+_SELF_CANCEL_RE = re.compile(r"(?:충돌|문제|불일치)\s*없음|취소함|취소한다|해당\s*없음\s*[—–-]")
+
+
+def self_cancelled(detail: str) -> bool:
+    """판정 LLM이 검토 끝에 스스로 거둔 경고인가 — 결론이 '없음·취소'면 경고가 아니다."""
+    return bool(_SELF_CANCEL_RE.search(detail or ""))
+
+
 def _digest_currency_conflict(values: list[str]) -> bool:
     """두 값의 통화가 서로소인가 — 선행 다이제스트 대조에서만 쓰는 드롭 판정.
 
@@ -304,7 +312,7 @@ async def verify_report(
     rows: list[dict[str, Any]] = []
     seen_texts: list[str] = []  # 선행 챕터 본문 누적 — 값 충돌 대조 다이제스트 원천
     seen_pairs: set[frozenset[str]] = set()  # 이미 경고한 값 조합 — 교차 챕터 dedup
-    n_dup, n_ghost, n_currency = 0, 0, 0
+    n_dup, n_ghost, n_currency, n_cancelled = 0, 0, 0, 0
     for chapter_number, sections in _group_by_chapter(state):
         request = CompletionRequest(
             messages=[
@@ -334,6 +342,16 @@ async def verify_report(
         for row in _to_rows(chapter_number, _parse_manifest(response.content), sid_by_label):
             values = row.pop("_values", [])
             locs = row.pop("_locs", [])
+            # 판정 LLM이 검토 끝에 스스로 거둔 경고("충돌 없음 — 이 항목은 취소함")가 critical로
+            # 실렸다(2026-09-06 철강 4장 법령 시점). 취소 문구가 있으면 행이 아니다.
+            if self_cancelled(row.get("detail", "")):
+                n_cancelled += 1
+                logger.info(
+                    "pm_verify.self_cancelled_dropped",
+                    chapter=chapter_number,
+                    detail=row["detail"][:80],
+                )
+                continue
             # 선행 다이제스트와의 교차 통화 대조는 무관한 값끼리의 가짜 충돌이다
             # (2026-08-29 철강: 억 원 vs 억 달러). 본문 안 통화 혼동은 남긴다.
             if values and "선행" in locs and _digest_currency_conflict(values):
@@ -368,12 +386,13 @@ async def verify_report(
                 seen_pairs.add(key)
             rows.append(row)
         seen_texts.extend(content for _, content in sections)
-    if n_dup or n_ghost or n_currency:
+    if n_dup or n_ghost or n_currency or n_cancelled:
         logger.info(
             "pm_verify.rows_deduped",
             project_id=str(state.project_id),
             n_dup=n_dup,
             n_ghost=n_ghost,
+            n_cancelled=n_cancelled,
             n_currency=n_currency,
         )
     return rows
@@ -388,7 +407,7 @@ async def ledger_join_findings(project_id: UUID) -> list[dict[str, Any]]:
     """
     from src.db.models.section import Section
     from src.db.session import async_session_maker
-    from src.services.ledger import join_conflicts
+    from src.services.ledger import definition_conflicts, join_conflicts
 
     async with async_session_maker() as session:
         section_rows = (
@@ -401,7 +420,10 @@ async def ledger_join_findings(project_id: UUID) -> list[dict[str, Any]]:
     sid_by_label = {f"{r.chapter_number}.{r.section_number}": r.id for r in section_rows}
     entries = [e for r in section_rows for e in (r.meta or {}).get("ledger_entries") or []]
     out: list[dict[str, Any]] = []
-    for f in join_conflicts(entries):
+    # 수치 조인 + 번호·라벨 계열 조인 — 뒤 절이 앞 절의 "문제·이슈 ①~④"를 자료의 다른
+    # 분류로 갈아 끼운 사고(2026-09-06 철강 4장 1.2·1.3)는 값이 아니라 정의의 어긋남이라
+    # 별도 조인이 본다. 적립은 같은 extract_entries가 했다(단일 원천 유지).
+    for f in [*join_conflicts(entries), *definition_conflicts(entries)]:
         try:
             chapter = int(str(f["section_ref"]).split(".")[0])
         except (ValueError, IndexError):

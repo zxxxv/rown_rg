@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
@@ -17,6 +18,7 @@ from src.clients.llm.base import CompletionRequest, LLMClient, Message
 from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core import app_settings
+from src.core.table_to_chart import convert_tables_to_charts
 from src.core.types import SectionDraft, SectionPlan
 from src.services.generation.candidates import generate_section_candidates
 from src.services.generation.effort import write_effort
@@ -24,6 +26,11 @@ from src.services.generation.split_writer import generate_section_split, plan_pa
 from src.services.generation.term_rules import format_term_injection
 from src.services.generation.writer_context import build_writer_context, scale_for_evidence
 from src.services.ledger import format_injection
+from src.services.qa.heading_check import (
+    fix_heading_numbers,
+    normalize_marker_spacing,
+    strip_title_reprint,
+)
 from src.services.retrieval.section import SectionRetriever
 
 logger = structlog.get_logger(__name__)
@@ -44,8 +51,11 @@ async def regenerate_section(
     ledger_chunks: list[Any] | None = None,
     user_id: UUID | None = None,
     project_id: UUID | None = None,
+    plan_hint: str = "",
 ) -> SectionDraft:
     """한 섹션을 검색→생성으로 재작성해 SectionDraft 1개를 반환한다.
+
+    plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 분할이 이를 따른다(작성 루프와 동일).
 
     작성 루프(workflows/write_loop)와 같은 조건으로 쓴다 — 배정된 페르소나·분량 목표를
     얹고, 목표가 단일 호출 한계를 넘으면 분할 생성한다. 조건이 다르면 재작성한 절만
@@ -107,9 +117,10 @@ async def regenerate_section(
             context=ctx,
             user_id=user_id,
             project_id=project_id,
+            plan_hint=plan_hint,
         )
         if split is not None:
-            return _scrubbed(split.model_copy(update={"volume_scaled": volume_scaled}))
+            return _scrubbed(split.model_copy(update={"volume_scaled": volume_scaled}), section)
         # 분할이 무너져 단일 호출로 간다 - 절이 짧아지고 인용이 준다. 흔적을 남긴다.
         fell_back = True
     else:
@@ -126,12 +137,17 @@ async def regenerate_section(
         project_id=project_id,
     )
     return _scrubbed(
-        drafts[0].model_copy(update={"split_fallback": fell_back, "volume_scaled": volume_scaled})
+        drafts[0].model_copy(update={"split_fallback": fell_back, "volume_scaled": volume_scaled}),
+        section,
     )
 
 
-def _scrubbed(draft: SectionDraft) -> SectionDraft:
-    """재작성 산출에도 조립과 같은 결정적 세정을 건다(2026-08-31).
+def _scrubbed(draft: SectionDraft, section: SectionPlan) -> SectionDraft:
+    """재작성 산출에도 작성 루프·조립과 같은 결정적 정규화·세정을 건다(2026-08-31).
+
+    제목 재출력 걷어내기·하위 헤딩 결번 수리·마커 표기(write_loop._normalize와 동일)는
+    재작성만 빠져 있었다 — 재작성한 절마다 "## 1.2 비전체계도"가 본문 첫 줄에 남고
+    조립이 제목을 한 번 더 달았다(2026-09-06 철강 재작성 6절 전부 실측).
 
     재작성 경로는 assemble을 안 지나므로 작성 잔재가 세정 없이 본문에 실렸다 —
     철강 4.3 재작성 실측: "(출처 56 대신 출처 106)" 교체 메모·"(출처 114 제외 …)"
@@ -139,10 +155,27 @@ def _scrubbed(draft: SectionDraft) -> SectionDraft:
     """
     from src.services.sections.scrub import scrub_leftovers
 
-    cleaned, notes = scrub_leftovers(draft.content or "")
-    if not notes:
+    original = draft.content or ""
+    content = strip_title_reprint(original, section.title)
+    content = fix_heading_numbers(content, section.chapter_number, section.section_number)
+    content = normalize_marker_spacing(content)
+    cleaned, notes = scrub_leftovers(content)
+    # 표 → 차트 — 작성 루프와 같은 훅(write_loop 참조). 재작성만 빠져 있어 다시 쓴 절마다
+    # 그래프가 0개였다(2026-09-06 철강 재작성 6절 실측, 사용자 지적). 값은 표 셀 그대로이고
+    # 원본 표는 펜스 안에 남는다. 적립(extract_entries)은 펜스를 표로 되돌려 읽으므로 무해.
+    chart_report = convert_tables_to_charts(cleaned)
+    if chart_report.converted:
+        cleaned = chart_report.content
+        logger.info(
+            "rewrite.charts_converted",
+            section_id=str(draft.section_id),
+            types=chart_report.types,
+            skipped=chart_report.skipped,
+        )
+    if cleaned == original:
         return draft
-    logger.info("rewrite.scrubbed", section_id=str(draft.section_id), notes=notes)
+    if notes:
+        logger.info("rewrite.scrubbed", section_id=str(draft.section_id), notes=notes)
     return draft.model_copy(update={"content": cleaned})
 
 
@@ -205,4 +238,47 @@ async def rewrite_block(
     )
     with token_context(user_id=user_id, project_id=project_id, operation="section_block_rewrite"):
         response = await client.complete(request)
-    return response.content.strip()
+    return trim_block_overlap(response.content.strip(), content, block)
+
+
+def _norm_line(line: str) -> str:
+    return re.sub(r"\s+", " ", line).strip()
+
+
+# 겹침 판정에 쓸 최소 길이 — "□ 소결"처럼 짧은 제목 줄은 우연히 같을 수 있다.
+_OVERLAP_MIN_CHARS = 15
+
+
+def trim_block_overlap(new_block: str, content: str, block: str) -> str:
+    """반환문 앞뒤에 딸려 온 이웃 문단을 잘라낸다.
+
+    지시는 "대체 텍스트만 출력"이지만 모델이 앞뒤 문단까지 함께 돌려주는 일이 있고,
+    호출자는 반환문을 블록 자리에 그대로 끼우므로 그 문단이 두 벌이 된다(2026-09-04
+    철강 2.1 실측: 블록 재작성 3회에 문단 4개가 두 번씩 실렸다 — 버전 이력 v8~v10).
+    블록을 뺀 나머지 본문에 이미 있는 줄이 반환문 양끝에 있으면 걷는다. 가운데 줄은
+    건드리지 않는다(재작성이 일부러 되풀이한 것일 수 있다). 전부 이웃이면 판단을
+    보류하고 원문을 돌려준다 — 빈 결과는 호출자가 거부한다.
+    """
+    rest = content.replace(block, "", 1)
+    rest_lines = {_norm_line(ln) for ln in rest.splitlines() if _norm_line(ln)}
+    lines = new_block.splitlines()
+
+    def _is_neighbor(line: str) -> bool:
+        n = _norm_line(line)
+        return len(n) >= _OVERLAP_MIN_CHARS and n in rest_lines
+
+    head = 0
+    while head < len(lines) and (not lines[head].strip() or _is_neighbor(lines[head])):
+        head += 1
+    tail = len(lines)
+    while tail > head and (not lines[tail - 1].strip() or _is_neighbor(lines[tail - 1])):
+        tail -= 1
+    if head >= tail:
+        return new_block
+    trimmed = "\n".join(lines[head:tail]).strip()
+    if trimmed != new_block:
+        logger.info(
+            "rewrite_block.overlap_trimmed",
+            dropped_lines=len(lines) - (tail - head),
+        )
+    return trimmed

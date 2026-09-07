@@ -63,6 +63,7 @@ from src.export.hwpx_writer import (
     Table,
     build_report,
 )
+from src.services.export.term_pairs import collapse_term_pairs
 
 # 한국은 DST가 없어 UTC+9 고정 오프셋으로 표시 계층 변환이 정확하다(tzdata 의존 없음).
 _KST = timezone(timedelta(hours=9))
@@ -303,9 +304,25 @@ _ROW_TAIL_SOURCE_RE = re.compile(r"\|\s*\((?:출처|근거|자료|참고)[^)]*\)
 def _table_cells(line: str) -> list[str]:
     # 모델이 표 마지막 행 끝에 출처를 덧붙이는 습관이 칸 수를 늘려, HWPX 렌더에서
     # 56개 행의 끝 칸이 잘렸다(2026-08-21 v6 실측). 꼬리는 칸이 아니라 표 단위
-    # 출처 표기이므로 떼어낸다 — 출처 줄 규약('* 출처:')이 정본이다.
+    # 출처 표기이므로 떼어낸다 — 출처 줄 규약('* 출처:')이 정본이다. 떼어낸 번호는
+    # _row_tail_numbers가 따로 건져 표 출처 줄로 살린다(2026-09-06).
     line = _ROW_TAIL_SOURCE_RE.sub("|", line.strip())
     return [c.strip() for c in line.strip("|").split("|")]
+
+
+_TAIL_NUMS_RE = re.compile(r"\d+")
+
+
+def _row_tail_numbers(line: str) -> list[int]:
+    """행 꼬리 "|(출처 3, 7)"의 번호들 — 꼬리가 없으면 빈 목록.
+
+    파서가 꼬리를 떼기만 하고 버리던 사이(2026-08-21~09-06) 규약(단독 줄) 대신 꼬리로
+    출처를 단 표는 출처 없이 나갔다(철강 4장 표 42개 중 36개, 3장 12개 중 7개 실측).
+    """
+    m = _ROW_TAIL_SOURCE_RE.search(line.strip())
+    if m is None:
+        return []
+    return [int(n) for n in _TAIL_NUMS_RE.findall(m.group())]
 
 
 def _is_separator_row(cells: list[str]) -> bool:
@@ -363,6 +380,7 @@ def markdown_to_blocks(md: str) -> list[Block]:
     blocks: list[Block] = []
     para_buf: list[str] = []
     table_buf: list[list[str]] = []
+    table_marks: list[int] = []  # 행 꼬리에서 건진 출처 번호(표 하나 단위)
     md, charts = _extract_charts(md)
 
     def flush_para() -> None:
@@ -375,12 +393,22 @@ def markdown_to_blocks(md: str) -> list[Block]:
             return
         rows = [cells for cells in table_buf if not _is_separator_row(cells)]
         table_buf.clear()
+        marks = tuple(table_marks)
+        table_marks.clear()
         if rows:
             # 셀 안의 인라인 마크다운(**강조**·[링크])을 벗겨 평문으로 렌더한다.
             cleaned = [[_clean_inline(c) for c in row] for row in rows]
             # 표 제목·단위 줄은 표 위 문단으로 들어오므로 여기서 흡수한다(번호는 조립 단계에서).
             caption, unit = _pop_table_caption(blocks)
-            blocks.append(Table(headers=cleaned[0], rows=cleaned[1:], caption=caption, unit=unit))
+            blocks.append(
+                Table(
+                    headers=cleaned[0],
+                    rows=cleaned[1:],
+                    caption=caption,
+                    unit=unit,
+                    source_marks=marks,
+                )
+            )
 
     for raw in md.splitlines():
         line = raw.strip()
@@ -403,6 +431,7 @@ def markdown_to_blocks(md: str) -> list[Block]:
             continue
         if line.startswith("|"):
             flush_para()
+            table_marks.extend(n for n in _row_tail_numbers(line) if n not in table_marks)
             table_buf.append(_table_cells(line))
             continue
         flush_table()
@@ -533,7 +562,8 @@ def _strip_citation_blocks(blocks: list[Block], titles: dict[int, str]) -> list[
         elif isinstance(block, Table):
             source = block.source
             if not source:
-                nums: list[int] = []
+                # 행 꼬리에서 건진 번호가 먼저, 셀 안에 박힌 번호가 다음 — 둘 다 표 단위 출처다.
+                nums: list[int] = list(block.source_marks)
                 for chunk in [block.caption, *block.headers, *(c for r in block.rows for c in r)]:
                     for m in _TABLE_SOURCE_NUM_RE.finditer(chunk):
                         for n in m.group("nums").replace(" ", "").split(","):
@@ -550,9 +580,31 @@ def _strip_citation_blocks(blocks: list[Block], titles: dict[int, str]) -> list[
                     source=source,
                 )
             )
+        elif isinstance(block, Chart):
+            source = block.source or _chart_source(block, titles)
+            out.append(replace(block, source=source) if source else block)
         else:
             out.append(block)
     return out
+
+
+def _chart_source(chart: Chart, titles: dict[int, str]) -> str:
+    """차트의 출처 줄 — 펜스 ``source:`` 번호가 참고문헌 범위 안이면 그것, 아니면 차트가
+    품고 있는 원본 표의 (출처 n) 마커에서 건진다.
+
+    펜스 번호는 작성 시 절 로컬 번호가 남은 채 최종 문서까지 흘러온 사례가 있어
+    (철강 4장 34·44·40·61, 자료는 12건) 참고문헌 범위로 걸러야 유령 자료명이 안 붙는다.
+    """
+    spec = chart.spec
+    nums = [n for n in (getattr(spec, "source", None) or ()) if n in titles]
+    if not nums:
+        for m in _TABLE_SOURCE_NUM_RE.finditer(getattr(spec, "table", "") or ""):
+            for n in m.group("nums").replace(" ", "").split(","):
+                if n.isdigit() and int(n) in titles and int(n) not in nums:
+                    nums.append(int(n))
+    if not nums:
+        return ""
+    return "※ 출처: " + "; ".join(titles[n] for n in nums)
 
 
 def _drop_duplicate_lead_heading(md: str, chapter: int, section: int) -> str:
@@ -980,6 +1032,10 @@ def report_blocks(
     # 표기가 아니라 걷어내지만(2026-08-11), 표 아래 출처 줄로 살릴 것을 먼저 골라내야
     # 하므로 블록 단계(_attach_table_sources → _strip_citation_blocks)에서 처리한다.
     contents = {plan.section_id: drafts[plan.section_id].content for plan in rendered}
+    # 용어 병기 접기 — "한글(원어)"는 문서 전체에서 첫 등장만, 이후는 한글만(2026-09-06
+    # 사용자 결정). 작성 규칙은 파트·절 단위로만 먹어 절마다 다시 병기됐다(term_pairs 참조).
+    folded = collapse_term_pairs([contents[plan.section_id] for plan in rendered])
+    contents = {plan.section_id: text for plan, text in zip(rendered, folded, strict=True)}
     # 표 밑 출처 줄도 참고문헌과 같은 서지 표기를 쓴다 - "제목.pdf; About RE100 - RE100"
     # 이 아니라 "제목, 발행기관, 2024년 17호"(2026-08-27 지시).
     source_titles = {i: _bib_label(src) for i, src in enumerate(state.sources, start=1)}

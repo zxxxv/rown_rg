@@ -334,6 +334,17 @@ def _section_brief(sec: SectionPlan) -> str:
     return " — ".join(parts)
 
 
+def _search_anchor(state: ProjectState) -> str:
+    """검색 계열(장 수집·리랭커·리허설 프로브)의 주제 앵커 — 보고서 제목, 없으면 설명문.
+
+    주제 칸의 역할이 '설명문'으로 바뀌었다(2026-09-06 사용자 결정): AI 실행 계획
+    (브리프)·목차 폴백이 읽는 배경 설명이지 검색어가 아니다 — 지시문이 길수록 질의가
+    흐려지는 실측(탄소규제 런 383자) 때문. 검색의 범위 울타리는 짧은 보고서 제목이
+    맡고, 제목이 빈 옛 프로젝트만 설명문으로 눕는다.
+    """
+    return state.title.strip() or state.topic
+
+
 def _chapter_groups(state: ProjectState) -> list[tuple[int, str, list[str]]]:
     """챕터별 (번호, 제목, 절 제목들) — 분할 수집의 질의 단위.
 
@@ -505,7 +516,7 @@ async def _collect_sources(
             label = f"자료 수집 · {ch_num}장 {ch_title}" + (" (보충)" if pass_no > 1 else "")
             emit_step(pid, "research", label, "started")
             spec = ResearchSpec(
-                topic=collection_topic(state.topic, ch_title, supplement=supplement),
+                topic=collection_topic(_search_anchor(state), ch_title, supplement=supplement),
                 report_type=state.preset or "blank",
                 scope=_search_scope(state),
                 outline=section_titles,
@@ -1224,7 +1235,7 @@ async def _rehearse(state: ProjectState) -> ProjectState:
         raptor_gap = False
         if band == BAND_EMPTY and probe is not None:
             try:
-                raptor_gap = not await probe(_rerank_query(section, state.topic))
+                raptor_gap = not await probe(_rerank_query(section, _search_anchor(state)))
             except Exception:
                 logger.warning("rehearsal.raptor_probe_failed", project_id=str(pid))
         try:
@@ -1493,8 +1504,9 @@ def _default_retriever_factory(state: ProjectState) -> SectionRetriever:
         summary_fetcher=summary_fetcher,
         translate=translator,
         analyst_catalog=_sync_analyst_catalog(state),
-        # 주제 앵커 — 재채점·RAPTOR 검색이 절 제목만으로 표류하지 않게(주제 표류 실측 대응)
-        topic=state.topic,
+        # 범위 앵커 — 재채점·RAPTOR 검색이 절 제목만으로 표류하지 않게(주제 표류 실측
+        # 대응). 설명문(topic)이 아니라 제목이다 — _search_anchor 참조(2026-09-06).
+        topic=_search_anchor(state),
         # 절당 근거 공급량 — 분량의 1차 병목 레버(config.retrieval_top_k)
         top_k=settings.retrieval_top_k,
     )

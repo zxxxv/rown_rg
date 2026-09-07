@@ -157,13 +157,17 @@ async def _one_candidate(
     model: str,
     temperature: float,
     max_tokens: int,
+    prior_stack: Sequence[Message] = (),
 ) -> SectionDraft:
     request = CompletionRequest(
-        messages=[Message(role="user", content=prompt)],
+        # 누적 전문 스택(실험 E)은 프롬프트 앞에 그대로 — 단일 호출 경로(분할 폴백)도
+        # 절 간 증분 캐시를 잇도록 스택 끝에 경계를 찍는다.
+        messages=[*prior_stack, Message(role="user", content=prompt)],
         model=model,
         system=system,
         temperature=temperature,
         max_tokens=max_tokens,
+        cache_boundaries=[len(prior_stack) - 1] if prior_stack else [],
         effort=write_effort(model, synthesis=bool(section.builds_on)),
     )
     response = await client.complete(request)
@@ -191,6 +195,7 @@ async def generate_section_candidates(
     context: WriterContext | None = None,
     user_id: UUID | None = None,
     project_id: UUID | None = None,
+    prior_stack: Sequence[Message] = (),
 ) -> list[SectionDraft]:
     """한 섹션에 대해 후보 초안 N개를 생성한다. N은 상수(무한성 캡).
 
@@ -224,6 +229,7 @@ async def generate_section_candidates(
                     model=model,
                     temperature=t,
                     max_tokens=resolved_max_tokens,
+                    prior_stack=prior_stack,
                 )
                 for t in temps
             )

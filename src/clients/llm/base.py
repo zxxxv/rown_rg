@@ -61,6 +61,11 @@ class CompletionRequest(BaseModel):
     # 캐시 브레이크포인트를 찍어 두 번째 호출부터 프리픽스를 0.1배로 읽는다.
     # 전송 내용 자체는 동일하므로 카세트 input_hash에서는 제외된다(cassette.py).
     cache_prefix_messages: int = 0
+    # 경계가 여러 곳 필요한 호출용(누적 전문 스택: 스택 끝=절 간 증분 쓰기, 절 프롬프트
+    # 끝=파트 간 읽기 — generation/cumulative.py). 0-기준 메시지 인덱스, 최대 3개
+    # (system 몫 1개와 합쳐 provider 상한 4). 지정 시 cache_prefix_messages보다 우선.
+    # 역시 전송 내용을 바꾸지 않는 힌트라 카세트 input_hash에서 제외된다.
+    cache_boundaries: list[int] = []
 
 
 class CompletionResponse(BaseModel):

@@ -262,7 +262,11 @@ export function VerifyReportCard({
           : "border-fg-warning/40 bg-bg-warning",
       )}
     >
-      <header className="flex items-center gap-2">
+      {/* flex-wrap: 이 카드는 오른쪽 드로어(sm:max-w-lg) 안에서도 뜬다 - 안 감싸면
+          ml-auto로 민 오른쪽 묶음이 패널 밖으로 나가 '다시 검증' 버튼이 잘린다
+          (2026-09-06 지적). 넘치면 다음 줄로 내려보내고, 설명 글은 min-w-0으로
+          줄바꿈을 허용한다(flex 자식은 기본 min-width:auto라 안 줄어든다). */}
+      <header className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
         {criticalCount > 0 ? (
           <ShieldAlert className="h-4 w-4 shrink-0 text-fg-danger" aria-hidden />
         ) : (
@@ -271,8 +275,10 @@ export function VerifyReportCard({
         <h2 className="text-sm font-semibold text-fg">
           PM 검증 경고 {findings.length}건{criticalCount > 0 ? ` (critical ${criticalCount})` : ""}
         </h2>
-        <span className="text-xs text-fg-tertiary">납품 전 확인 권장 - 편집기에서 수정 가능</span>
-        <div className="ml-auto flex items-center gap-2">
+        <span className="min-w-0 text-xs text-fg-tertiary">
+          납품 전 확인 권장 - 편집기에서 수정 가능
+        </span>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
           {staleBadge}
           {verifiedLabel && !stale ? (
             <span className="text-xs text-fg-tertiary">마지막 검증 {verifiedLabel}</span>

@@ -65,7 +65,7 @@ import { ChartConvertDialog } from "@/features/preview/ChartConvertDialog";
 import { claimTone } from "@/features/preview/ClaimHoverCard";
 import { chartFallbackTable } from "@/features/preview/chartSpec";
 import { BlockEvidence, partitionBlockEvidence } from "@/features/preview/EvidencePanel";
-import { MarkdownContent } from "@/features/preview/MarkdownContent";
+import { cleanSourceTitle, MarkdownContent } from "@/features/preview/MarkdownContent";
 import { appendSourceNumber, removeSourceNumber } from "@/features/preview/markers";
 import { SectionVariantsPanel, SectionVariantsTrigger } from "@/features/preview/SectionVariants";
 import { type SourceLocation, SourceViewer } from "@/features/preview/SourceViewer";
@@ -643,11 +643,11 @@ function CitationList({ citations }: { citations: SectionCitation[] }) {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 text-fg-info hover:underline"
               >
-                {c.title}
+                {cleanSourceTitle(c.title)}
                 <ExternalLink className="h-3 w-3 shrink-0" />
               </a>
             ) : (
-              <span className="text-fg-secondary">{c.title}</span>
+              <span className="text-fg-secondary">{cleanSourceTitle(c.title)}</span>
             )}
           </li>
         ))}

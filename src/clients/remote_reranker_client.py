@@ -26,6 +26,7 @@ from src.clients.remote_stats import RemoteCallStats
 from src.clients.reranker_client import RerankerClient
 from src.core.clock import now
 from src.core.config import settings
+from src.core.degradation import KIND_RERANKER, notify_fallback
 
 logger = structlog.get_logger(__name__)
 
@@ -218,6 +219,8 @@ class RemoteRerankerClient(RerankerClient):
         self, query: str, passages: list[str], *, reason: str
     ) -> list[float]:
         self.stats.record_fallback(reason, items=len(passages))
+        # 조용한 폴백 금지(2026-09-07) - 임베딩 클라이언트와 같은 알림.
+        notify_fallback(KIND_RERANKER, reason=reason, detail=self.stats.last_error)
         if self._fallback == FALLBACK_PASSTHROUGH:
             logger.warning(
                 "reranker.remote.fallback.passthrough",

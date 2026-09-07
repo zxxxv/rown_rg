@@ -90,3 +90,19 @@ class TestSourceEntry:
         )
         # 파일은 판이 있는 문서다 - 검색 시각은 웹 전용, 확장자는 표기에서 걷는다.
         assert _source_entry(1, src) == "[1] 발표자료 (2026)"
+
+
+class TestMinistryLine:
+    """2026-09-06 철강 실측: 정부 문서 30건의 발행기관이 전부 비었다.
+    '부'가 접미사 화이트리스트 밖이었다."""
+
+    def test_ministry_name_alone_on_a_line_is_the_publisher(self) -> None:
+        md = (
+            "# 한국형 수소환원제철 실증기술개발사업 기획보고서\n\n2024. 12.\n\n"
+            "산업통상자원부\n\n본문…"
+        )
+        assert extract_bibliography(md).get("publisher") == "산업통상자원부"
+
+    def test_ministry_inside_prose_is_not_the_publisher(self) -> None:
+        md = "본 사업은 산업통상자원부가 주관하며 관계 부처와 협의한다.\n"
+        assert "publisher" not in extract_bibliography(md)

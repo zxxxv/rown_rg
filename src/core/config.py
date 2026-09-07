@@ -91,6 +91,25 @@ class Settings(BaseSettings):
     # - "full": 전면 순차(누적 전달) — 장 간 서사까지 잇는 대신 벽시계 4배. chapter가
     #   장 안을 잡고도 장 간 잔여가 클 때 꺼내는 검증 카드.
     write_narrative_chain: str = "off"
+    # 누적 전문 전달(실험 E, 2026-09-06 설계 — generation/cumulative.py): 작성을 전면
+    # 순차로 돌리고 앞 절 '전문'을 캐시 스택으로 싣는다. 서사 사슬(C)의 요약과 달리
+    # 원문 그대로라 요약 콜이 없고, 값 주입(사실 대장)은 인용 사슬 담당으로 함께 간다.
+    # A팔(값 주입만) 대비 절 간 중복·수치 어긋남 실측 대조용(.env WRITE_CUMULATIVE_CONTEXT).
+    write_cumulative_context: bool = False
+    # 누적 스택 상한(문자) — 거친 상수 상한. 실제 방어는 콜마다 동적 예산
+    # (cumulative.stack_char_budget: 창 − 재시도 출력 − 실제 고정 입력)이고 이 값은
+    # 그 위의 러프 필터다. 옛 16만 자는 창(20만 토큰)을 넘는 장식 캡이었다(2026-09-07
+    # 검토에서 발견 — E1 4.2절이 재시도만 났어도 400).
+    write_cumulative_max_chars: int = 110_000
+    # 작성 모델의 컨텍스트 창(토큰) — 스택 예산 계산의 기준. Opus 5 기준 200k
+    # (E1 실측 최대 콜 186k 통과로 하한 확인). 창이 다른 모델로 바꾸면 함께 조정.
+    write_context_window_tokens: int = 200_000
+    # 순차 승계(실험 S, 2026-09-07 설계): E팔 정독의 분해 실험 — E의 연결 이득(승계
+    # 선언 15회 vs A 3회)이 '전문 노출' 덕인지 '순차 + 승계 지시' 덕인지 가른다.
+    # 켜면 스케줄만 전면 순차가 되고, 각 절에 앞 절 제목 목록 + 승계 선언 지시를
+    # 주입한다(본문 전문 0자 — E의 재서술 역효과 표면을 제거). 값 주입은 그대로.
+    # 비용은 A와 동급, 벽시계만 순차(.env WRITE_SEQUENTIAL_HANDOFF).
+    write_sequential_handoff: bool = False
     # 3층 국소 재작성(조립 시점) - 절 간 중복 문단을 "(X.Y절 참조)" 압축으로 소거.
     # 골든 셋 통과(2026-08-20, v5c-2 실물 5/5 적용·격식 유지·고유 몫 보존·복제
     # 349->320)로 기본 on. 결정적 3중 검증+캡이 안전망, 실패는 전부 원문 유지.
@@ -131,8 +150,41 @@ class Settings(BaseSettings):
     # 봐야 하는 보고서(기술 동향·주요국 정책 비교)가 손해였다(2026-08-11).
     research_user_country: str = ""
     research_min_sources: int = 40
+    # ── 특허 커넥터 ────────────────────────────────────────────────────
+    # 웹검색으로는 특허 '기사'만 걸리고 '데이터'는 안 걸린다(철강 4.3: 코퍼스
+    # 특허 자료 0건). 두 소스는 서로 독립이라 한쪽만 설정해도 그쪽 표는 실린다.
+    patent_connector_enabled: bool = True
+    # Google Patents Public Data를 조회할 GCP 프로젝트. 비면 BigQuery 경로 비활성.
+    patent_bigquery_project: str = ""
+    # 쿼리 1건이 스캔해도 되는 상한(GB). BigQuery는 스캔 컬럼 크기로 과금되고
+    # 무료분이 월 1 TiB다 — dry-run으로 먼저 재서 넘으면 아예 안 돌린다.
+    # 50GB면 무료분의 5%이고, CPC 기반 집계는 보통 이 훨씬 아래다.
+    patent_bigquery_max_scan_gb: float = 50.0
+    # KIPRIS Plus(공공데이터포털) 서비스키. 개발계정은 월 1,000회 무료라
+    # 연도별 건수는 totalCount만 읽어 연도당 1콜로 쓴다(kipris.MAX_CALLS_PER_RUN).
+    kipris_service_key: str = ""
+    # 리허설의 **종류** 판정으로도 자료 게이트를 다시 열지(개수 판정과 같은 예산 안).
+    # 끄면 종류 공백은 경고·게이트 표시로만 남고 흐름을 멈추지 않는다. 켜 두는 이유:
+    # 철강 4.3(특허 통계 0건)이 개수 판정만으로는 통과했다.
+    rehearsal_type_gate_enabled: bool = True
     # '추가 조사' 한 라운드의 신규 출처 목표 — 사람이 누를 때마다 이만큼씩 보충
     research_more_batch: int = 10
+    # 검색·회수에서 통째로 배제할 도메인(쉼표 구분). 어댑터가 검색·회수 양쪽에
+    # 일관 적용한다 — 개인 블로그·커뮤니티·문서 재업로드 사이트는 신뢰도 low로
+    # 라벨만 붙던 것을 애초에 안 걷게 한다(2026-09-06). 위키백과는 정의·용어의
+    # 출발점으로 실효가 있어 뺐다 — 판단은 루브릭에 맡긴다.
+    research_blocked_domains: str = (
+        "namu.wiki,blog.naver.com,cafe.naver.com,kin.naver.com,blog.daum.net,"
+        "tistory.com,brunch.co.kr,blogspot.com,wordpress.com,medium.com,"
+        "slideshare.net,scribd.com,quora.com,reddit.com,pinterest.com"
+    )
+    # 1차 자료 도메인(쉼표 구분). 절이 통계·법령 같은 1차 근거를 못 채웠을 때
+    # 여기로만 한정한 보충 라운드를 돈다 — 평상시 수집은 제한하지 않는다(폭이 죽는다).
+    research_primary_domains: str = (
+        "go.kr,re.kr,ac.kr,or.kr,gov,edu,int,kosis.kr,law.go.kr,index.go.kr,"
+        "oecd.org,iea.org,europa.eu,un.org,worldbank.org,imf.org,wto.org,irena.org,"
+        "iso.org,ieee.org,nature.com,science.org"
+    )
     # 절당 검색 근거 청크 수(리랭크 후 top-k).
     # 16→32(2026-08-08): 단일 호출 시절엔 재료 증량이 역효과였지만(top_k 곡선: 2.2배→
     # 분량 -17%), 파트마다 근거를 배타 배정하는 분할 생성에서는 비로소 소화된다 —
@@ -164,7 +216,7 @@ class Settings(BaseSettings):
     # 섹션 작성 출력 상한(토큰) — 에이전트 volume_target이 있어도 이 값으로 캡.
     # 24000 ≈ 한글 1.5~2만자 헤드룸(분량 레버와 정합 — 근거를 늘려도 캡이 막지 않게).
     # 저비용 테스트 시 .env로 하향(예: 4096)
-    write_max_tokens: int = 24000
+    write_max_tokens: int = 30000
     # Anthropic SDK 요청 타임아웃(초). SDK 내부 재시도는 0으로 고정한다 —
     # 재시도는 어댑터가 소유하며, SDK가 타임아웃된 고비용 서버도구 턴을 조용히
     # 재실행하면 과금만 배가된다(2026-07-21 스모크에서 실측).
@@ -192,6 +244,15 @@ class Settings(BaseSettings):
     saml_idp_sso_url: str = "https://auth.worksmobile.com/saml2/idp/oseop.by-works.net"
     saml_idp_x509cert: str = "MIIC6jCCAdKgAwIBAgIIX0B8jtiXKtYwDQYJKoZIhvcNAQELBQAwNTETMBEGA1UEAwwKTElORSBXT1JLUzERMA8GA1UEBwwIU0VPTkdOQU0xCzAJBgNVBAYTAktSMB4XDTI2MDUzMDEyMzc0N1oXDTMxMDUzMDEyMzc0N1owNTETMBEGA1UEAwwKTElORSBXT1JLUzERMA8GA1UEBwwIU0VPTkdOQU0xCzAJBgNVBAYTAktSMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvnAOMLaXoeEto9PryxQVpqt0FrlWpTbIQDcCenCbI70F2HMkAh5twBCPY6Mv5NLNYFDJF4NselJcMYCFwtF2otUGLINzUXtAVrksRMsvIjHmh7ldQRvyK7k/WJLHdSX3qEyJre6sdvlWWshA+nX51vS2x5XR8r/KXYN6OTKgtTyBYaRvPO58hNUvXC8ZY0sss2zWdiFweuprkxI6wF8TQDSKWf02vi26nRNMsfcigK12QRNcni1sVPUEdiDbxfhBON0GgInXeVU+Oqd6cMC8bjnHaA7o6loVGlk17V+2l2cidZEhI7bkJAoY7yxKjDJERB1fZ45TipTyrtz6rhSbrwIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQBljuK68BXDAg/SrP8cmgK0Rlwh0nYg21M/7pNj5T+bDDuyWZzsw9djWmIlXjzr8kALiz+miUtDRIBNoyANi68Ed1NlIDXa4yP++IoJDdMeAF9YScPsQgEX23+CY1sxHKhoTUuznvFdAqmkSJ/uhJMXkMliZtQdShRQcK3pVoZ9NYTIy2GXIlXN9W17rAd/EfR0DV4AFUYbvanrUPrRLcqn3LEn1414W6AQBk0atCL4Y3ZYZQfyeIwCf2oqBqHmfQxkkSwaGjbP2FuczIGrFvXb7BI311feFQyPN5BASWMtPjiTtL+Kgf8AjTho/Xrw9wRsrX5jD10+EmiFp16eBaED"  # noqa: E501
     react_frontend_url: str = "http://localhost:5173"
+
+    # 요청·문의 접수 창구(구글 시트 "로운 AI 에이전트 수정 사항"). 요청은 이미 이 시트로
+    # 받고 있으므로 앱은 창구를 새로 만들지 않고 가는 길만 놓는다 - 접수처가 둘이면
+    # 어느 쪽도 안 본다. 시트가 옮겨가면 .env(REQUEST_SHEET_URL)로 덮어쓴다.
+    # 비우면 관련 링크·배지가 화면에서 사라진다(설정 안 한 곳으로 안내하지 않는다).
+    request_sheet_url: str = (
+        "https://docs.google.com/spreadsheets/d/"
+        "16KIxZw5I-jKh9tlrXZQOFBOjb9kvHqBOENPS_VaY0b8/edit?gid=0#gid=0"
+    )
 
     # 관리자 — 조직 월 비용 한도(USD). quota_settings(ORG_MONTHLY_COST_LIMIT_USD) 행이
     # 아직 없을 때(마이그레이션 미실행 등)의 폴백 하한값 — 정상 운영 중에는 DB 값을

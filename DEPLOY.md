@@ -180,6 +180,21 @@ docker compose -f docker-compose.prod.yml up -d --build
 # 새 마이그레이션이 있으면 migrate 서비스가 자동 실행됨
 ```
 
+### 배포 후: 릴리스 노트 공지
+
+노트는 **배포 커밋에 같이 들어간다**(`src/changelog/releases/<버전>.json`, 작성 규칙은
+`src/changelog/README.md`). 올라간 뒤 사람들에게 알린다 - 화면을 만들어도 보러 오지 않는다.
+
+```bash
+COMPOSE="docker compose -f docker-compose.prod.yml exec app python"
+$COMPOSE scripts/announce_release.py                      # 미리보기(문구 확인)
+$COMPOSE scripts/announce_release.py --send --to 내이메일   # 나에게만 예행
+$COMPOSE scripts/announce_release.py --send               # 전원 발송
+```
+
+사용자가 겪는 변화가 없는 배포(빌드 수리, 같은 날 되돌린 핫픽스, 내부 정리)는
+노트도 공지도 만들지 않는다.
+
 ## 운영 메모
 
 - **백업**: DB는 `./pgdata` 에 있다. 정기 백업 예시:
