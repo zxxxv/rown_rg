@@ -30,6 +30,9 @@ logger = structlog.get_logger(__name__)
 SectionRetriever = Callable[[SectionPlan], Awaitable[list[RetrievedChunk]]]
 
 DEFAULT_TOP_K = 10
+# 인용 근거 청크 상한(자) — 색인 표 상한(4,000)의 두 배. 이보다 큰 청크는 근거가
+# 아니라 문서 덩어리다(2026-09-08 실측: 65~94k자 표 청크 29개).
+CITABLE_CHUNK_MAX_CHARS = 8_000
 # 리랭커 사용 시 1차 검색 폭 — 넓게 가져와 cross-encoder가 top_k로 추리게 한다.
 DEFAULT_FETCH_K = 30
 
@@ -504,6 +507,18 @@ async def retrieve_for_section(
     else:
         hits = hits[:top_k]
     chunks = [hit_to_chunk(h) for h in hits]
+    # 근거 풀 크기 방어 — 이미 색인된 코퍼스에 표 상한 이전의 초대형 청크가 남아 있다
+    # (2026-09-08 E4 3.2: 59k자 표 청크 하나가 절 컨텍스트 절반을 먹어 창 조기 접힘).
+    # 인용 근거로도 부적합(통째 표·목차)하니 풀에서 뺀다. 색인 쪽 상한과 이중 방어.
+    oversized = [c for c in chunks if len(c.content or "") > CITABLE_CHUNK_MAX_CHARS]
+    if oversized:
+        logger.warning(
+            "retrieval.oversized_chunks_dropped",
+            section=section.prompt_label(),
+            n=len(oversized),
+            max_chars=max(len(c.content or "") for c in oversized),
+        )
+        chunks = [c for c in chunks if len(c.content or "") <= CITABLE_CHUNK_MAX_CHARS]
     if summary_fetcher is not None:
         try:
             chunks.extend(await summary_fetcher(anchored))
