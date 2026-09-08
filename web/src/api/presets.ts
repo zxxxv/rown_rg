@@ -34,6 +34,9 @@ export const PresetSectionDetailSchema = z.object({
   key_points: z.array(z.string()).default([]),
   agents: z.array(z.string()).default([]),
   builds_on: z.array(z.string()).default([]),
+  // 특허 검색어 - 내 프리셋에 저장한 값이 다음 프로젝트로 살아 넘어와야 한다(2026-09-08).
+  patent_keyword: z.string().catch(""),
+  patent_keyword_en: z.string().catch(""),
 });
 export type PresetSectionDetail = z.infer<typeof PresetSectionDetailSchema>;
 

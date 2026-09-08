@@ -130,9 +130,11 @@ export async function rewriteSection(
   sectionId: string,
   instruction: string,
 ): Promise<SectionContentResponse> {
+  // 검색+파트 5개 작성에 4~5분이 걸린다 - 기본 30초로는 서버가 끝내기 전에 끊긴다.
+  // 검토 화면은 이제 rewrite-batch 작업으로 걸지만, 이 호출을 쓰는 곳이 남아 있어 상한만 올린다.
   const data = await apiClient.post<unknown>(
     `projects/${projectId}/sections/${sectionId}/rewrite`,
-    { json: { instruction } },
+    { json: { instruction }, timeout: 600_000 },
   );
   return SectionContentResponseSchema.parse(data);
 }

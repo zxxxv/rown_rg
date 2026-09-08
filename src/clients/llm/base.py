@@ -80,6 +80,10 @@ class CompletionResponse(BaseModel):
     stop_reason: str
     # web_search 사용 시 어댑터가 provider 응답을 정규화해 채운다.
     web_sources: list[WebSource] = []
+    # 모델이 **실제로 던진** 검색 질의(발화 순서). 결과(web_sources)만 보면 "무엇을
+    # 검색했는지"는 영영 알 수 없다 — 필수 검색어가 발화됐는지 확인할 수 있는 유일한
+    # 계측점이다(철강 사고: 특허 질의 미발화를 사후 추론으로만 알아냄, 2026-09-06).
+    web_queries: list[str] = []
 
 
 # 정상 완결로 인정하는 stop_reason — provider별 표기를 한곳에 모은다.

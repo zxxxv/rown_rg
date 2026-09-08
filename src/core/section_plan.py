@@ -39,6 +39,14 @@ from src.core.types import SectionPlan
 SECTION_PLAN_KEY = "_section_plan"
 
 
+def _optional_int(value: Any) -> int | None:
+    """숫자면 int, 아니면 None — 깨진 값이 절 하나를 통째로 못 쓰게 만들지 않는다."""
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def dump_section_plan(plan: Sequence[SectionPlan]) -> list[dict[str, Any]]:
     """SectionPlan 목록 → JSON 직렬화 가능한 dict 목록."""
     return [
@@ -53,6 +61,14 @@ def dump_section_plan(plan: Sequence[SectionPlan]) -> list[dict[str, Any]]:
             "analysts": list(s.analysts),
             "search_queries": list(s.search_queries),
             "builds_on": list(s.builds_on),
+            "patent_keyword": s.patent_keyword,
+            "patent_keyword_en": s.patent_keyword_en,
+            # min/max_chars가 여기 없어 절별 분량 상한이 왕복에서 소실됐다
+            # (2026-09-06 발견). 필드를 하나씩 열거하는 구조라 모델에 필드를 더해도
+            # 조용히 버려진다 — 새 필드를 추가하면 여기와 load_section_plan 양쪽을
+            # 반드시 같이 고칠 것.
+            "min_chars": s.min_chars,
+            "max_chars": s.max_chars,
         }
         for s in plan
     ]
@@ -81,6 +97,10 @@ def load_section_plan(items: Any) -> list[SectionPlan]:
                     analysts=[str(a) for a in (item.get("analysts") or [])],
                     search_queries=[str(q) for q in (item.get("search_queries") or [])],
                     builds_on=[str(b) for b in (item.get("builds_on") or [])],
+                    patent_keyword=str(item.get("patent_keyword") or ""),
+                    patent_keyword_en=str(item.get("patent_keyword_en") or ""),
+                    min_chars=_optional_int(item.get("min_chars")),
+                    max_chars=_optional_int(item.get("max_chars")),
                 )
             )
         except (KeyError, TypeError, ValueError):

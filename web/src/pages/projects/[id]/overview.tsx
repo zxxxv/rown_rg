@@ -162,6 +162,9 @@ export default function OverviewPage() {
               } catch (err) {
                 const msg = err instanceof ApiError ? err.message : "저장에 실패했습니다.";
                 toast.error("저장 실패", { description: msg });
+                // 폼이 알아야 '저장하지 않은 변경' 표시를 유지한다 - 삼키면 실패한 수정이
+                // 저장된 것처럼 보인다.
+                throw err;
               }
             }}
           />
@@ -201,6 +204,10 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
   const [confirmDelete, setConfirmDelete] = useState(false);
   // 아코디언을 제어형으로 - 상태 패널의 "목차 편집"이 여기를 펴야 한다.
   const [openPanel, setOpenPanel] = useState<string | undefined>(undefined);
+  // 목차 편집에 저장하지 않은 변경이 있는가 - 아코디언은 접을 때 내용을 통째로 버려서
+  // 그냥 두면 고친 목차가 소리 없이 사라진다(2026-09-08). 접기 전에 물어본다.
+  const [configDirty, setConfigDirty] = useState(false);
+  const [pendingPanel, setPendingPanel] = useState<string | null>(null);
   // 삭제는 항상 노출 - 백엔드가 '실행 중인 순간'만 막는다(게이트 대기·실패 잔류 정리 가능).
   const canDelete = true;
   const onDelete = async () => {
@@ -366,7 +373,18 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
               (설계 검토 화면 / 목차 편집) 더 헷갈렸다 - 이제 상태 패널의 '설계' 줄이
               그 둘을 나란히 갖는다. 진입점은 한 곳에 모은다. */}
 
-          <Accordion type="single" collapsible value={openPanel} onValueChange={setOpenPanel}>
+          <Accordion
+            type="single"
+            collapsible
+            value={openPanel}
+            onValueChange={(next) => {
+              if (openPanel === "config" && next !== "config" && configDirty) {
+                setPendingPanel(next ?? "");
+                return;
+              }
+              setOpenPanel(next);
+            }}
+          >
             <AccordionItem
               value="config"
               id="project-config"
@@ -392,6 +410,7 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
                   defaultValues={editDefaults}
                   submitting={isUpdating}
                   onSubmit={onSaveConfig}
+                  onDirtyChange={setConfigDirty}
                 />
               </AccordionContent>
             </AccordionItem>
@@ -463,6 +482,31 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
           )}
         </aside>
       </div>
+
+      {/* 목차 편집을 접으려는데 저장하지 않은 변경이 있을 때 */}
+      <Dialog open={pendingPanel !== null} onOpenChange={(open) => !open && setPendingPanel(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>저장하지 않은 변경이 있습니다</DialogTitle>
+            <DialogDescription>
+              목차 편집을 닫으면 고친 내용이 사라집니다. 남아서 '저장'을 누르면 반영됩니다.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setConfigDirty(false);
+                setOpenPanel(pendingPanel || undefined);
+                setPendingPanel(null);
+              }}
+            >
+              버리고 닫기
+            </Button>
+            <Button onClick={() => setPendingPanel(null)}>남아서 저장하기</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <DialogContent>

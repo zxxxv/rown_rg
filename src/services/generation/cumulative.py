@@ -16,6 +16,7 @@ cache_boundaries) 절 간에는 직전 절 몫만 증분으로 쓰고, 파트 �
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from src.clients.llm.base import Message
@@ -69,10 +70,57 @@ CUMULATIVE_INTRO = (
     "2) 수치 정합 — 앞 절이 쓴 지표를 다시 쓸 때는 같은 값을 써라. 근거 자료와 값이"
     " 다르면 앞 절의 값을 기준으로 삼고 차이를 명시하라.\n"
     "3) 서술 연결 — 앞 절의 결론 위에서 논지를 이어가라(재요약 말고 승계).\n"
-    "주의: 앞 절 본문 속 (출처 n)·[n] 번호는 그 절의 번호 체계라 이 절에서는 무효다."
-    " 이 절의 인용은 이 절의 근거 자료 목록 번호만 써라 — 앞 절의 출처 번호를 옮겨"
-    " 적으면 잘못된 출처가 된다."
+    "주의: 앞 절 본문의 출처 표기는 (자료 Gn) 꼴의 보고서 전역 자료 번호로 바꿔 실었다."
+    " 앞 절 내용을 다시 쓸 때는 그 (자료 Gn) 표기를 그대로 옮겨 적어라 — 이 절의 근거"
+    " 목록 번호로 바꿔 달지 마라. 이 절 자신의 근거 자료를 인용할 때만 (출처 n)을 쓴다."
 )
+
+_LOCAL_MARK_RE = re.compile(r"\(출처\s*([0-9,\s]+)\)|\[(\d+)\]")
+GLOBAL_TAG_RE = re.compile(r"\(자료\s*G(\d+)(?:\s*,\s*G(\d+))*\)")
+
+
+def inherit_markers(text: str, pool_chunk_ids: list[str], chunk_to_global: dict) -> str:
+    """스택에 싣는 앞 절 본문의 로컬 마커 → 전역 자료 태그(마커 상속, 2026-09-08).
+
+    설계서(9/1 품질 원천차단) 계약: 앞 절을 넘길 때 문장↔원 청크 매핑을 동봉해 받아
+    쓴 문장이 원 마커를 물려받는다. E4 실측: 이 동봉 없이 "번호 무효" 선언만 하자
+    작성기가 3.3의 로컬 "(출처 4)"를 4.1로 그대로 옮겨 7줄이 통째 오귀속됐다(4.1의
+    4번은 다른 자료). 로컬 n = 근거팩 n번째 → 자료 전역 번호 g로 바꿔 "(자료 Gg)"로
+    실으면 베껴도 정답이고, 조립이 태그를 (출처 g)로 되돌린다. 매핑 없는 번호는 뗀다.
+    """
+    from uuid import UUID as _UUID
+
+    def _global(n: int) -> int | None:
+        if 1 <= n <= len(pool_chunk_ids):
+            try:
+                return chunk_to_global.get(_UUID(pool_chunk_ids[n - 1]))
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    def _sub(m: re.Match) -> str:
+        nums = [int(x) for x in re.findall(r"\d+", m.group(1) or m.group(2))]
+        gs = list(dict.fromkeys(g for g in (_global(n) for n in nums) if g is not None))
+        return "(자료 " + ", ".join(f"G{g}" for g in gs) + ")" if gs else ""
+
+    return _LOCAL_MARK_RE.sub(_sub, text)
+
+
+def tag_global_markers(text: str) -> str:
+    """이미 **전역 번호**인 본문의 마커를 변환 없이 자료 태그로 씌운다(재작성 스택용).
+
+    작성 루프의 스택은 "이번 실행에서 쓴 절"을 전제하므로 inherit_markers가 로컬 n을
+    근거팩 n번째로 읽는다. 그런데 절 재작성은 **조립을 지난 본문**을 앞 절로 싣는다 —
+    그 번호는 이미 출처장 전역 번호라, 로컬로 읽으면 풀 안이면 다른 자료로 바뀌고 풀
+    밖이면 마커가 통째로 지워진다(2026-09-08 일원화 점검에서 발견). 전역은 그대로
+    태그만 씌우면 되고, 조립의 _tags_to_markers가 (출처 g)로 되돌린다.
+    """
+
+    def _sub(m: re.Match) -> str:
+        nums = list(dict.fromkeys(int(x) for x in re.findall(r"\d+", m.group(1) or m.group(2))))
+        return "(자료 " + ", ".join(f"G{n}" for n in nums) + ")" if nums else ""
+
+    return _LOCAL_MARK_RE.sub(_sub, text)
 
 
 def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:
@@ -105,6 +153,75 @@ def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:
         ' 말고 필요하면 "(n.m절 참조)" 한 문장으로 접속하라.\n'
         "말미에는 이 절이 확정해 뒤 절에 넘기는 결론을 명시적으로 정리하라."
     )
+
+
+def far_digest(prior_titles: Sequence[tuple[str, str, str]]) -> str:
+    """하이브리드 창의 먼 절 요지 블록 — 전문 대신 제목·다룬 것 한 줄(E3, 2026-09-07).
+
+    순수 탈락(E2)의 비용이 실증됐다: 4.2가 탈락한 1.1·1.2를 못 본 채 같은 근거를
+    다시 쓰며 출처가 뒤바뀌었다(정독 critical). 전문이 예산에 안 들어가는 절도
+    "무엇을 다뤘고 무엇을 확정했나"는 알려야 중복 회피·참조 접속이 성립한다.
+    내용은 S노트와 같은 결정적 재료(제목 + 브리프 owns/establishes)만 — LLM 요약 금지.
+    """
+    if not prior_titles:
+        return ""
+    lines = []
+    for label, title, digest in prior_titles:
+        line = f"- {label} {title}"
+        if digest:
+            line += f" — {digest}"
+        lines.append(line)
+    return (
+        "다음 앞 절들은 분량 관계로 전문 대신 요지만 싣는다 — 이 절들이 이미 다룬"
+        ' 토픽을 다시 서술하지 말고, 필요하면 "(해당 절 참조)"로 접속하라:\n' + "\n".join(lines)
+    )
+
+
+# 부정 목록 회피 판단이 본문에 노출된 교정 메모(E2 정독 실측 6건, 단일 최대 감점원).
+# 자기회귀 생성은 이미 쓴 토큰을 지울 수 없어 중간 교정이 주석으로 남는다 —
+# "(출처 7 미해당 — 출처 9 기준 서술은 아래 항목 참조)" 류. 출처 언급 + 회피 어휘가
+# 같은 괄호에 있어야만 잡는다(정밀 우선 — 남는 건 세정 검출층이 표시한다).
+_AVOIDANCE_MEMO_RE = re.compile(
+    r"\([^()]{0,120}?출처[^()]{0,120}?(?:미해당|미포함|해당하지\s*않|아님)[^()]{0,160}?\)"
+)
+
+
+# 부정 목록 회피 '행동'의 비문(E3 정독 7곳): 소개 표기를 다시 소개하지 않으려다
+# "이외에도 또한 보에스타핀" 같은 이중 접속을 얹고, 표 셀 선두에까지 "이외에도"를
+# 넣었다. 회피 메모(E2)를 막자 형태만 바꿔 이동한 병리 — 근본은 목록 지시를 좁히는
+# 것이고(괄호 병기 재소개만 금지), 이 후처리는 잔존분 안전망이다.
+_CONJ = r"(?:이외에도|그 외에도|또한|아울러)"
+_DOUBLE_CONJ_RE = re.compile(_CONJ + r"\s+" + _CONJ + r"\s+")
+_CELL_LEAD_CONJ_RE = re.compile(r"\|\s*(?:이외에도|그 외에도|또한|아울러)\s+")
+
+
+def tidy_conjunctions(text: str) -> tuple[str, int]:
+    """이중 접속·표 셀 선두 접속사를 걷어낸다 → (본문, 교정 수)."""
+    out, n1 = _DOUBLE_CONJ_RE.subn("또한 ", text)
+    out, n2 = _CELL_LEAD_CONJ_RE.subn("| ", out)
+    return out, n1 + n2
+
+
+FOLDED_SOURCE_RULE = (
+    "요지만 받은 앞 절({labels})의 내용을 다시 서술할 때는 출처 번호를 새로 달지 말고"
+    ' "(해당 절 참조)"로만 표기하라 — 그 절의 원 자료가 이 절의 근거 목록에 없을 수'
+    " 있어, 번호를 붙이면 엉뚱한 자료에 귀속된다."
+)
+
+
+def strip_avoidance_memos(text: str) -> tuple[str, list[str]]:
+    """교정 메모 괄호를 걷어낸다 → (본문, 지운 실물 목록).
+
+    주장·근거가 아닌 모델의 메타 발화라 괄호째 제거해도 문장은 원래 의도로 남는다.
+    지운 실물은 호출자가 meta로 노출한다(조용한 삭제 금지 계약 — citation_repair의
+    repair_log와 같은 원칙).
+    """
+    removed = _AVOIDANCE_MEMO_RE.findall(text)
+    if not removed:
+        return text, []
+    out = _AVOIDANCE_MEMO_RE.sub("", text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out, removed
 
 
 def prior_stack(

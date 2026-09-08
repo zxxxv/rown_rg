@@ -49,7 +49,6 @@ export function VersionHistoryCard({
   // 프롭을 깊게 넘기는 대신 같은 페이지의 URL로 잇는다(compare와 같은 방식).
   const [params, setParams] = useSearchParams();
   const [open, setOpen] = useState(alwaysOpen || params.get("versions") === "1");
-  const [showMinor, setShowMinor] = useState(false);
   const [saving, setSaving] = useState(false);
   // 버전끼리 비교하려고 먼저 고른 한쪽. 서버는 처음부터 두 버전 비교를 지원했는데
   // 화면이 '현재와 비교'에만 묶여 있어 v3↔v5를 볼 길이 없었다(2026-08-27).
@@ -66,18 +65,10 @@ export function VersionHistoryCard({
     setParams(next, { replace: true });
   }, [params, setParams]);
   const { download, pending } = useDownload();
+  // 모든 버전을 처음부터 보인다. 절 단위 편집을 체크박스 뒤에 접어 두자 "두 번 돌렸는데
+  // 기록이 하나뿐"으로 읽혔다(2026-09-07 실사용). 이정표와 잔편집은 들여쓰기·색으로
+  // 갈라 보이므로 숨기지 않아도 목록이 읽힌다.
   const versions = useMemo(() => query.data ?? [], [query.data]);
-  const nMinor = useMemo(
-    () => versions.filter((v) => !isMilestoneReason(v.reason)).length,
-    [versions],
-  );
-  // 이정표가 하나도 없는 구간(작성 중 편집만 쌓인 경우)에서 접으면 빈 목록이 된다.
-  // 그럴 땐 토글과 무관하게 전부 보여준다 - 빈 화면보다 시끄러운 편이 낫다.
-  const showAll = showMinor || nMinor === versions.length;
-  const visible = useMemo(
-    () => (showAll ? versions : versions.filter((v) => isMilestoneReason(v.reason))),
-    [versions, showAll],
-  );
   if (versions.length === 0) return null;
 
   return (
@@ -129,8 +120,8 @@ export function VersionHistoryCard({
             없습니다.
           </p>
           <p className="mt-2 text-fg-tertiary">
-            목록은 기본으로 문서 전체가 달라진 지점만 보여줍니다. 절 하나를 고칠 때마다 쌓이는
-            기록은 아래 토글로 펼칩니다.
+            목록은 모든 버전을 보여줍니다. 절 하나를 고칠 때마다 쌓이는 기록은 들여쓰기로
+            구분합니다.
           </p>
           <p className="mt-2 text-fg-tertiary">
             {/* 한 벌이 보고서 전체라 잦은 수정을 다 쌓으면 프로젝트 하나가 수십 MB가 된다.
@@ -168,20 +159,8 @@ export function VersionHistoryCard({
               </button>
             </div>
           ) : null}
-          {nMinor > 0 && nMinor < versions.length ? (
-            <label className="flex cursor-pointer items-center gap-1.5 border-t border-border px-3 py-1.5 text-xs text-fg-secondary">
-              <input
-                type="checkbox"
-                checked={showMinor}
-                onChange={(e) => setShowMinor(e.target.checked)}
-                className="h-3.5 w-3.5 accent-accent"
-              />
-              절 단위 편집까지 보기 ({nMinor}개) - 절을 고칠 때마다 자동으로 남는 되돌리기용
-              기록입니다
-            </label>
-          ) : null}
           <ul className="flex flex-col border-t border-border">
-            {visible.map((v) => {
+            {versions.map((v) => {
               const minor = !isMilestoneReason(v.reason);
               return (
                 <li

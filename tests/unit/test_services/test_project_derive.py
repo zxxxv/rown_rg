@@ -62,6 +62,22 @@ class TestDeriveStage:
         f = _facts(n_sources=3, n_chunks=90, n_sections=20, n_written=0)
         assert derive_stage(p, f, running=False) is ProjectStage.WRITING
 
+    def test_partially_written_is_still_writing(self):
+        """절반만 쓰인 런은 검토 차례가 아니다 - 재개가 작성을 건너뛰면 조립에서 즉사한다.
+
+        E5 실사고(2026-09-08): 크레딧 소진으로 4/10만 쓰인 상태가 REVIEWING으로 동기화돼
+        게이트 재개가 조립로 직행, '미작성 6개'로 두 번 죽었다."""
+        p = _project(ProjectStage.REVIEWING.value)
+        # 실패 절은 빈 행으로 남는다 - 행 수 10, 본문 4
+        f = _facts(n_sources=3, n_chunks=90, n_sections=10, n_written=4)
+        assert derive_stage(p, f, running=False) is ProjectStage.WRITING
+        # 죽은 런은 빈 행조차 없다 - 목차 정본(10절)이 기대치를 준다
+        f = _facts(n_sources=3, n_chunks=90, n_sections=4, n_written=4, n_planned=10)
+        assert derive_stage(p, f, running=False) is ProjectStage.WRITING
+        # 다 쓰였으면 검토
+        f = _facts(n_sources=3, n_chunks=90, n_sections=10, n_written=10, n_planned=10)
+        assert derive_stage(p, f, running=False) is ProjectStage.REVIEWING
+
     def test_finalized_is_completed_even_while_idle(self):
         p = _project(ProjectStage.REVIEWING.value, completed_at=datetime.now(UTC))
         f = _facts(n_sources=3, n_chunks=90, n_sections=20, n_written=20, finalized=True)

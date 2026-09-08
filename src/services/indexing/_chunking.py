@@ -110,6 +110,40 @@ def _build_header_path(metadata: dict[str, str]) -> list[str]:
     return [metadata[k] for k in ("h1", "h2", "h3") if k in metadata]
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|[\s\-:|]+\|\s*$")
+
+
+def _split_table_rows(table: str, cap: int) -> list[str]:
+    """표 블록을 행 단위로 cap 이하 조각으로 나눈다 — 머리행(+구분행)을 조각마다 반복.
+
+    cap 이하면 그대로 한 조각. 행 하나가 cap을 넘는 기형(셀에 통째 문단)은 그 행만
+    단독 조각으로 둔다(자르면 표가 깨진다 — 검색 캡이 뒤에서 거른다).
+    """
+    if len(table) <= cap:
+        return [table]
+    lines = table.split("\n")
+    head_n = 1
+    if len(lines) > 1 and _TABLE_SEP_RE.match(lines[1]):
+        head_n = 2
+    header = lines[:head_n]
+    body = lines[head_n:]
+    if not body:
+        return [table]
+    head_len = sum(len(h) + 1 for h in header)
+    pieces: list[str] = []
+    cur: list[str] = []
+    cur_len = head_len
+    for row in body:
+        if cur and cur_len + len(row) + 1 > cap:
+            pieces.append("\n".join(header + cur))
+            cur, cur_len = [], head_len
+        cur.append(row)
+        cur_len += len(row) + 1
+    if cur:
+        pieces.append("\n".join(header + cur))
+    return pieces
+
+
 def _extract_tables(text: str) -> tuple[str, list[str]]:
     """Replace each table block with a numbered placeholder."""
     tables: list[str] = []
@@ -161,6 +195,9 @@ class ChunkingService:
     TARGET_CHUNK_SIZE_RANGE: ClassVar[tuple[int, int]] = (300, 800)
     MIN_CHUNK_SIZE: ClassVar[int] = 100
     MAX_CHUNK_SIZE: ClassVar[int] = 1500
+    # 표 청크 상한(자). 본문 상한(1500)보다 넉넉히 — 표는 행이 잘리면 값이 깨지므로
+    # 여유를 두되, 창을 삼키는 크기(수만 자)는 막는다(2026-09-08).
+    TABLE_CHUNK_CAP: ClassVar[int] = 4000
     # SemanticChunker(buffer_size=1) 기본값 — combine_sentences가 prev+" "+cur+" "+next 형식
     # 으로 만드는 cache key를 정확히 복제해야 prewarm 히트가 보장된다.
     _SEMANTIC_BUFFER_SIZE: ClassVar[int] = 1
@@ -256,15 +293,20 @@ class ChunkingService:
             for segment, is_placeholder in _split_by_placeholder(doc.page_content):
                 if is_placeholder:
                     idx = int(_PLACEHOLDER_RE.match(segment).group(1))  # type: ignore[union-attr]
-                    raw_chunks.append(
-                        self._make_chunk(
-                            content=tables[idx],
-                            chunk_type="table",
-                            header_path=header_path,
-                            source_id=source_id,
-                            chunk_index=len(raw_chunks),
+                    # 표는 자르지 않는 게 원칙이지만 상한은 있어야 한다 — 표 청크가 크기
+                    # 계약(MAX_CHUNK_SIZE)을 우회해 65~94k자짜리가 근거 풀에 실렸고,
+                    # 절 하나의 컨텍스트 절반을 먹어 창을 조기 접었다(2026-09-08 E4 3.2
+                    # 실측: 그림 목차 표 59k자). 행 단위로 쪼개고 머리행을 반복한다.
+                    for piece in _split_table_rows(tables[idx], self.TABLE_CHUNK_CAP):
+                        raw_chunks.append(
+                            self._make_chunk(
+                                content=piece,
+                                chunk_type="table",
+                                header_path=header_path,
+                                source_id=source_id,
+                                chunk_index=len(raw_chunks),
+                            )
                         )
-                    )
                     continue
 
                 stripped = segment.strip()

@@ -218,6 +218,8 @@ export const BriefSectionSchema = z.object({
   key_points: z.array(z.string()).default([]),
   analysts: z.array(z.string()).default([]),
   builds_on: z.array(z.string()).default([]),
+  patent_keyword: z.string().catch(""),
+  patent_keyword_en: z.string().catch(""),
   search_query: z.string().default(""),
   volume: BriefVolumeSchema.nullish(),
 });
@@ -307,6 +309,30 @@ export const BriefChapterSchema = z.object({
 });
 export type BriefChapter = z.infer<typeof BriefChapterSchema>;
 
+/** 특허 집계 계획 - 수집 **전에** 절별로 무엇을 검색할지 예고한다.
+ *
+ *  검색어의 정본은 목차(OutlineSection.patent_keyword)다. 이 카드는 읽기 전용으로
+ *  보여 주기만 한다 - 같은 값을 두 화면에서 고치게 하면 정본이 둘이 되어 어긋난다.
+ *  고칠 일이 있으면 목차를 고치고 "계획 다시 계산"을 누른다. */
+export const PatentPlanSectionSchema = z.object({
+  label: z.string(),
+  /** 이 절에서 실제로 던질 국내 KIPRIS 검색어 */
+  keyword: z.string().default(""),
+  /** 해외 검색어(영문). 비면 수집이 국문에서 번역해 쓴다. */
+  keyword_en: z.string().default(""),
+  /** true=목차에서 사람이 적음, false=절 제목에서 자동 추출 */
+  from_user: z.boolean().default(false),
+});
+
+export const PatentPlanSchema = z.object({
+  sections: z.array(PatentPlanSectionSchema).default([]),
+  year_from: z.number().int().default(0),
+  year_to: z.number().int().default(0),
+  databases: z.array(z.string()).default([]),
+  note: z.string().default(""),
+});
+export type PatentPlan = z.infer<typeof PatentPlanSchema>;
+
 export const DesignBriefPayloadSchema = z.object({
   message: z.string().default(""),
   topic: z.string().default(""),
@@ -315,6 +341,8 @@ export const DesignBriefPayloadSchema = z.object({
   chapters: z.array(BriefChapterSchema).default([]),
   sections: z.array(BriefSectionSchema).default([]),
   duplicate_queries: z.array(DuplicateQueryGroupSchema).default([]),
+  /** 특허 집계 검색식 - 필요 절이 있을 때만 실린다. */
+  patent_plan: PatentPlanSchema.nullish(),
   // 리허설 실측 근거팩 겹침 - 질의가 달라도 같은 자료를 받는 절 쌍(재탕의 전조).
   // 첫 게이트(색인 전)엔 빈 값, 재개방 게이트부터 실린다.
   pack_overlaps: z
@@ -350,6 +378,8 @@ export interface DecideDesignBriefInput {
   action?: "approve" | "replan";
   /** 사람이 게이트에서 고친 절별 계획 - 서버가 AI 원안 대신 이것을 작성 계약으로 커밋한다. */
   aiPlan?: { sections: AiPlan["sections"] };
+  /** 사람이 고친 특허 검색식 - 서버가 config._patent_query로 커밋하고 수집이 그대로 쓴다. */
+  patentPlan?: Pick<PatentPlan, "year_from" | "year_to">;
 }
 
 export async function decideDesignBrief(input: DecideDesignBriefInput): Promise<RunResumeResponse> {
@@ -357,6 +387,7 @@ export async function decideDesignBrief(input: DecideDesignBriefInput): Promise<
     action: input.action ?? "approve",
     ...(input.outline ? { outline: input.outline } : {}),
     ...(input.aiPlan ? { ai_plan: input.aiPlan } : {}),
+    ...(input.patentPlan ? { patent_plan: input.patentPlan } : {}),
   });
 }
 

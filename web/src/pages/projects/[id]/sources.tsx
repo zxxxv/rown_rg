@@ -31,6 +31,10 @@ import { formatSize } from "@/lib/format";
 import { POLL_LIST_MS, POLL_PAGE_MS } from "@/lib/intervals";
 import { cn } from "@/lib/utils";
 
+/** 수집 본문 자료인가 - 특허 집계는 파일이 아니라 본문이라 웹 자료와 같은 자리에 선다.
+ *  파일 표로 보내면 크기·다운로드가 비어 보이고, 나란히 놓여야 취사선택이 성립한다. */
+const isCollected = (kind: string) => kind === "web_search" || kind === "patent";
+
 export default function SourcesPage() {
   const { id: projectId = "" } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -116,8 +120,8 @@ export default function SourcesPage() {
   const items = sourcesQuery.data?.items ?? [];
   // 파일 자료(업로드·라이브러리)는 카드 목록이 아니라 업로드 공간 아래 나열
   // (2026-08-08 사용자 결정) - 카드 목록은 웹 수집 자료 전용이 된다.
-  const fileItems = useMemo(() => items.filter((s) => s.source_kind !== "web_search"), [items]);
-  const webItems = useMemo(() => items.filter((s) => s.source_kind === "web_search"), [items]);
+  const fileItems = useMemo(() => items.filter((s) => !isCollected(s.source_kind)), [items]);
+  const webItems = useMemo(() => items.filter((s) => isCollected(s.source_kind)), [items]);
 
   // 백그라운드 수집 종료 판정: 배치 목표(+10건) 도달 시 즉시, 아니면 4분 타임아웃.
   // (수집 완료를 직접 알리는 신호가 이 페이지엔 없어 보수적으로 마감한다)
@@ -140,19 +144,23 @@ export default function SourcesPage() {
     // 출처 경로별 건수 - 웹 수집이 몇 건이고 내가 올린 게 몇 건인지 한눈에 본다.
     // 총계만 있으면 "추가 검색이 실제로 자료를 늘렸나"를 화면에서 알 수 없었다.
     let web = 0;
+    let patent = 0;
     let files = 0;
     // 본문(조각)이 없는 파일 자료 - 올라갔는데 못 읽은 것. 총계에는 잡히지만 근거로는 못 쓴다.
     let emptyFiles = 0;
     for (const s of items) {
       if (s.is_included === false) excluded++;
       else included++;
+      // 특허 집계를 else로 흘리면 '업로드'로 세어지고, 색인 전에는 조각이 0이라
+      // '본문 없음'(파일이 안 읽힌 상태)으로까지 잘못 표시된다(2026-09-07 실측).
       if (s.source_kind === "web_search") web++;
+      else if (s.source_kind === "patent") patent++;
       else {
         files++;
         if (!s.indexing && !s.index_deferred && s.n_chunks === 0) emptyFiles++;
       }
     }
-    return { included, excluded, web, files, emptyFiles };
+    return { included, excluded, web, patent, files, emptyFiles };
   }, [items]);
 
   // 업로드는 두 단계다: ①전송(브라우저→서버, 진행률 실측) ②색인(서버, 파싱·임베딩).
@@ -297,6 +305,11 @@ export default function SourcesPage() {
               <Badge variant="outline" className="px-2.5 py-1 font-mono text-sm">
                 웹 {counts.web}
               </Badge>
+              {counts.patent > 0 ? (
+                <Badge variant="outline" className="px-2.5 py-1 font-mono text-sm">
+                  특허 {counts.patent}
+                </Badge>
+              ) : null}
               <Badge variant="outline" className="px-2.5 py-1 font-mono text-sm">
                 업로드 {counts.files}
               </Badge>

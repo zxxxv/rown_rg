@@ -10,6 +10,7 @@ LLM이라야 보이는 축이다. 반대로 "이 문장이 인용한 근거에 �
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 from uuid import UUID
@@ -48,6 +49,7 @@ from src.services.qa.gate import (
     normalize_haystack,
     normalize_number,
     number_in_text,
+    numeric_mentions,
     short_mantissa_bare_patterns,
     short_mantissas,
     truncated_lines,
@@ -551,6 +553,112 @@ def _table_findings(
 # 자연스러워(같은 정책을 여러 각도로 다룬다) 건수로 가른다.
 _DUP_MIN = 3
 _DUP_CRITICAL = 8
+
+
+_INJECT_MIN_METRIC_CHARS = 5
+# 표에서 적립된 엔트리의 열 이름이 이름·구분 열이면 값은 문자열 셀에서 긁힌 숫자다
+# ("단위과제 후보명" 열의 "연산 30만톤급 …"에서 30) — 지표가 아니므로 대조하지 않는다.
+_NAME_COLUMN_RE = re.compile(r"(명|구분|품목|이름|항목|내용|범주)$")
+
+
+def _mentions_with_unit(line: str, unit: str) -> list[str]:
+    """줄의 수치 언급 중 주입 엔트리와 같은 단위가 바로 뒤에 붙은 것만.
+
+    지표명은 같아도 다른 속성을 세는 수치는 위반이 아니다 — E5 실측: "고합금 STS 대형
+    단조소재" 주입값 250(mm)을 '수요 제안 13건'과, "전기용융로" 30(%)을 '후보 10건'과
+    맞세워 critical 2건이 떴다. 단위가 없는 엔트리는 종전대로 전부 본다.
+    """
+    if not unit:
+        return [t for t in numeric_mentions(line) if t]
+    out: list[str] = []
+    for t in numeric_mentions(line):
+        if not t:
+            continue
+        for m in re.finditer(re.escape(t), line):
+            tail = line[m.end() : m.end() + len(unit) + 2].lstrip()
+            if tail.startswith(unit):
+                out.append(t)
+                break
+    return out
+
+
+def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list[dict[str, Any]]:
+    """앞 절에서 주입된 확정값(사실 대장)과 본문 값의 결정적 대조 → critical 행.
+
+    판정: 주입 엔트리의 지표명(5자 이상)이 본문 줄에 그대로 등장하는데 그 줄들 어디에도
+    주입값이 없고 **같은 단위의** 다른 수치가 있으면 위반. 지표명이 본문에 없으면 판정하지
+    않는다(재서술은 사용자 기준상 허용 — 여기서 잡는 건 '같은 지표에 다른 값'뿐).
+    """
+    from src.core.section_plan import SECTION_PLAN_KEY, load_section_plan
+    from src.services.ledger import select_for_refs
+
+    try:
+        plan = load_section_plan((config or {}).get(SECTION_PLAN_KEY))
+    except Exception:
+        return []
+    builds_on_by_label = {f"{p.chapter_number}.{p.section_number}": list(p.builds_on) for p in plan}
+    ledger_by_label: dict[str, list[dict]] = {}
+    for row in rows:
+        for e in (row.meta or {}).get("ledger_entries") or []:
+            ref = e.get("section_ref")
+            if ref:
+                ledger_by_label.setdefault(str(ref), []).append(e)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        label = f"{row.chapter_number}.{row.section_number}"
+        refs = builds_on_by_label.get(label) or []
+        if not refs:
+            continue
+        entries, _ = select_for_refs(refs, ledger_by_label)
+        lines = [ln for ln in (row.content or "").split("\n") if ln.strip()]
+        # 같은 (지표명, 열)에 값이 여럿이면 지표명이 행을 특정하지 못하는 것이다 — 표의 '축'
+        # 열처럼 여러 행이 같은 라벨을 쓰는 경우("전기용융로" 종합점수 4.749·4.564·…, E5).
+        # 어느 값이 정답인지 모르므로 대조하지 않는다.
+        values_by_key: dict[tuple[str, str], set[str]] = {}
+        for e in entries:
+            q = e.get("qualifiers") if isinstance(e.get("qualifiers"), dict) else {}
+            key = (str(e.get("metric") or "").strip(), str(q.get("열") or "").strip())
+            values_by_key.setdefault(key, set()).add(str(e.get("value") or "").strip())
+        violations: list[str] = []
+        for e in entries:
+            metric = str(e.get("metric") or "").strip()
+            value = str(e.get("value") or "").strip()
+            unit = str(e.get("unit") or "").strip()
+            quals = e.get("qualifiers") if isinstance(e.get("qualifiers"), dict) else {}
+            column = str(quals.get("열") or "").strip()
+            if len(metric) < _INJECT_MIN_METRIC_CHARS or not re.search(r"\d", value):
+                continue
+            if column and _NAME_COLUMN_RE.search(column):
+                continue
+            if len(values_by_key.get((metric, column), set())) > 1:
+                continue
+            hit_lines = [ln for ln in lines if metric in ln]
+            if column and not unit:
+                # 표 행 라벨이 지표명인 엔트리는 열 이름까지 같이 있는 줄만 같은 지표로 본다 —
+                # "고합금 STS 대형 단조소재" 250(핵심 요구 물성 열)을 '수요 제안 건수' 13과
+                # 맞세운 오탐(E5). 열 이름 없는 줄은 판정하지 않는다(정밀도 우선).
+                hit_lines = [ln for ln in hit_lines if column in ln]
+            if not hit_lines:
+                continue
+            v_norm = normalize_number(value)
+            line_norms = [{normalize_number(t) for t in numeric_mentions(ln)} for ln in hit_lines]
+            if v_norm and any(v_norm in norms for norms in line_norms):
+                continue
+            others = sorted({t for ln in hit_lines for t in _mentions_with_unit(ln, unit)})
+            if others:
+                violations.append(f"{metric}: 주입값 {value} / 본문 {', '.join(others[:3])}")
+        if violations:
+            out.append(
+                _finding(
+                    row.chapter_number,
+                    label,
+                    "critical",
+                    "주입 값 위반",
+                    f"앞 절({', '.join(refs[:3])})에서 확정돼 주입된 값과 본문 값이 다름"
+                    f" {len(violations)}건 — {violations[0][:110]}",
+                )
+            )
+    return out
 
 
 def cross_section_findings(
@@ -1147,6 +1255,10 @@ async def evidence_findings(
 
     use_llm = settings.claim_verify_enabled if verify is None else verify
     out: list[dict[str, Any]] = []
+    # 주입 값 위반(2026-09-08): 앞 절 확정값을 주입받고도 본문이 다른 값을 쓴 것 —
+    # 4.3 매칭 건수 13↔14·16↔17·22↔20이 E2·E3·E4 세 런 연속 같은 자리에서 재발했다.
+    # 프롬프트로는 세 번 실패한 자리라 결정적 검출로 critical에 올린다.
+    out.extend(injected_value_findings(rows, project.config or {}))
     n_verified = 0
     n_relocated = 0
     n_injected = 0

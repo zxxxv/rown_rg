@@ -11,7 +11,9 @@ import { uploadWithProgress } from "@/api/upload";
 //   라이브러리 불러오기(POST /sources/library). 확정은 진행 게이트의 POST /decide.
 export const SourceItemSchema = z.object({
   id: z.string(),
-  source_type: z.enum(["library", "upload", "web_search"]),
+  // "patent" = 특허 커넥터의 KIPRIS API 집계(백엔드 0053). 엄격 enum이라
+  // 값을 안 넣으면 파싱이 통째로 실패한다.
+  source_type: z.enum(["library", "upload", "web_search", "patent"]),
   title: z.string().nullish(),
   url: z.string().nullish(),
   reliability: z.enum(["high", "medium", "low"]).nullish(),
@@ -55,7 +57,12 @@ function toLegacySource(projectId: string, s: SourceItem): Source {
     id: s.id,
     project_id: projectId,
     title: s.title ?? s.url ?? "(제목 없음)",
-    source: host || (s.source_type === "web_search" ? "웹 검색" : s.source_type),
+    // 특허 집계는 출처 자리에 성격을 밝힌다 - 웹 글과 달리 검색식이 자료 안에
+    // 적혀 있어 재현 가능하고, 사람이 취사선택할 때 그 차이가 판단을 가른다.
+    source:
+      s.source_type === "patent"
+        ? "특허 DB 집계(KIPRIS)"
+        : host || (s.source_type === "web_search" ? "웹 검색" : s.source_type),
     source_kind: s.source_type,
     url: s.url ?? undefined,
     // 발간연도가 확정되면 그걸 보여준다 - page_age("3 days ago"류)보다 판단에 유용

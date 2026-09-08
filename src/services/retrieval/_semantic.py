@@ -42,6 +42,11 @@ _SEARCH_SQL = text(
         source_id,
         chunk_index,
         metadata,
+        -- 자료 등급을 청크에 얹는다 - 리랭커는 청크만 보고 어느 자료에서 왔는지
+        -- 모른다. 등급은 project_sources가 단일 진실이라 색인 시점에 청크로
+        -- 복제하지 않고 검색 시 조인한다(옛 청크 백필 불필요).
+        (SELECT reliability FROM project_sources ps WHERE ps.id = chunks.source_id)
+            AS source_reliability,
         (embedding <=> CAST(:query_vec AS vector)) AS distance
     FROM chunks
     WHERE project_id = :project_id
@@ -142,7 +147,7 @@ class SemanticSearchClient(SearchClient):
                 content=row.content,
                 source_id=row.source_id,
                 chunk_index=row.chunk_index,
-                metadata=row.metadata or {},
+                metadata={**(row.metadata or {}), "reliability": row.source_reliability},
                 # 정규화 임베딩 가정에서 코사인 유사도 = 1 - distance.
                 score=1.0 - float(row.distance),
                 score_source="semantic",

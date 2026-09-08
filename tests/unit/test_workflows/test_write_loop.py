@@ -31,6 +31,13 @@ from src.workflows.write_loop import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _parallel_default(monkeypatch):
+    """병렬 계약 테스트는 옛 기본(병렬 작성)을 전제한다 - 누적 문맥이 기본이 된 뒤(2026-09-08)
+    명시 고정. 누적 테스트(TestCumulativeContext)는 안에서 True로 다시 켠다."""
+    monkeypatch.setattr(settings, "write_cumulative_context", False)
+
+
 class _StubClient:
     """모든 호출에 같은 텍스트를 돌려주는 가짜 LLMClient."""
 
@@ -575,6 +582,35 @@ class TestOverlayWorkingCopy:
         assert state.section_candidates[0].candidates[0].draft.content == "후보0"
         assert state.section_candidates[1].candidates[0].draft.content == "후보0"
 
+    def test_row_meta_carried_when_round_has_none(self):
+        """행 meta(근거 풀·재번호 흔적)가 이 라운드에 없는 절의 meta가 된다 - 라운드가 안 것이 위.
+
+        E5(2026-09-08): 재개 조립이 행 meta를 모른 채 완성 절을 다시 재번호해 인용을 부쉈다."""
+        s1 = SectionPlan(chapter_number=1, section_number=1, title="개요")
+        s2 = SectionPlan(chapter_number=1, section_number=2, title="현황")
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="t",
+            section_plan=[s1, s2],
+            section_candidates=[_candset(s1.section_id), _candset(s2.section_id)],
+            section_meta={s2.section_id: {"evidence_count": 9}},
+        )
+        row_meta = {"pool_chunk_ids": ["a"], "citation_chunks": {"3": ["a"]}, "evidence_count": 4}
+        state = overlay_working_copy(
+            state,
+            {
+                s1.section_id: ("본문 하나(출처 3)", [], row_meta),
+                s2.section_id: ("본문 둘(출처 5)", [], row_meta),
+            },
+        )
+        assert state.section_meta[s1.section_id] == row_meta
+        # 라운드가 이미 아는 값은 행이 덮지 않는다
+        assert state.section_meta[s2.section_id]["evidence_count"] == 9
+        assert state.section_meta[s2.section_id]["citation_chunks"] == {"3": ["a"]}
+        # 옛 2-튜플 호출은 그대로 된다
+        state = overlay_working_copy(state, {s1.section_id: ("고친 본문", [])})
+        assert state.section_candidates[0].candidates[0].draft.content == "고친 본문"
+
     def test_filled_empty_section_promoted_and_selected(self):
         s1 = SectionPlan(chapter_number=1, section_number=1, title="개요")
         empty = SectionCandidateSet(section_id=s1.section_id, candidates=[])
@@ -694,6 +730,53 @@ class TestNarrativeChain:
 # ---------- 누적 전문 전달 (실험 E: 전면 순차 + 앞 절 전문 스택) ----------
 
 
+class TestRewriteInstruction:
+    """절 재작성의 편집 지시 — 작성 루프가 직접 받는다(2026-09-08 엔진 일원화).
+
+    지시는 프롬프트(최우선 문구)와 검색 재채점 앵커(direction) 둘 다에 들어가야 한다.
+    프롬프트에만 넣으면 지시에 맞는 청크가 근거 풀에 없어 근거 없이 쓰게 된다."""
+
+    async def test_instruction_reaches_prompt_and_search(self):
+        s1 = SectionPlan(
+            chapter_number=1, section_number=1, title="현황", direction="현황을 정리하라"
+        )
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=[s1])
+        seen: list[str] = []
+
+        async def retrieve(section):
+            seen.append(section.direction)
+            return [
+                RetrievedChunk(chunk_id=uuid4(), source_id=uuid4(), content="근거 " * 50, score=0.9)
+            ]
+
+        stub = _StubClient("본문 서술이 이어집니다. " * 30)
+        await run_write_loop(
+            state, retrieve=retrieve, client=stub, n=1, instruction="일본 사례를 보강해줘"
+        )
+        prompt = " ".join(m.content for m in stub.calls[0].messages)
+        assert "편집 지시(최우선 반영): 일본 사례를 보강해줘" in prompt
+        # 검색은 병합된 방향으로 — 원래 방향은 유지하고 지시를 덧댄다
+        assert seen == ["현황을 정리하라 — 일본 사례를 보강해줘"]
+
+    async def test_no_instruction_leaves_plan_untouched(self):
+        s1 = SectionPlan(
+            chapter_number=1, section_number=1, title="현황", direction="현황을 정리하라"
+        )
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=[s1])
+        seen: list[str] = []
+
+        async def retrieve(section):
+            seen.append(section.direction)
+            return [
+                RetrievedChunk(chunk_id=uuid4(), source_id=uuid4(), content="근거 " * 50, score=0.9)
+            ]
+
+        stub = _StubClient("본문 서술이 이어집니다. " * 30)
+        await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        assert seen == ["현황을 정리하라"]
+        assert "편집 지시" not in " ".join(m.content for m in stub.calls[0].messages)
+
+
 class TestCumulativeContext:
     def _chunk(self) -> RetrievedChunk:
         return RetrievedChunk(
@@ -751,6 +834,44 @@ class TestCumulativeContext:
         # 서사 사슬(요약)은 off 그대로 — 누적은 요약 콜을 만들지 않는다
         assert summarized == []
 
+    async def test_resume_round_receives_skipped_sections_full_text(self, monkeypatch):
+        """증분 재개: 남은 절만 도는 라운드도 건너뛴 완성 절의 전문을 스택으로 받는다.
+
+        E5 실사고(2026-09-08): 크레딧 소진으로 3.1~4.3이 실패한 뒤 재개하면 section_plan이
+        남은 절뿐이라 1.1~2.2 전문이 스택에서 통째로 빠졌고, 경고조차 없었다."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = self._plan()
+        done_text = "앞 절에서 확정한 시장 규모는 1,234억 원이다. " * 10
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="주제",
+            section_plan=[plan[2]],
+            section_meta={plan[0].section_id: {"pool_chunk_ids": []}},
+        )
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient("본문 서술이 길게 이어집니다. " * 30)
+        result = await run_write_loop(
+            state,
+            retrieve=retrieve,
+            client=stub,
+            n=1,
+            full_plan=plan,
+            resume_texts={plan[0].section_id: done_text, plan[1].section_id: done_text},
+        )
+        assert len(stub.calls) == 1
+        text = " ".join(m.content for m in stub.calls[0].messages)
+        assert "[앞 절 1.1 전문]" in text and "[앞 절 1.2 전문]" in text
+        assert "1,234" in text
+        meta = result.section_meta[plan[2].section_id]
+        assert meta["cumulative_stacked"] == 2
+        assert "cumulative_missing" not in meta
+        # 남은 절만 결과로 나온다 — 건너뛴 절은 행이 정본이라 다시 만들지 않는다.
+        assert [c.section_id for c in result.section_candidates] == [plan[2].section_id]
+
     async def test_cap_stops_stacking_with_meta(self, monkeypatch):
         """상한 초과분은 얹지 않고(프리픽스 안정) 잘린 사실을 meta에 남긴다."""
         plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=10)
@@ -779,15 +900,22 @@ class TestCumulativeContext:
         neg = result.section_meta[plan[1].section_id]["cross_negative"]
         assert neg["numbers"] >= 2 and neg["entities"] >= 1 and neg["chars"] > 0
 
-    async def test_overflow_drops_oldest_keeps_adjacent(self, monkeypatch):
-        """예산 초과 시 최고참 절부터 탈락 - 인접 절 보존(캐시보다 우선), 발화는 meta에."""
-        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=600)
+    async def test_overflow_folds_oldest_to_digest(self, monkeypatch):
+        """예산 초과 시 최고참 절은 통째 탈락이 아니라 요지 한 줄로 강등(하이브리드 창).
+
+        E2 실측: 순수 탈락은 4.2가 못 본 절의 근거를 다시 쓰며 출처가 뒤바뀌는
+        비용을 냈다 - 전문이 안 들어가도 '무엇을 다뤘나'는 남긴다."""
+        # cap 2600 = 요지 몫 2000 + 전문 예산 600 → 최신 1개(510자)만 전문, 나머지 요지
+        plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=2_600)
         texts = [" ".join(m.content for m in c.messages) for c in stub.calls]
-        # 2.1(세 번째)의 스택: 1.2(인접)만 남고 1.1(최고참) 탈락
         assert "[앞 절 1.2 전문]" in texts[2]
         assert "[앞 절 1.1 전문]" not in texts[2]
-        assert result.section_meta[plan[2].section_id]["cumulative_dropped"] == ["1.1"]
-        assert result.section_meta[plan[2].section_id]["cumulative_stacked"] == 1
+        assert "요지만 싣는다" in texts[2] and "- 1.1 현황" in texts[2]
+        # (A)형 예방 규칙 - 요지 절 내용엔 번호를 새로 달지 말라는 지시가 같이 실린다
+        assert "요지만 받은 앞 절(1.1)" in texts[2]
+        meta = result.section_meta[plan[2].section_id]
+        assert meta["cumulative_folded"] == ["1.1"]
+        assert meta["cumulative_stacked"] == 1
 
     async def test_dynamic_budget_caps_stack_below_window(self, monkeypatch):
         """동적 예산: 창이 작으면 정적 캡이 커도 스택을 얹지 않는다(400 방어).
@@ -1032,3 +1160,34 @@ class TestAutoChartConversion:
         metrics = {e["metric"] for e in entries}
         assert "series" not in metrics
         assert {"미국", "중국", "한국"} <= metrics
+
+
+class TestMarkerInheritance:
+    async def test_stack_carries_global_tags(self, monkeypatch):
+        """마커 상속: 스택의 앞 절 마커가 (자료 Gn) 전역 태그로 실린다."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = [
+            SectionPlan(chapter_number=1, section_number=1, title="현황"),
+            SectionPlan(chapter_number=1, section_number=2, title="과제"),
+        ]
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+        chunk = RetrievedChunk(
+            chunk_id=uuid4(), source_id=uuid4(), content="근거 본문 " * 60, score=0.9
+        )
+
+        async def retrieve(section):
+            return [chunk]
+
+        async def to_global(ids):
+            return {cid: 42 for cid in ids}
+
+        stub = _StubClient("조강 생산은 66백만 톤임(출처 1). " * 20)
+        await run_write_loop(
+            state, retrieve=retrieve, client=stub, n=1, chunk_to_global_fn=to_global
+        )
+        second = " ".join(m.content for m in stub.calls[1].messages)
+        assert "[앞 절 1.1 전문]" in second
+        assert "(자료 G42)" in second
+        stack_part = second.split("[앞 절 1.1 전문]")[1].split("작성할 섹션")[0]
+        assert "(출처 1)" not in stack_part

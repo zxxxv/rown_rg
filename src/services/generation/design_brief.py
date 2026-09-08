@@ -161,6 +161,65 @@ def collection_plan(plan: list[SectionPlan], topic: str) -> list[dict[str, Any]]
     return [chapters[n] for n in sorted(chapters)]
 
 
+# 특허 집계 기본 기간(년). 기술성장주기를 보려면 10년은 있어야 한다.
+PATENT_DEFAULT_YEARS_BACK = 10
+
+
+def patent_plan(
+    plan: list[SectionPlan],
+    *,
+    year_from: int = 0,
+    year_to: int = 0,
+) -> dict[str, Any] | None:
+    """특허 집계 계획 — **수집 전에** 절별로 무엇을 검색할지 보여 준다. 필요 절 없으면 None.
+
+    일반 검색 질의는 이미 이 브리프에서 사전 공개된다(search_query). 특허만 사후에
+    보여 주면 "무엇이 검색될지 미리 본다"는 게이트의 약속이 특허에서만 깨진다.
+
+    **검색어의 정본은 목차(SectionPlan.patent_keyword)다.** 여기서는 읽기만 한다 —
+    같은 값을 두 화면에서 쓰게 하면 정본이 둘이 되어 어긋난다. 고칠 일이 있으면
+    목차를 고친다(게이트에 '계획 다시 계산'이 이미 있다).
+
+    적힌 검색어가 없으면 절 제목에서 결정적으로 뽑은 값을 그대로 보여 준다 —
+    화면이 예고한 것과 수집이 던지는 것이 같아야 이 게이트가 의미를 갖는다.
+    """
+    from src.services.research.patents.cpc import keyword_from_topic
+    from src.services.retrieval.requirements import TYPE_PATENT, required_types
+
+    targets = [s for s in plan if TYPE_PATENT in required_types(s)]
+    if not targets:
+        return None
+    sections = []
+    for s in targets:
+        typed = (s.patent_keyword or "").strip()
+        sections.append(
+            {
+                "label": f"{s.chapter_number}.{s.section_number} {s.title}",
+                "keyword": typed or keyword_from_topic(s.title),
+                # 해외 검색어도 사람이 넣는다 - 비면 수집이 국문에서 번역해 쓰고
+                # 그 값은 자료 방법론 절에 인쇄된다.
+                "keyword_en": (s.patent_keyword_en or "").strip(),
+                # 사람이 목차에서 적었는지, 코드가 절 제목에서 뽑았는지 —
+                # 화면이 "자동으로 넣은 값"임을 표시할 수 있어야 고칠 마음이 생긴다.
+                "from_user": bool(typed),
+            }
+        )
+    return {
+        "sections": sections,
+        "year_from": year_from,
+        "year_to": year_to,
+        "databases": ["KIPRIS Plus 특허·실용(국내)", "KIPRIS Plus 해외특허(US·EP·WO·JP·CN)"],
+        "note": (
+            "검색어는 목차 화면의 절별 입력값입니다. 국내는 비워 두면 절 제목에서 자동으로 "
+            "뽑습니다. KIPRIS 자유검색은 단어를 AND로 묶으므로 핵심 기술 용어 1~2개가 "
+            "좋습니다(예: '수소환원제철') - '동향·분석·방안' 같은 말을 넣으면 결과가 "
+            "0건이 됩니다. 해외 검색어(영문)도 목차에서 직접 넣으며, 비워 두면 국문에서 "
+            "번역해 쓰고 그 값이 자료의 방법론 절에 그대로 실립니다. "
+            "표의 수치는 전부 DB 집계값이며 AI가 만들지 않습니다."
+        ),
+    }
+
+
 def build_design_brief(
     plan: list[SectionPlan],
     *,
@@ -168,6 +227,7 @@ def build_design_brief(
     catalog: dict[str, AnalystSpec] | None = None,
     model_mode: str | None = None,
     domain_context: str = "",
+    patent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """게이트 payload로 나갈 브리프. 순수 함수 — DB도 LLM도 안 본다.
 
@@ -186,6 +246,9 @@ def build_design_brief(
             "key_points": list(s.key_points),
             "analysts": list(s.analysts),
             "builds_on": list(s.builds_on),
+            # 특허 검색어 - 화면이 이 payload로 목차를 다시 편집할 때 빈 값으로 덮지 않게.
+            "patent_keyword": s.patent_keyword,
+            "patent_keyword_en": s.patent_keyword_en,
             # 검색기가 실제로 쓰는 문자열. 화면과 실행이 같아야 이 게이트가 의미 있다.
             "search_query": section_search_query(s),
             "volume": _volume(s, catalog),
@@ -204,6 +267,8 @@ def build_design_brief(
         "chapters": collection_plan(plan, topic),
         "sections": sections,
         "duplicate_queries": duplicates,
+        # 특허 집계 검색식(필요 절이 있을 때만) — 수집 전에 공개하고 사람이 고친다.
+        **({"patent_plan": patent} if patent else {}),
         "warnings": {
             # 사람이 봐야 할 단 하나의 숫자 — 0이 아니면 그만큼의 절이 같은 자료를 쓴다.
             "duplicate_query_sections": n_dup_sections,

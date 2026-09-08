@@ -42,6 +42,9 @@ _SEARCH_SQL = text(
         source_id,
         chunk_index,
         metadata,
+        -- 자료 등급(_semantic와 같은 이유로 검색 시 조인)
+        (SELECT reliability FROM project_sources ps WHERE ps.id = chunks.source_id)
+            AS source_reliability,
         pgroonga_score(tableoid, ctid) AS score
     FROM chunks
     WHERE project_id = :project_id
@@ -132,7 +135,7 @@ class KeywordSearchClient(SearchClient):
                 content=row.content,
                 source_id=row.source_id,
                 chunk_index=row.chunk_index,
-                metadata=row.metadata or {},
+                metadata={**(row.metadata or {}), "reliability": row.source_reliability},
                 score=float(row.score),
                 score_source="keyword",
             )
