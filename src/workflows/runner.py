@@ -712,16 +712,19 @@ async def _execute(project_id: uuid.UUID) -> None:
             #
             # 재개 지점을 함께 적는다(2026-09-06 철강 런 실사고): 본문 있는 절 때문에
             # 파생 상태가 REVIEWING이 되고, 그대로 재시작하면 advance가 작성을 건너뛰고
-            # 조립로 직행해 같은 '미작성 N개'로 즉시 재실패하는 루프가 된다. 색인부터
-            # 되밟으면 색인은 증분 스킵, 작성은 빈 절만 채우므로 손실이 없다(reopen과
-            # 같은 처방 — 그때는 사람이 SQL로 풀어야 했다).
+            # 조립로 직행해 같은 '미작성 N개'로 즉시 재실패하는 루프가 된다.
+            # 마커는 WRITING — 러너가 INDEXING 완료로 읽어 곧장 작성(빈 절만)으로 간다.
+            # 종전 RESEARCHING은 색인·리허설을 다시 돌았고(E5 실측 20분), 리허설이
+            # 다시 연 자료 게이트가 파생 REVIEWING으로 동기화돼 조립로 직행하는 같은
+            # 루프를 게이트 뒤에서 되풀이했다(2026-09-08). 파생 규칙도 부분 작성을
+            # WRITING으로 보게 고쳤지만(services/projects/derive), 마커가 있어야 빠르다.
             try:
                 async with open_session() as recovery:
                     row = await recovery.get(Project, project_id)
                     if row is not None:
                         row.config = {
                             **(row.config or {}),
-                            "resume_from": ProjectStage.RESEARCHING.value,
+                            "resume_from": ProjectStage.WRITING.value,
                         }
                         await recovery.commit()
             except Exception:
