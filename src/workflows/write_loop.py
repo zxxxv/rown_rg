@@ -42,6 +42,7 @@ from src.services.generation.cumulative import (
     FOLDED_SOURCE_RULE,
     far_digest,
     handoff_note,
+    inherit_markers,
     reserved_output_tokens,
     stack_char_budget,
     strip_avoidance_memos,
@@ -74,6 +75,7 @@ from src.services.qa.keypoints import RETRY_MIN_MISSED, missed_keypoints
 from src.services.retrieval.section import SectionRetriever
 from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
+from src.services.sections.part_refs import scrub_part_artifacts
 from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
@@ -170,6 +172,7 @@ async def run_write_loop(
     rules: list[str] | None = None,
     chunk_loader: ChunkLoader | None = None,
     term_entries: list[dict[str, Any]] | None = None,
+    chunk_to_global_fn: Callable[[set[UUID]], Awaitable[dict[UUID, int]]] | None = None,
 ) -> ProjectState:
     """section_plan의 각 섹션을 검색→후보 생성→정적 게이트로 처리해 state에 적재.
 
@@ -360,6 +363,25 @@ async def run_write_loop(
             priors: list[tuple[str, str]] = []
             missing: list[str] = []
             prev_by_label: dict[str, SectionPlan] = {}
+            # 마커 상속(2026-09-08): 앞 절 본문의 로컬 마커를 전역 자료 태그로 바꿔 싣는다
+            # — 베껴도 정답. 전역 번호는 주입된 매핑 함수로(테스트 경로는 None=원문 그대로).
+            inherit_map: dict[UUID, int] = {}
+            if chunk_to_global_fn is not None:
+                pool_ids: set[UUID] = set()
+                for prev in state.section_plan:
+                    if prev.section_id == section.section_id:
+                        break
+                    prev_pool = (section_meta.get(prev.section_id) or {}).get("pool_chunk_ids")
+                    for raw in prev_pool or []:
+                        try:
+                            pool_ids.add(UUID(str(raw)))
+                        except (ValueError, TypeError):
+                            continue
+                if pool_ids:
+                    try:
+                        inherit_map = await chunk_to_global_fn(pool_ids)
+                    except Exception:
+                        logger.warning("write_loop.inherit_map_failed", project_id=str(pid))
             for prev in state.section_plan:
                 if prev.section_id == section.section_id:
                     break
@@ -367,6 +389,9 @@ async def run_write_loop(
                 prev_by_label[prev_label] = prev
                 text = completed_full.get(prev_label)
                 if text:
+                    if inherit_map:
+                        pool = (section_meta.get(prev.section_id) or {}).get("pool_chunk_ids") or []
+                        text = inherit_markers(text, [str(p) for p in pool], inherit_map)
                     priors.append((prev_label, text))
                 else:
                     missing.append(prev_label)
@@ -604,6 +629,12 @@ async def run_write_loop(
         def _normalize(text: str) -> str:
             text = strip_title_reprint(text, section.title)
             text = fix_heading_numbers(text, section.chapter_number, section.section_number)
+            # 파트 번호 잔재(`###` 헤딩·유령 소절 참조) 세정 — E4 정독 3.3절 8회 회귀.
+            text, n_parts = scrub_part_artifacts(text)
+            if n_parts:
+                section_meta[section.section_id]["part_artifacts_scrubbed"] = (
+                    section_meta[section.section_id].get("part_artifacts_scrubbed", 0) + n_parts
+                )
             if cumulative_on:
                 # 부정 목록 회피 메모 소거(E3) — 자기회귀 생성은 지우기가 없어 중간
                 # 교정이 주석으로 남는다(E2 정독 6건, 단일 최대 감점원). 지운 실물은

@@ -1039,3 +1039,34 @@ class TestAutoChartConversion:
         metrics = {e["metric"] for e in entries}
         assert "series" not in metrics
         assert {"미국", "중국", "한국"} <= metrics
+
+
+class TestMarkerInheritance:
+    async def test_stack_carries_global_tags(self, monkeypatch):
+        """마커 상속: 스택의 앞 절 마커가 (자료 Gn) 전역 태그로 실린다."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = [
+            SectionPlan(chapter_number=1, section_number=1, title="현황"),
+            SectionPlan(chapter_number=1, section_number=2, title="과제"),
+        ]
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+        chunk = RetrievedChunk(
+            chunk_id=uuid4(), source_id=uuid4(), content="근거 본문 " * 60, score=0.9
+        )
+
+        async def retrieve(section):
+            return [chunk]
+
+        async def to_global(ids):
+            return {cid: 42 for cid in ids}
+
+        stub = _StubClient("조강 생산은 66백만 톤임(출처 1). " * 20)
+        await run_write_loop(
+            state, retrieve=retrieve, client=stub, n=1, chunk_to_global_fn=to_global
+        )
+        second = " ".join(m.content for m in stub.calls[1].messages)
+        assert "[앞 절 1.1 전문]" in second
+        assert "(자료 G42)" in second
+        stack_part = second.split("[앞 절 1.1 전문]")[1].split("작성할 섹션")[0]
+        assert "(출처 1)" not in stack_part

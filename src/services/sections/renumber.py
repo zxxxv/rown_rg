@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from uuid import UUID
 
 import structlog
@@ -27,6 +28,15 @@ from src.core.state import ProjectState
 from src.services.sections.scrub import scrub_leftovers
 
 logger = structlog.get_logger(__name__)
+
+# 마커 상속 태그 — 누적 스택에서 물려받은 전역 자료 번호(generation/cumulative.inherit_markers).
+_GLOBAL_TAG_RE = re.compile(r"\(자료\s*G\d+(?:\s*,\s*G\d+)*\)")
+
+
+def _tags_to_markers(text: str) -> str:
+    return _GLOBAL_TAG_RE.sub(
+        lambda m: "(출처 " + ", ".join(re.findall(r"G(\d+)", m.group(0))) + ")", text
+    )
 
 
 def _local_to_global(
@@ -90,7 +100,10 @@ def renumber_content(
         mapping = _local_to_global_pool(content, pool_chunk_ids, chunk_to_global)
     else:
         mapping = _local_to_global(content, cited_chunk_ids, chunk_to_global)
-    return renumber_chart_sources(renumber_marks(content, mapping), mapping)
+    out = renumber_chart_sources(renumber_marks(content, mapping), mapping)
+    # 마커 상속 태그("(자료 Gg)")는 이미 전역 번호다 — 로컬 재번호를 거치지 않고
+    # 여기서 (출처 g)로 되돌린다.
+    return _tags_to_markers(out)
 
 
 def citation_chunk_map(

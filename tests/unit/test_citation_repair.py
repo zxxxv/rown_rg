@@ -199,3 +199,56 @@ class TestIntraDedupEnumerations:
         content = f"{dup}\n\n중간의 다른 서술이 하나 있음 근거와 함께(출처 1)\n\n{near}"
         out = dedup_intra_section(content, [A])
         assert out.n_removed == 1
+
+
+class TestRepairPrecision:
+    """교정(마커 이동) 정밀 규칙(2026-09-08 E4 정독: 자동 교정 12건 중 5건이 오귀속 생성)."""
+
+    @staticmethod
+    def _run(content: str, cited_text: str, other_text: str):
+        from uuid import uuid4
+
+        from src.services.sections.citation_repair import repair_citations
+
+        c1, c2 = uuid4(), uuid4()
+        return repair_citations(content, [c1], {c1: cited_text, c2: other_text}), c1, c2
+
+    def test_ordinal_is_not_a_number(self):
+        r, c1, _ = self._run(
+            "제2차 탄소중립 추진위원회가 17대 기술을 선정함(출처 1)",
+            "탄소중립 추진위원회 17대 핵심기술 선정",
+            "2차 산업혁명과 2% 성장",
+        )
+        assert r.n_fixed == 0 and r.cited_chunk_ids == [c1]
+
+    def test_section_number_is_not_a_number(self):
+        r, c1, _ = self._run(
+            "인식상 기술수준 평가(3.3.2 참조)와 정합적임(출처 1)",
+            "기술수준 평가 결과 정합",
+            "3.3.2 항목",
+        )
+        assert r.n_fixed == 0
+
+    def test_substring_number_does_not_match(self):
+        r, c1, _ = self._run(
+            "③-2-A 매칭 14건으로 집계됨(출처 1)",
+            "매칭 결과 13건",
+            "설문 114건 응답",
+        )
+        assert r.n_fixed == 0
+
+    def test_short_bare_percent_is_held_not_moved(self):
+        r, c1, _ = self._run(
+            "고부가 강종 비중은 10% 내외에 정체됨(출처 1)",
+            "고부가 강종 비중 정체",
+            "수익률 10% 달성",
+        )
+        assert r.n_fixed == 0 and "10%" in r.held
+
+    def test_distinctive_number_still_moves(self):
+        r, c1, c2 = self._run(
+            "수소환원제철 실증 사업비는 8,849.6억 원임(출처 1)",
+            "실증 사업 추진",
+            "총사업비 8,849.6억 원(국비 6,000억)",
+        )
+        assert r.n_fixed == 1 and c2 in r.cited_chunk_ids

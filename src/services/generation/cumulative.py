@@ -70,10 +70,40 @@ CUMULATIVE_INTRO = (
     "2) 수치 정합 — 앞 절이 쓴 지표를 다시 쓸 때는 같은 값을 써라. 근거 자료와 값이"
     " 다르면 앞 절의 값을 기준으로 삼고 차이를 명시하라.\n"
     "3) 서술 연결 — 앞 절의 결론 위에서 논지를 이어가라(재요약 말고 승계).\n"
-    "주의: 앞 절 본문 속 (출처 n)·[n] 번호는 그 절의 번호 체계라 이 절에서는 무효다."
-    " 이 절의 인용은 이 절의 근거 자료 목록 번호만 써라 — 앞 절의 출처 번호를 옮겨"
-    " 적으면 잘못된 출처가 된다."
+    "주의: 앞 절 본문의 출처 표기는 (자료 Gn) 꼴의 보고서 전역 자료 번호로 바꿔 실었다."
+    " 앞 절 내용을 다시 쓸 때는 그 (자료 Gn) 표기를 그대로 옮겨 적어라 — 이 절의 근거"
+    " 목록 번호로 바꿔 달지 마라. 이 절 자신의 근거 자료를 인용할 때만 (출처 n)을 쓴다."
 )
+
+_LOCAL_MARK_RE = re.compile(r"\(출처\s*([0-9,\s]+)\)|\[(\d+)\]")
+GLOBAL_TAG_RE = re.compile(r"\(자료\s*G(\d+)(?:\s*,\s*G(\d+))*\)")
+
+
+def inherit_markers(text: str, pool_chunk_ids: list[str], chunk_to_global: dict) -> str:
+    """스택에 싣는 앞 절 본문의 로컬 마커 → 전역 자료 태그(마커 상속, 2026-09-08).
+
+    설계서(9/1 품질 원천차단) 계약: 앞 절을 넘길 때 문장↔원 청크 매핑을 동봉해 받아
+    쓴 문장이 원 마커를 물려받는다. E4 실측: 이 동봉 없이 "번호 무효" 선언만 하자
+    작성기가 3.3의 로컬 "(출처 4)"를 4.1로 그대로 옮겨 7줄이 통째 오귀속됐다(4.1의
+    4번은 다른 자료). 로컬 n = 근거팩 n번째 → 자료 전역 번호 g로 바꿔 "(자료 Gg)"로
+    실으면 베껴도 정답이고, 조립이 태그를 (출처 g)로 되돌린다. 매핑 없는 번호는 뗀다.
+    """
+    from uuid import UUID as _UUID
+
+    def _global(n: int) -> int | None:
+        if 1 <= n <= len(pool_chunk_ids):
+            try:
+                return chunk_to_global.get(_UUID(pool_chunk_ids[n - 1]))
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    def _sub(m: re.Match) -> str:
+        nums = [int(x) for x in re.findall(r"\d+", m.group(1) or m.group(2))]
+        gs = list(dict.fromkeys(g for g in (_global(n) for n in nums) if g is not None))
+        return "(자료 " + ", ".join(f"G{g}" for g in gs) + ")" if gs else ""
+
+    return _LOCAL_MARK_RE.sub(_sub, text)
 
 
 def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:

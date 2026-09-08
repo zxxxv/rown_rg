@@ -51,3 +51,17 @@ class TestReservedOutput:
         assert reserved_output_tokens(0) == MIN_RESERVED_OUTPUT_TOKENS
         assert reserved_output_tokens(2_250) == MIN_RESERVED_OUTPUT_TOKENS  # 통상 파트 목표
         assert reserved_output_tokens(999_999) == MAX_RESERVED_OUTPUT_TOKENS
+
+
+class TestInheritMarkers:
+    def test_local_markers_become_global_tags(self):
+        from uuid import uuid4
+
+        from src.services.generation.cumulative import CUMULATIVE_INTRO, inherit_markers
+
+        c1, c2 = uuid4(), uuid4()
+        text = "고로 비중 68%(출처 2) 그리고 규정 서술[1]과 (출처 1, 2) 병기(출처 9)"
+        out = inherit_markers(text, [str(c1), str(c2)], {c1: 7, c2: 31})
+        assert "(자료 G31)" in out and "(자료 G7)" in out and "(자료 G7, G31)" in out
+        assert "(출처" not in out and "[1]" not in out
+        assert "(자료 Gn)" in CUMULATIVE_INTRO and "그대로 옮겨 적어라" in CUMULATIVE_INTRO

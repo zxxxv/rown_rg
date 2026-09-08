@@ -10,6 +10,7 @@ LLM이라야 보이는 축이다. 반대로 "이 문장이 인용한 근거에 �
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 from uuid import UUID
@@ -48,6 +49,7 @@ from src.services.qa.gate import (
     normalize_haystack,
     normalize_number,
     number_in_text,
+    numeric_mentions,
     short_mantissa_bare_patterns,
     short_mantissas,
     truncated_lines,
@@ -551,6 +553,68 @@ def _table_findings(
 # 자연스러워(같은 정책을 여러 각도로 다룬다) 건수로 가른다.
 _DUP_MIN = 3
 _DUP_CRITICAL = 8
+
+
+_INJECT_MIN_METRIC_CHARS = 4
+
+
+def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list[dict[str, Any]]:
+    """앞 절에서 주입된 확정값(사실 대장)과 본문 값의 결정적 대조 → critical 행.
+
+    판정: 주입 엔트리의 지표명(4자 이상)이 본문 줄에 그대로 등장하는데 그 줄들 어디에도
+    주입값이 없고 다른 수치가 있으면 위반. 지표명이 본문에 없으면 판정하지 않는다
+    (재서술은 사용자 기준상 허용 — 여기서 잡는 건 '같은 지표에 다른 값'뿐).
+    """
+    from src.core.section_plan import SECTION_PLAN_KEY, load_section_plan
+    from src.services.ledger import select_for_refs
+
+    try:
+        plan = load_section_plan((config or {}).get(SECTION_PLAN_KEY))
+    except Exception:
+        return []
+    builds_on_by_label = {f"{p.chapter_number}.{p.section_number}": list(p.builds_on) for p in plan}
+    ledger_by_label: dict[str, list[dict]] = {}
+    for row in rows:
+        for e in (row.meta or {}).get("ledger_entries") or []:
+            ref = e.get("section_ref")
+            if ref:
+                ledger_by_label.setdefault(str(ref), []).append(e)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        label = f"{row.chapter_number}.{row.section_number}"
+        refs = builds_on_by_label.get(label) or []
+        if not refs:
+            continue
+        entries, _ = select_for_refs(refs, ledger_by_label)
+        lines = [ln for ln in (row.content or "").split("\n") if ln.strip()]
+        violations: list[str] = []
+        for e in entries:
+            metric = str(e.get("metric") or "").strip()
+            value = str(e.get("value") or "").strip()
+            if len(metric) < _INJECT_MIN_METRIC_CHARS or not re.search(r"\d", value):
+                continue
+            hit_lines = [ln for ln in lines if metric in ln]
+            if not hit_lines:
+                continue
+            v_norm = normalize_number(value)
+            line_norms = [{normalize_number(t) for t in numeric_mentions(ln)} for ln in hit_lines]
+            if v_norm and any(v_norm in norms for norms in line_norms):
+                continue
+            others = sorted({t for ln in hit_lines for t in numeric_mentions(ln) if t})
+            if others:
+                violations.append(f"{metric}: 주입값 {value} / 본문 {', '.join(others[:3])}")
+        if violations:
+            out.append(
+                _finding(
+                    row.chapter_number,
+                    label,
+                    "critical",
+                    "주입 값 위반",
+                    f"앞 절({', '.join(refs[:3])})에서 확정돼 주입된 값과 본문 값이 다름"
+                    f" {len(violations)}건 — {violations[0][:110]}",
+                )
+            )
+    return out
 
 
 def cross_section_findings(
@@ -1147,6 +1211,10 @@ async def evidence_findings(
 
     use_llm = settings.claim_verify_enabled if verify is None else verify
     out: list[dict[str, Any]] = []
+    # 주입 값 위반(2026-09-08): 앞 절 확정값을 주입받고도 본문이 다른 값을 쓴 것 —
+    # 4.3 매칭 건수 13↔14·16↔17·22↔20이 E2·E3·E4 세 런 연속 같은 자리에서 재발했다.
+    # 프롬프트로는 세 번 실패한 자리라 결정적 검출로 critical에 올린다.
+    out.extend(injected_value_findings(rows, project.config or {}))
     n_verified = 0
     n_relocated = 0
     n_injected = 0

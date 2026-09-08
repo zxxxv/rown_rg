@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from uuid import UUID
 
@@ -2109,6 +2109,15 @@ _working_copy = _default_working_copy
 _analyst_catalog = _default_analyst_catalog
 # builds_on 주입용 청크 로더 — 인메모리 척추 테스트는 빈 목록 반환으로 교체한다.
 _chunk_loader = _default_chunk_loader
+
+
+async def _chunk_to_global_for_write(project_id: UUID, chunk_ids: set[UUID]) -> dict[UUID, int]:
+    """마커 상속용 청크→전역 자료 번호 — 조립 재번호와 같은 진실을 쓴다."""
+    from src.services.sections.renumber import build_chunk_to_global
+
+    return await build_chunk_to_global(project_id, chunk_ids)
+
+
 _rule_texts = _default_rule_texts
 _term_entries = _default_term_entries
 _pm_verifier: Callable[[ProjectState], Awaitable[int]] = _default_pm_verifier
@@ -2230,6 +2239,8 @@ async def write(state: ProjectState) -> ProjectState:
         rules=rules,
         chunk_loader=_chunk_loader,
         term_entries=await _term_entries(state.project_id),
+        # 마커 상속용 전역 번호 매핑 — 조립 재번호와 같은 진실(채택 자료 수집 순서).
+        chunk_to_global_fn=partial(_chunk_to_global_for_write, state.project_id),
     )
     if done_ids:
         # 전체 계획 복원 + 보존 절 meta 병합 — 이후 단계(조립·저장)는 전체 절 기준.

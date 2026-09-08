@@ -58,3 +58,27 @@ class TestTableDedup:
         fenced = "```chart\ntable: |\n" + self.TABLE + "\n```"
         new, _ = dedup_tables_across([("1.2", self.TABLE), ("4.3", fenced)])
         assert new == {}
+
+
+class TestScrubPartArtifacts:
+    def test_heading_and_ghost_refs(self):
+        from src.services.sections.part_refs import scrub_part_artifacts
+
+        text = (
+            "### 저탄소 공정 기술 격차표 (1)\n"
+            "- 인식상 평가(3.3.2 참조)와 정합적임(출처 14)\n"
+            "□ 이 절은 3.3.2~3.3.7에서 확정한 격차 항목을 유형화함\n"
+            "ㅇ 원자력 등급 대응(3.3.6절 참조)"
+        )
+        out, n = scrub_part_artifacts(text)
+        assert n == 4
+        assert out.startswith("□ 저탄소 공정 기술 격차표 (1)")
+        assert "(앞 파트 참조)" in out and "앞 파트에서 확정한" in out
+        assert "3.3." not in out
+
+    def test_plain_text_untouched(self):
+        from src.services.sections.part_refs import scrub_part_artifacts
+
+        text = "ㅇ 2.2절 참조 및 버전 3.1.4 기반 소프트웨어"
+        out, n = scrub_part_artifacts(text)
+        assert n == 0 and out == text

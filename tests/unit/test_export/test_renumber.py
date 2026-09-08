@@ -88,3 +88,16 @@ class TestPoolBasedMapping:
         c1 = uuid4()
         out = renumber_content("본문 (출처 9)", [], {c1: 10}, pool_chunk_ids=[str(c1)])
         assert "출처" not in out
+
+
+class TestInheritedTagConversion:
+    def test_global_tags_become_source_markers(self):
+        c1 = uuid4()
+        out = renumber_content(
+            "앞 절 값 1.8(자료 G7) 병기(자료 G7, G31) 자기 근거(출처 1)",
+            [],
+            {c1: 5},
+            pool_chunk_ids=[str(c1)],
+        )
+        assert "(출처 7)" in out and "(출처 7, 31)" in out and "(출처 5)" in out
+        assert "자료 G" not in out
