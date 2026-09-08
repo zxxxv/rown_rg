@@ -1126,7 +1126,8 @@ def auto_select_survivors(state: ProjectState) -> ProjectState:
 
 
 def overlay_working_copy(
-    state: ProjectState, working: dict[UUID, tuple[str, list[UUID]]]
+    state: ProjectState,
+    working: dict[UUID, tuple[str, list[UUID]] | tuple[str, list[UUID], dict]],
 ) -> ProjectState:
     """sections 행(작업 사본)을 후보 draft 위에 덮어쓴다 — 행 내용이 항상 우선.
 
@@ -1136,12 +1137,18 @@ def overlay_working_copy(
     후보가 없는 절(전멸, 또는 QA 게이트 제거 후 크래시 복구로 후보 자체가 소실)에
     행 내용이 있으면 합성 후보로 승격+선택 기록해 조립에 포함시킨다 — plan 기준
     순회라 sections 행만으로도 조립 가능한 상태를 재구성할 수 있다.
+
+    행에 meta가 딸려 오면(세 번째 원소) 이 라운드 메모리에 없는 절의 meta로 쓴다 —
+    근거 풀·재번호 흔적(citation_chunks)이 있어야 조립이 그 절을 다시 재번호하지
+    않고, 저장이 행 meta를 빈 값으로 덮지 않는다(2026-09-08 E5: 재개 조립이 1.1~2.2를
+    세 번 재번호해 인용 12개→5개, 풀·대장·누적 지표 전부 유실).
     """
     if not working and not state.section_candidates:
         return state
     by_sec = {cs.section_id: cs for cs in state.section_candidates}
     updated = state
     new_sets: list[SectionCandidateSet] = []
+    carried_meta: dict[UUID, dict] = {}
     for plan in state.section_plan:
         cset = by_sec.pop(plan.section_id, None)
         row = working.get(plan.section_id)
@@ -1149,7 +1156,14 @@ def overlay_working_copy(
             if cset is not None:
                 new_sets.append(cset)
             continue
-        content, cited = row
+        content, cited = row[0], row[1]
+        row_meta = row[2] if len(row) > 2 and isinstance(row[2], dict) else None
+        if row_meta:
+            # 행이 기억하는 것이 바닥, 이 라운드가 새로 안 것이 위.
+            carried_meta[plan.section_id] = {
+                **row_meta,
+                **(state.section_meta.get(plan.section_id) or {}),
+            }
         if cset is not None and cset.candidates:
             new_sets.append(
                 cset.model_copy(
@@ -1177,6 +1191,8 @@ def overlay_working_copy(
             updated = updated.record_selection(plan.section_id, cand.candidate_id)
     # plan 밖 후보는 그대로 유지(방어 — 정상 흐름에선 발생하지 않는다)
     new_sets.extend(by_sec.values())
+    if carried_meta:
+        updated = updated.with_section_meta(carried_meta)
     return updated.with_section_candidates(new_sets)
 
 

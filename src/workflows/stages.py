@@ -2052,7 +2052,12 @@ async def _default_working_copy(project_id) -> dict:
             .scalars()
             .all()
         )
-    return {r.id: (r.content, [_uuid.UUID(str(x)) for x in r.source_ids]) for r in rows}
+    # 행 meta도 같이 — 조립이 이 행을 덮어쓸 때 근거 풀·재번호 흔적을 알아야 한다
+    # (모르면 이미 전역 번호인 본문을 다시 재번호해 인용을 부순다, 2026-09-08 E5).
+    return {
+        r.id: (r.content, [_uuid.UUID(str(x)) for x in r.source_ids], dict(r.meta or {}))
+        for r in rows
+    }
 
 
 async def _default_sections_cleaner(project_id) -> None:

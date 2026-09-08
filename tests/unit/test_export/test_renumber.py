@@ -4,7 +4,65 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from src.services.sections.renumber import renumber_content
+from src.core.state import ProjectState
+from src.core.types import SectionCandidate, SectionCandidateSet, SectionDraft, SectionPlan
+from src.services.sections import renumber as renumber_mod
+from src.services.sections.renumber import renumber_content, renumber_state
+
+
+class TestRenumberStateIdempotent:
+    """조립 재번호는 한 번만 - 이미 전역 번호인 절(citation_chunks 흔적)은 건너뛴다.
+
+    E5(2026-09-08): 미완성 게이트에서 죽은 뒤 재개된 조립이 완성 절 4개를 매번 다시
+    재번호해(전역 번호를 로컬로 읽음) 인용 12개→5개로 무너뜨렸다."""
+
+    async def test_already_global_section_untouched_fresh_section_renumbered(self, monkeypatch):
+        c1, c2 = uuid4(), uuid4()
+
+        async def fake_map(project_id, chunk_ids):
+            return {c1: 7, c2: 3}
+
+        monkeypatch.setattr(renumber_mod, "build_chunk_to_global", fake_map)
+        done = SectionPlan(chapter_number=1, section_number=1, title="완성")
+        fresh = SectionPlan(chapter_number=1, section_number=2, title="신규")
+        d_done = SectionDraft(
+            section_id=done.section_id, content="이미 전역(출처 7)", cited_chunk_ids=[c1]
+        )
+        d_fresh = SectionDraft(
+            section_id=fresh.section_id, content="로컬 번호(출처 2)", cited_chunk_ids=[c1, c2]
+        )
+        cs_done = SectionCandidateSet(
+            section_id=done.section_id, candidates=[SectionCandidate(draft=d_done)]
+        )
+        cs_fresh = SectionCandidateSet(
+            section_id=fresh.section_id, candidates=[SectionCandidate(draft=d_fresh)]
+        )
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="t",
+            section_plan=[done, fresh],
+            section_candidates=[cs_done, cs_fresh],
+            section_meta={
+                done.section_id: {"pool_chunk_ids": [str(c1)], "citation_chunks": {"7": [str(c1)]}},
+                fresh.section_id: {"pool_chunk_ids": [str(c1), str(c2)]},
+            },
+        )
+        state = state.record_selection(done.section_id, cs_done.candidates[0].candidate_id)
+        state = state.record_selection(fresh.section_id, cs_fresh.candidates[0].candidate_id)
+
+        out = await renumber_state(state)
+        drafts = {d.section_id: d for d in out.selected_drafts()}
+        # 두 번 돌려도 그대로 - 전역 7을 로컬 7로 읽어 지우거나 바꾸지 않는다
+        assert drafts[done.section_id].content == "이미 전역(출처 7)"
+        assert out.section_meta[done.section_id]["citation_chunks"] == {"7": [str(c1)]}
+        # 신규 절은 풀 기준으로 로컬 2 → c2 → 전역 3
+        assert drafts[fresh.section_id].content == "로컬 번호(출처 3)"
+        assert out.section_meta[fresh.section_id]["citation_chunks"] == {"3": [str(c2)]}
+        # 한 번 더 돌려도 멱등
+        again = await renumber_state(out)
+        assert {d.section_id: d.content for d in again.selected_drafts()} == {
+            d.section_id: d.content for d in out.selected_drafts()
+        }
 
 
 class TestRenumberContent:

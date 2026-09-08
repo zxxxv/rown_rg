@@ -477,7 +477,10 @@ async def _rehydrate_qa_selection(
         .scalars()
         .all()
     )
-    working = {row.id: (row.content, [uuid.UUID(str(s)) for s in row.source_ids]) for row in rows}
+    working = {
+        row.id: (row.content, [uuid.UUID(str(s)) for s in row.source_ids], dict(row.meta or {}))
+        for row in rows
+    }
     return overlay_working_copy(state, working)
 
 

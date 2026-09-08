@@ -575,6 +575,35 @@ class TestOverlayWorkingCopy:
         assert state.section_candidates[0].candidates[0].draft.content == "후보0"
         assert state.section_candidates[1].candidates[0].draft.content == "후보0"
 
+    def test_row_meta_carried_when_round_has_none(self):
+        """행 meta(근거 풀·재번호 흔적)가 이 라운드에 없는 절의 meta가 된다 - 라운드가 안 것이 위.
+
+        E5(2026-09-08): 재개 조립이 행 meta를 모른 채 완성 절을 다시 재번호해 인용을 부쉈다."""
+        s1 = SectionPlan(chapter_number=1, section_number=1, title="개요")
+        s2 = SectionPlan(chapter_number=1, section_number=2, title="현황")
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="t",
+            section_plan=[s1, s2],
+            section_candidates=[_candset(s1.section_id), _candset(s2.section_id)],
+            section_meta={s2.section_id: {"evidence_count": 9}},
+        )
+        row_meta = {"pool_chunk_ids": ["a"], "citation_chunks": {"3": ["a"]}, "evidence_count": 4}
+        state = overlay_working_copy(
+            state,
+            {
+                s1.section_id: ("본문 하나(출처 3)", [], row_meta),
+                s2.section_id: ("본문 둘(출처 5)", [], row_meta),
+            },
+        )
+        assert state.section_meta[s1.section_id] == row_meta
+        # 라운드가 이미 아는 값은 행이 덮지 않는다
+        assert state.section_meta[s2.section_id]["evidence_count"] == 9
+        assert state.section_meta[s2.section_id]["citation_chunks"] == {"3": ["a"]}
+        # 옛 2-튜플 호출은 그대로 된다
+        state = overlay_working_copy(state, {s1.section_id: ("고친 본문", [])})
+        assert state.section_candidates[0].candidates[0].draft.content == "고친 본문"
+
     def test_filled_empty_section_promoted_and_selected(self):
         s1 = SectionPlan(chapter_number=1, section_number=1, title="개요")
         empty = SectionCandidateSet(section_id=s1.section_id, candidates=[])

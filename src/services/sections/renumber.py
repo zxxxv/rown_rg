@@ -210,6 +210,7 @@ async def renumber_state(state: ProjectState) -> ProjectState:
 
     new_sets = []
     meta: dict[UUID, dict] = {}
+    n_skipped = 0
     for cset in state.section_candidates:
         chosen = state.section_selections.get(cset.section_id)
         new_cands = []
@@ -217,6 +218,15 @@ async def renumber_state(state: ProjectState) -> ProjectState:
             if cand.candidate_id == chosen:
                 cited = list(cand.draft.cited_chunk_ids)
                 prior = dict(state.section_meta.get(cset.section_id) or {})
+                if prior.get("citation_chunks"):
+                    # 이미 전역 번호다 — citation_chunks는 재번호가 남기는 유일한 흔적이라
+                    # 이게 있으면 그 본문은 이 함수(또는 재작성 저장)를 한 번 거쳤다.
+                    # 다시 돌리면 전역 번호를 로컬로 읽어 인용이 통째로 뒤바뀐다
+                    # (2026-09-08 E5: 미완성 게이트 뒤 재개 조립이 완성 절을 세 번 재번호).
+                    n_skipped += 1
+                    meta[cset.section_id] = prior
+                    new_cands.append(cand)
+                    continue
                 # 풀 기반 매핑(정본): 로컬 n = 근거팩 n번째. 첫 등장 순서 규약은
                 # 소거층의 줄 삭제에 밀려 절 전체가 오귀속됐다(2026-09-08 E3 실사고).
                 pool = prior.get("pool_chunk_ids") or None
@@ -250,6 +260,7 @@ async def renumber_state(state: ProjectState) -> ProjectState:
         "citations.renumbered",
         project_id=str(state.project_id),
         n_chunks=len(chunk_to_global),
+        n_already_global=n_skipped,
     )
     return state.model_copy(update={"section_candidates": new_sets}).with_section_meta(meta)
 
