@@ -176,6 +176,7 @@ async def run_write_loop(
     chunk_to_global_fn: Callable[[set[UUID]], Awaitable[dict[UUID, int]]] | None = None,
     full_plan: Sequence[SectionPlan] | None = None,
     resume_texts: dict[UUID, str] | None = None,
+    instruction: str = "",
 ) -> ProjectState:
     """section_plan의 각 섹션을 검색→후보 생성→정적 게이트로 처리해 state에 적재.
 
@@ -183,6 +184,10 @@ async def run_write_loop(
     문서 전체 순서, resume_texts는 건너뛴 완성 절의 본문(절 id → 본문)이다 — 누적 전문
     스택과 절 간 소거가 앞 절을 알아야 하므로 이 둘이 없으면 재개 라운드의 첫 절이
     앞 절을 하나도 못 받는다(2026-09-08 E5 실사고: 크레딧 소진 뒤 재개 경로 점검).
+
+    instruction은 사람이 그 자리에서 준 편집 지시다(절 재작성 경로). 작성 방향 위에
+    "최우선"으로 얹고 검색 재채점 앵커에도 병합한다 — 프롬프트에만 넣으면 지시에 맞는
+    청크가 근거 풀에 안 들어와 모델이 지시를 못 따르거나 근거 없이 쓴다(2026-08-14 결정).
 
     검색은 주입된 retrieve로, 생성은 generate_section_candidates(client 주입 가능)로.
     섹션별 WriterContext가 페르소나·방향·분량 목표를 프롬프트에 주입하고, 에이전트
@@ -330,13 +335,20 @@ async def run_write_loop(
             # 설계 검토에서 승인된 실행 계획 — 게이트가 보여준 계획대로 쓰게 하는 계약.
             # 이 주입이 없으면 계획은 화면 장식이고 작성기는 계획을 본 적 없는 채로 쓴다.
             ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))
+        # 사람이 준 편집 지시 — 계획 뒤에 얹어 "최우선"이 마지막에 남는다.
+        search_plan = section
+        if instruction.strip():
+            extra = f"편집 지시(최우선 반영): {instruction.strip()}"
+            ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, extra) if x))
+            merged = " — ".join(p for p in (section.direction.strip(), instruction.strip()) if p)
+            search_plan = section.model_copy(update={"direction": merged})
         if chain_mode != "off":
             # 서사 사슬 주입 — 스케줄러의 사슬 의존 때문에 이 시점엔 앞 절 요약이
             # 전부 적립돼 있다(요약 실패 절만 빠지고, 그 절은 없는 채로 진행).
             chain_note = format_chain_injection(_chain_prior(section))
             if chain_note:
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, chain_note) if x))
-        chunks = await retrieve(section)
+        chunks = await retrieve(search_plan)
         if section.builds_on:
             # 사실 대장 주입 — 앞 배치가 적립한 확정값을 구조화된 형태로 싣는다.
             # 서술 요약으로 잇는 실험은 무근거 +39% 순손해였다(services/ledger 참조).

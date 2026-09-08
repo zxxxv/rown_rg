@@ -300,6 +300,9 @@ class SectionRewriteRequest(BaseModel):
     instruction: str = Field(
         "", max_length=2000, description="AI 재작성 지시(빈 문자열이면 근거 기반 단순 재작성)"
     )
+    # 켜면 지시를 그 절의 작성 방향(목차)에 병합해 저장한다 - 다음 재작성에도 적용되고,
+    # 목차 편집 화면과 검토 화면이 같은 계약을 보게 된다(2026-09-08 일원화).
+    save_instruction: bool = False
 
 
 class SectionBlockRewriteRequest(BaseModel):

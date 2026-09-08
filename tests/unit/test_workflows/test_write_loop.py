@@ -730,6 +730,53 @@ class TestNarrativeChain:
 # ---------- 누적 전문 전달 (실험 E: 전면 순차 + 앞 절 전문 스택) ----------
 
 
+class TestRewriteInstruction:
+    """절 재작성의 편집 지시 — 작성 루프가 직접 받는다(2026-09-08 엔진 일원화).
+
+    지시는 프롬프트(최우선 문구)와 검색 재채점 앵커(direction) 둘 다에 들어가야 한다.
+    프롬프트에만 넣으면 지시에 맞는 청크가 근거 풀에 없어 근거 없이 쓰게 된다."""
+
+    async def test_instruction_reaches_prompt_and_search(self):
+        s1 = SectionPlan(
+            chapter_number=1, section_number=1, title="현황", direction="현황을 정리하라"
+        )
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=[s1])
+        seen: list[str] = []
+
+        async def retrieve(section):
+            seen.append(section.direction)
+            return [
+                RetrievedChunk(chunk_id=uuid4(), source_id=uuid4(), content="근거 " * 50, score=0.9)
+            ]
+
+        stub = _StubClient("본문 서술이 이어집니다. " * 30)
+        await run_write_loop(
+            state, retrieve=retrieve, client=stub, n=1, instruction="일본 사례를 보강해줘"
+        )
+        prompt = " ".join(m.content for m in stub.calls[0].messages)
+        assert "편집 지시(최우선 반영): 일본 사례를 보강해줘" in prompt
+        # 검색은 병합된 방향으로 — 원래 방향은 유지하고 지시를 덧댄다
+        assert seen == ["현황을 정리하라 — 일본 사례를 보강해줘"]
+
+    async def test_no_instruction_leaves_plan_untouched(self):
+        s1 = SectionPlan(
+            chapter_number=1, section_number=1, title="현황", direction="현황을 정리하라"
+        )
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=[s1])
+        seen: list[str] = []
+
+        async def retrieve(section):
+            seen.append(section.direction)
+            return [
+                RetrievedChunk(chunk_id=uuid4(), source_id=uuid4(), content="근거 " * 50, score=0.9)
+            ]
+
+        stub = _StubClient("본문 서술이 이어집니다. " * 30)
+        await run_write_loop(state, retrieve=retrieve, client=stub, n=1)
+        assert seen == ["현황을 정리하라"]
+        assert "편집 지시" not in " ".join(m.content for m in stub.calls[0].messages)
+
+
 class TestCumulativeContext:
     def _chunk(self) -> RetrievedChunk:
         return RetrievedChunk(

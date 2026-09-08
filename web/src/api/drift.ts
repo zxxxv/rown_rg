@@ -97,9 +97,18 @@ export function useRewriteBatch(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: [...driftKeys.detail(projectId), "rewrite-batch", "start"],
-    mutationFn: (input: { sectionIds: string[]; instruction?: string }) =>
+    mutationFn: (input: {
+      sectionIds: string[];
+      instruction?: string;
+      /** 지시를 그 절의 작성 방향에 저장한다 - 다음 재작성에도 적용(2026-09-08 일원화) */
+      saveInstruction?: boolean;
+    }) =>
       apiClient.post<unknown>(`projects/${projectId}/rewrite-batch`, {
-        json: { section_ids: input.sectionIds, instruction: input.instruction ?? "" },
+        json: {
+          section_ids: input.sectionIds,
+          instruction: input.instruction ?? "",
+          save_instruction: input.saveInstruction ?? false,
+        },
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: driftKeys.detail(projectId) });
