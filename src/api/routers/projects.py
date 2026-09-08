@@ -60,6 +60,7 @@ from src.api.schemas.section import (
     InjectionSuspectRead,
     LostEvidenceBlock,
     NumberRelocationRead,
+    ProcessingInfo,
     SectionBlockRewriteRequest,
     SectionCitation,
     SectionContentResponse,
@@ -3600,6 +3601,43 @@ def _evidence_info(row: Section) -> EvidenceInfo:
     )
 
 
+def _str_list(value: object, limit: int = 40) -> list[str]:
+    """meta 목록 값을 화면용 문자열 목록으로 - 옛 절의 int 카운트(cross_dedup_removed)는 빈 목록."""
+    if not isinstance(value, list):
+        return []
+    return [str(v) for v in value if isinstance(v, str) and v.strip()][:limit]
+
+
+def _processing_info(row: Section) -> ProcessingInfo:
+    """작성 뒤 결정층 처리 내역(sections.meta) → 화면용 - 지운 것은 실물까지 싣는다.
+
+    citation_repair는 교정층 감사 요약(removed/fixed/held)이라 본문이 실제로 바뀐
+    removed·fixed만 센다(held는 손대지 않은 것).
+    """
+    meta = row.meta or {}
+    stacked = meta.get("cumulative_stacked")
+    repair = meta.get("citation_repair")
+    repairs = 0
+    if isinstance(repair, dict):
+        repairs = sum(
+            len(v) for k, v in repair.items() if k in ("removed", "fixed") and isinstance(v, list)
+        )
+    conj = meta.get("conjunctions_tidied")
+    parts = meta.get("part_artifacts_scrubbed")
+    return ProcessingInfo(
+        cumulative=isinstance(stacked, int),
+        stacked=stacked if isinstance(stacked, int) else None,
+        folded=_str_list(meta.get("cumulative_folded")),
+        memo_scrubbed=_str_list(meta.get("memo_scrubbed")),
+        cross_dedup_removed=_str_list(meta.get("cross_dedup_removed")),
+        antecedent_restored=_str_list(meta.get("antecedent_restored")),
+        table_dedup_removed=_str_list(meta.get("table_dedup_removed")),
+        conjunctions_tidied=conj if isinstance(conj, int) else 0,
+        part_artifacts_scrubbed=parts if isinstance(parts, int) else 0,
+        citation_repairs=repairs,
+    )
+
+
 # 마크다운 표의 구분행("|---|---|") — 표 하나당 정확히 한 줄이라 표 수를 센다.
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$", re.MULTILINE)
 
@@ -3663,6 +3701,7 @@ def _section_content(
         level=row.level,
         citations=cites,
         evidence=_evidence_info(row),
+        processing=_processing_info(row),
         figures=_section_figures(row, cites),
         locked=row.locked,
         evidence_lost=[

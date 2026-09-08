@@ -288,10 +288,21 @@ async def run_write_loop(
     # 주입 경고 임시 보관 — section_meta가 검색 뒤에야 만들어져 직접 못 적는다.
     ledger_warns: dict[UUID, list[str]] = {}
 
+    # 순차 스케줄(누적 전달)에서는 진행 위치가 곧 남은 시간이라 라벨에 k/N을 싣는다 —
+    # 병렬에서는 절 4개가 동시에 떠 있어 위치가 뜻이 없다.
+    n_sections = len(state.section_plan)
+    pos_by_id = {s.section_id: i + 1 for i, s in enumerate(state.section_plan)}
+
+    def _step_label(section: SectionPlan) -> str:
+        head = f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}"
+        if cumulative_on or sequential_on:
+            return f"{head} ({pos_by_id.get(section.section_id, 0)}/{n_sections})"
+        return head
+
     async def _process_section(section: SectionPlan) -> SectionCandidateSet:
         # 절 단위 취소 지점 — 세마포어 대기 중이던 절도 시작 전에 여기서 멈춘다.
         cancel.raise_if_cancelled(pid)
-        label = f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}"
+        label = _step_label(section)
         emit_step(pid, "writing", label, "started")
         ctx = build_writer_context(section, analyst_catalog, rules)
         note = design_plan_note(state, section)
@@ -800,12 +811,7 @@ async def run_write_loop(
         meta = section_meta.setdefault(section.section_id, {})
         meta["write_failed"] = True
         meta["fail_detail"] = f"{kind}: {exc}"
-        emit_step(
-            pid,
-            "writing",
-            f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}",
-            "failed",
-        )
+        emit_step(pid, "writing", _step_label(section), "failed")
         if draft_store is not None:
             # 실패 절도 행으로 남긴다(status=failed·빈 본문) — 미리보기가
             # '이 절은 비었음'을 정직하게 보여주고 재작성 진입점이 된다.

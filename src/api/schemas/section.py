@@ -68,6 +68,31 @@ class EvidenceInfo(BaseModel):
     plan_failed: bool = False
 
 
+class ProcessingInfo(BaseModel):
+    """작성 뒤 결정층이 이 절에 한 일(sections.meta) - 지운 것은 실물까지 노출한다.
+
+    누적 문맥·절 간 소거·메모 소거·표 참조화·교정층은 전부 본문을 말없이 바꾼다.
+    바뀐 것이 화면에 안 보이면 결정층이 조용히 틀려도 사람이 못 잡는다(조용한
+    삭제 금지 계약, 2026-09-01). 옛 절은 기록이 없어 전부 빈 값이다.
+    """
+
+    # 앞 절 전문을 받아 순차로 쓴 절(누적 문맥). stacked=전문으로 실린 앞 절 수,
+    # folded=창 예산 때문에 요지만 실린 앞 절 라벨.
+    cumulative: bool = False
+    stacked: int | None = None
+    folded: list[str] = Field(default_factory=list)
+    # 본문에서 지운 회피 메모 실물("(출처 n 미해당 ...)" 류)
+    memo_scrubbed: list[str] = Field(default_factory=list)
+    # 앞 절과 겹쳐 걷어낸 문장 / 지시어가 끊겨 되살린 문장 / 참조로 접은 표
+    cross_dedup_removed: list[str] = Field(default_factory=list)
+    antecedent_restored: list[str] = Field(default_factory=list)
+    table_dedup_removed: list[str] = Field(default_factory=list)
+    # 건수만 있는 것들 - 접속사 정리·파트 번호 잔재·출처 표기 교정
+    conjunctions_tidied: int = 0
+    part_artifacts_scrubbed: int = 0
+    citation_repairs: int = 0
+
+
 class FigurePlaceholder(BaseModel):
     """이 절에 들어갈 그림 자리표시자 — 한글 산출물에만 있던 것을 화면에도 알린다.
 
@@ -102,6 +127,8 @@ class SectionContentResponse(BaseModel):
     level: int
     citations: list[SectionCitation] = Field(default_factory=list)
     evidence: EvidenceInfo = Field(default_factory=EvidenceInfo)
+    # 작성 뒤 결정층 처리 내역 - 배지·펼침으로 보여 준다.
+    processing: ProcessingInfo = Field(default_factory=ProcessingInfo)
     figures: list[FigurePlaceholder] = Field(default_factory=list)
     # 잠근 절 - AI 재작성 경로가 막힌다(0048). 사람의 직접 편집은 그대로.
     locked: bool = False

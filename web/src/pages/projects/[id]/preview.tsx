@@ -44,6 +44,7 @@ import {
 import type {
   ChapterNode,
   FigurePlaceholder,
+  ProcessingInfo,
   SectionCitation,
   SectionNode,
   SectionStatus,
@@ -103,6 +104,113 @@ const WARNING_LABEL: Record<string, string> = {
   uncited_claims: "무근거 주장",
   renderable: "렌더 가능",
 };
+
+/** 결정층이 이 절을 손본 건수 - 배지 숫자와 펼침 목록이 같은 눈금을 쓴다. */
+function processingCount(p: ProcessingInfo): number {
+  return (
+    p.memo_scrubbed.length +
+    p.cross_dedup_removed.length +
+    p.antecedent_restored.length +
+    p.table_dedup_removed.length +
+    p.conjunctions_tidied +
+    p.part_artifacts_scrubbed +
+    p.citation_repairs
+  );
+}
+
+/** 절 헤더 배지 - 누적 문맥으로 쓴 절인지, 작성 뒤 자동 정리가 몇 건인지.
+ *
+ * 순차·누적 작성으로 바뀐 뒤 절이 앞 절을 얼마나 보고 썼는지가 검토의 전제가 됐다
+ * (창 예산에 걸려 요지만 받은 절은 앞 절 수치를 새로 지어낼 위험이 크다). */
+function ProcessingBadges({ processing }: { processing: ProcessingInfo }) {
+  const count = processingCount(processing);
+  return (
+    <>
+      {processing.cumulative ? (
+        <Badge
+          variant="secondary"
+          title={
+            processing.folded.length > 0
+              ? `앞 절 전문을 받아 순차로 쓴 절입니다. 창 예산 때문에 요지만 받은 절: ${processing.folded.join(", ")}`
+              : "앞 절 전문을 받아 순차로 쓴 절입니다"
+          }
+        >
+          앞 절 {processing.stacked ?? 0}개 이어 씀
+          {processing.folded.length > 0 ? ` · 요지 ${processing.folded.length}` : ""}
+        </Badge>
+      ) : null}
+      {count > 0 ? (
+        <Badge
+          variant="outline"
+          className="font-normal"
+          title="작성 뒤 결정층이 손본 내역입니다 - 본문 위 '자동 정리' 펼침에서 실물을 봅니다"
+        >
+          자동 정리 {count}건
+        </Badge>
+      ) : null}
+    </>
+  );
+}
+
+/** 결정층 처리 내역 펼침 - 지운 문장·메모·표는 실물을, 나머지는 건수를 보인다.
+ *
+ * 결정층은 본문을 말없이 바꾼다. 바뀐 것이 안 보이면 결정층이 조용히 틀려도
+ * 사람이 못 잡는다(조용한 삭제 금지). 그래서 지운 실물을 그대로 늘어놓는다. */
+function ProcessingNotes({ processing }: { processing: ProcessingInfo }) {
+  const count = processingCount(processing);
+  if (count === 0 && !processing.cumulative) return null;
+  const counts: string[] = [];
+  if (processing.conjunctions_tidied > 0)
+    counts.push(`접속사 정리 ${processing.conjunctions_tidied}곳`);
+  if (processing.part_artifacts_scrubbed > 0)
+    counts.push(`파트 번호 잔재 제거 ${processing.part_artifacts_scrubbed}곳`);
+  if (processing.citation_repairs > 0)
+    counts.push(`출처 표기 교정 ${processing.citation_repairs}건`);
+  const lists: Array<{ label: string; items: string[] }> = [
+    { label: "회피 메모 소거", items: processing.memo_scrubbed },
+    { label: "앞 절과 겹쳐 걷어낸 문장", items: processing.cross_dedup_removed },
+    { label: "지시어가 끊겨 되살린 문장", items: processing.antecedent_restored },
+    { label: "앞 절 표와 같아 참조로 접은 표", items: processing.table_dedup_removed },
+  ].filter((g) => g.items.length > 0);
+  return (
+    <details className="group border-b border-border bg-bg-secondary px-6 py-2.5">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-fg">
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-fg-tertiary" aria-hidden />
+        자동 정리 {count}건
+        {processing.cumulative
+          ? ` · 앞 절 ${processing.stacked ?? 0}개 전문을 받아 작성${
+              processing.folded.length > 0 ? ` (요지만 받은 절 ${processing.folded.length})` : ""
+            }`
+          : ""}
+        <span className="ml-auto text-fg-tertiary group-open:hidden">펼치기</span>
+        <span className="ml-auto hidden text-fg-tertiary group-open:inline">접기</span>
+      </summary>
+      <div className="mt-2 flex flex-col gap-2 text-xs text-fg-secondary">
+        {processing.cumulative && processing.folded.length > 0 ? (
+          <p>
+            요지만 받은 앞 절: {processing.folded.join(", ")} - 이 절들의 수치는 새로 인용하지 않고
+            참조로만 잇도록 지시했습니다.
+          </p>
+        ) : null}
+        {counts.length > 0 ? <p>{counts.join(" · ")}</p> : null}
+        {lists.map((g) => (
+          <div key={g.label}>
+            <p className="font-medium text-fg">
+              {g.label} {g.items.length}건
+            </p>
+            <ul className="mt-0.5 flex flex-col gap-0.5 pl-3">
+              {g.items.map((item) => (
+                <li key={`${g.label}:${item}`} className="list-disc break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 /** 보고서 통합 작업공간 - 미리보기·본문 검토(QA)·편집을 한 화면으로(2026-08-07).
  *
@@ -861,6 +969,7 @@ function ChapterSectionBlock({
               자료 부족
             </Badge>
           ) : null}
+          {query.data ? <ProcessingBadges processing={query.data.processing} /> : null}
         </h3>
         <Button variant="ghost" size="sm" onClick={onOpen}>
           <Pencil className="mr-1 h-4 w-4" />
@@ -1407,6 +1516,7 @@ function SectionView({
               자료 부족
             </Badge>
           ) : null}
+          <ProcessingBadges processing={data.processing} />
           {data.qa_status === "passed" ? (
             <Badge variant="default" className="bg-bg-success text-fg-success">
               QA 통과
@@ -1539,6 +1649,8 @@ function SectionView({
           </p>
         </div>
       ) : null}
+
+      <ProcessingNotes processing={data.processing} />
 
       {qaWarnings.length > 0 ? (
         <div className="flex flex-col gap-1.5 border-b border-fg-warning/30 bg-bg-warning px-6 py-3">
