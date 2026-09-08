@@ -120,6 +120,31 @@ def test_table_row_entry_requires_column_name_and_skips_name_columns():
     assert len(injected_value_findings(rows, config)) == 1
 
 
+def test_ambiguous_metric_with_many_values_is_not_judged():
+    """같은 (지표명, 열)에 값이 여럿(표 '축' 열)이면 어느 값이 정답인지 몰라 대조하지 않는다."""
+    p1 = SectionPlan(chapter_number=4, section_number=2, title="후보")
+    p2 = SectionPlan(chapter_number=4, section_number=3, title="추진", builds_on=["4.2"])
+    config = config_with_plan({}, [p1, p2])
+    e1 = {
+        **_entry(),
+        "section_ref": "4.2",
+        "metric": "전기용융로 축",
+        "value": "4.749",
+        "unit": None,
+        "qualifiers": {"열": "종합점수"},
+    }
+    e2 = {**e1, "value": "4.564"}
+    rows = _rows(
+        [p1, p2],
+        [
+            "| 전기용융로 축 | 4.749 |\n| 전기용융로 축 | 4.564 |",
+            "ㅇ 전기용융로 축 최상위 후보의 종합점수는 4.749로 확인됨",
+        ],
+        [{"ledger_entries": [e1, e2]}, {}],
+    )
+    assert injected_value_findings(rows, config) == []
+
+
 def test_no_violation_when_value_matches():
     p1 = SectionPlan(chapter_number=2, section_number=2, title="수요")
     p2 = SectionPlan(chapter_number=4, section_number=3, title="추진", builds_on=["2.2"])

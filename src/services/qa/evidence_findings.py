@@ -611,6 +611,14 @@ def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list
             continue
         entries, _ = select_for_refs(refs, ledger_by_label)
         lines = [ln for ln in (row.content or "").split("\n") if ln.strip()]
+        # 같은 (지표명, 열)에 값이 여럿이면 지표명이 행을 특정하지 못하는 것이다 — 표의 '축'
+        # 열처럼 여러 행이 같은 라벨을 쓰는 경우("전기용융로" 종합점수 4.749·4.564·…, E5).
+        # 어느 값이 정답인지 모르므로 대조하지 않는다.
+        values_by_key: dict[tuple[str, str], set[str]] = {}
+        for e in entries:
+            q = e.get("qualifiers") if isinstance(e.get("qualifiers"), dict) else {}
+            key = (str(e.get("metric") or "").strip(), str(q.get("열") or "").strip())
+            values_by_key.setdefault(key, set()).add(str(e.get("value") or "").strip())
         violations: list[str] = []
         for e in entries:
             metric = str(e.get("metric") or "").strip()
@@ -621,6 +629,8 @@ def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list
             if len(metric) < _INJECT_MIN_METRIC_CHARS or not re.search(r"\d", value):
                 continue
             if column and _NAME_COLUMN_RE.search(column):
+                continue
+            if len(values_by_key.get((metric, column), set())) > 1:
                 continue
             hit_lines = [ln for ln in lines if metric in ln]
             if column and not unit:
