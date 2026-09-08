@@ -261,3 +261,13 @@ class TestWidgetTokens2026_08_27:
     def test_related_articles_short(self) -> None:
         content = "## Related Articles\n01 July 2026\n30 June 2026\n## Related Articles"
         assert boilerplate_kind(content) == "사이트 메뉴"
+
+
+def test_가운뎃점_점선_그림목차도_잡는다() -> None:
+    """한글 문서의 그림·표 목차는 가운뎃점으로 잇는다(2026-09-08 E4: 59k자 표가 풀에 실림)."""
+    toc = (
+        "| 그림 Ⅰ-1 | 기술 성숙도 변화 ·············· | 6 |\n"
+        "| 그림 Ⅰ-2 | 감응도 및 영향력 계수 ·············· | 7 |\n"
+        "| 그림 Ⅰ-3 | 조강 생산 추이 ·············· | 9 |"
+    )
+    assert boilerplate_kind(toc) == "문서 목차"

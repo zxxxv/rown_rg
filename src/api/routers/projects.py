@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import re
 from collections.abc import Awaitable
@@ -62,6 +63,7 @@ from src.api.schemas.section import (
     InjectionSuspectRead,
     LostEvidenceBlock,
     NumberRelocationRead,
+    ProcessingInfo,
     SectionBlockRewriteRequest,
     SectionCitation,
     SectionContentResponse,
@@ -528,6 +530,8 @@ async def get_preset_detail(
                         key_points=list(s.key_points),
                         agents=list(s.agents),
                         builds_on=list(s.builds_on),
+                        patent_keyword=getattr(s, "patent_keyword", "") or "",
+                        patent_keyword_en=getattr(s, "patent_keyword_en", "") or "",
                     )
                     for s in ch.sections
                 ],
@@ -1395,11 +1399,64 @@ async def _apply_section_rewrite(
     )
 
 
+async def persist_instruction(
+    session: AsyncSession, project: Project, row: Section, instruction: str
+) -> bool:
+    """편집 지시를 그 절의 작성 방향에 붙여 저장 — 다음부터는 계약이 된다.
+
+    지시 칸은 원래 1회용이라 같은 요구("수치를 더 촘촘히")를 재작성할 때마다 다시
+    타이핑해야 했고, 목차의 작성 방향과 검토 화면의 지시가 서로를 몰랐다. 토글을 켜면
+    두 진입점이 같은 문장을 보게 병합한다(2026-09-08 일원화). 계획 정본(_section_plan)과
+    목차(outline) 둘 다 고쳐야 다음 목차 편집이 옛 문장으로 되돌리지 않는다.
+    """
+    text = instruction.strip()
+    if not text:
+        return False
+    config = copy.deepcopy(dict(project.config or {}))
+    changed = False
+
+    def _merge(current: str) -> str | None:
+        cur = (current or "").strip()
+        if text in cur:
+            return None  # 같은 지시를 두 번 저장하지 않는다
+        return f"{cur} — {text}" if cur else text
+
+    plan_items = config.get(SECTION_PLAN_KEY)
+    if isinstance(plan_items, list):
+        for item in plan_items:
+            if isinstance(item, dict) and str(item.get("section_id")) == str(row.id):
+                merged = _merge(str(item.get("direction") or ""))
+                if merged is not None:
+                    item["direction"] = merged
+                    changed = True
+    outline = config.get("outline")
+    if isinstance(outline, dict):
+        for chapter in outline.get("chapters") or []:
+            for sec in (chapter or {}).get("sections") or []:
+                if isinstance(sec, dict) and str(sec.get("id")) == str(row.id):
+                    merged = _merge(str(sec.get("direction") or ""))
+                    if merged is not None:
+                        sec["direction"] = merged
+                        changed = True
+    if not changed:
+        return False
+    project.config = config
+    await session.flush()
+    logger.info(
+        "rewrite.instruction_saved",
+        project_id=str(project.id),
+        section=f"{row.chapter_number}.{row.section_number}",
+    )
+    return True
+
+
 class RewriteBatchRequest(BaseModel):
     """미반영 절을 골라 다시 쓰기 — 대상은 사람이 고른다(자동 재작성은 안 한다)."""
 
     section_ids: list[UUID] = Field(min_length=1, max_length=40)
     instruction: str = Field(default="", max_length=500)
+    # 켜면 지시를 그 절의 작성 방향에 병합해 저장한다(다음 재작성에도 적용).
+    save_instruction: bool = False
 
 
 REWRITE_JOB = "rewrite_batch"
@@ -1412,6 +1469,7 @@ async def _rewrite_batch_body(
     job,
     *,
     created_by: UUID | None = None,
+    save_instruction: bool = False,
 ):
     """절을 하나씩 다시 쓴다 — 한 절이 실패해도 나머지는 계속 간다.
 
@@ -1446,6 +1504,10 @@ async def _rewrite_batch_body(
                     )
                     continue
                 job.current = label
+                if save_instruction:
+                    # 저장이 먼저다 — 그래야 이번 재작성부터 새 방향으로 쓰고, 저장한
+                    # 계약과 본문의 plan_hash가 어긋나 '미반영'이 뜨는 일도 없다.
+                    await persist_instruction(session, project, row, instruction)
                 plan = _plan_for_row(project, row)
                 draft = await _section_rewriter(project, plan, instruction)
                 if draft.incomplete_reason or not draft.content.strip():
@@ -1557,7 +1619,12 @@ async def rewrite_batch(
         project.id,
         REWRITE_JOB,
         lambda j: _rewrite_batch_body(
-            project.id, targets, data.instruction, j, created_by=current_user.id
+            project.id,
+            targets,
+            data.instruction,
+            j,
+            created_by=current_user.id,
+            save_instruction=data.save_instruction,
         ),
         total=len(targets),
     )
@@ -3671,6 +3738,43 @@ def _evidence_info(row: Section) -> EvidenceInfo:
     )
 
 
+def _str_list(value: object, limit: int = 40) -> list[str]:
+    """meta 목록 값을 화면용 문자열 목록으로 - 옛 절의 int 카운트(cross_dedup_removed)는 빈 목록."""
+    if not isinstance(value, list):
+        return []
+    return [str(v) for v in value if isinstance(v, str) and v.strip()][:limit]
+
+
+def _processing_info(row: Section) -> ProcessingInfo:
+    """작성 뒤 결정층 처리 내역(sections.meta) → 화면용 - 지운 것은 실물까지 싣는다.
+
+    citation_repair는 교정층 감사 요약(removed/fixed/held)이라 본문이 실제로 바뀐
+    removed·fixed만 센다(held는 손대지 않은 것).
+    """
+    meta = row.meta or {}
+    stacked = meta.get("cumulative_stacked")
+    repair = meta.get("citation_repair")
+    repairs = 0
+    if isinstance(repair, dict):
+        repairs = sum(
+            len(v) for k, v in repair.items() if k in ("removed", "fixed") and isinstance(v, list)
+        )
+    conj = meta.get("conjunctions_tidied")
+    parts = meta.get("part_artifacts_scrubbed")
+    return ProcessingInfo(
+        cumulative=isinstance(stacked, int),
+        stacked=stacked if isinstance(stacked, int) else None,
+        folded=_str_list(meta.get("cumulative_folded")),
+        memo_scrubbed=_str_list(meta.get("memo_scrubbed")),
+        cross_dedup_removed=_str_list(meta.get("cross_dedup_removed")),
+        antecedent_restored=_str_list(meta.get("antecedent_restored")),
+        table_dedup_removed=_str_list(meta.get("table_dedup_removed")),
+        conjunctions_tidied=conj if isinstance(conj, int) else 0,
+        part_artifacts_scrubbed=parts if isinstance(parts, int) else 0,
+        citation_repairs=repairs,
+    )
+
+
 # 마크다운 표의 구분행("|---|---|") — 표 하나당 정확히 한 줄이라 표 수를 센다.
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$", re.MULTILINE)
 
@@ -3734,6 +3838,7 @@ def _section_content(
         level=row.level,
         citations=cites,
         evidence=_evidence_info(row),
+        processing=_processing_info(row),
         figures=_section_figures(row, cites),
         locked=row.locked,
         evidence_lost=[
@@ -4193,48 +4298,17 @@ async def _ledger_for_rewrite(project_id: UUID, plan: SectionPlan) -> tuple[list
 async def _default_section_rewriter(
     project: Project, plan: SectionPlan, instruction: str
 ) -> SectionDraft:
-    """실검색+실LLM으로 한 섹션 재작성. write 파이프라인의 검색기·생성기를 재사용한다.
+    """실검색+실LLM으로 한 섹션 재작성 — **첫 작성과 같은 루프를 1절로** 돌린다.
 
-    모델·페르소나·규칙을 작성 루프와 같은 방식으로 푼다. 전에는 전역 기본 모델로 쓰고
-    페르소나·분량 목표를 통째로 잃었다 - 고급 모드를 골라도 재작성만 표준 모델이었고,
-    그 절만 짧고 성격이 달라졌다(2026-08-11).
+    종전에는 별도 엔진(sections/edit.regenerate_section)이었다. 검색·생성은 같은
+    함수를 썼지만 작성 루프에만 있는 것이 계속 늘어(페르소나·분량 2026-08-11, 차트,
+    정규화, 설계 계획…) 매번 한 항목씩 뒤따라 붙이는 일이 반복됐고, 누적 문맥이
+    기본이 된 뒤로는 다시 쓴 절만 앞 절 전문을 못 보고 쓰게 됐다. 엔진을 하나로
+    합쳐 그 격차를 구조적으로 없앤다(2026-09-08).
     """
-    from src.services.sections.edit import regenerate_section
-    from src.workflows.stages import (
-        _analyst_catalog,
-        _default_retriever_factory,
-        _models_for,
-        _rule_texts,
-        _selected_rule_ids,
-        _term_entries,
-    )
+    from src.services.sections.rewrite_run import rewrite_section_via_loop
 
-    state = ProjectState(
-        project_id=project.id,
-        user_id=project.owner_id,
-        topic=project.topic,
-        preset=project.preset,
-        options=project.config,
-    )
-    models = _models_for(state)
-    retrieve = _default_retriever_factory(state)
-    ledger_entries, ledger_chunks = await _ledger_for_rewrite(project.id, plan)
-    return await regenerate_section(
-        section=plan,
-        retrieve=retrieve,
-        instruction=instruction,
-        model=models["write"],
-        plan_model=models["write_plan"],
-        # 절 재작성도 그 런의 얼린 페르소나로 쓴다 - 공개 에이전트 주인이 그새
-        # 고쳤다고 이미 쓴 절과 다른 목소리가 나오면 안 된다.
-        analyst_catalog=await _analyst_catalog(project.owner_id, state.options),
-        rules=await _rule_texts(project.owner_id, _selected_rule_ids(state)),
-        term_entries=await _term_entries(project.id),
-        ledger_entries=ledger_entries,
-        ledger_chunks=ledger_chunks,
-        user_id=project.owner_id,
-        project_id=project.id,
-    )
+    return await rewrite_section_via_loop(project, plan, instruction)
 
 
 # 주입 지점 — 테스트는 이 전역을 fake로 교체한다(실검색·실LLM 회피).
@@ -4546,8 +4620,20 @@ async def rewrite_section(
     project = await _get_authorized_project(project_id, session, current_user)
     row = await _get_section(session, project.id, section_id)
     _ensure_unlocked(row)
+    if data.save_instruction:
+        # 저장이 먼저다 — 이번 재작성부터 새 방향으로 쓰고 plan_hash도 그 계약으로 찍힌다.
+        await persist_instruction(session, project, row, data.instruction)
     plan = _plan_for_row(project, row)
-    draft = await _section_rewriter(project, plan, data.instruction)
+    from src.services.sections.rewrite_run import RewriteFailed
+
+    try:
+        draft = await _section_rewriter(project, plan, data.instruction)
+    except RewriteFailed as exc:
+        # 정적 게이트가 후보를 전부 떨어뜨렸다 — 기존 본문을 지키고 사유를 그대로 알린다.
+        raise ValidationError(
+            message=f"재작성 결과가 검사를 통과하지 못했습니다 - {exc}",
+            code="REWRITE_INCOMPLETE",
+        ) from exc
     if draft.incomplete_reason or not draft.content.strip():
         # 작성 루프의 완결 게이트(check_complete)와 같은 기준 — max_tokens 컷·refusal
         # 토막을 저장하면 기존 본문만 잃는다. 실패 절 복구 경로가 여기라 더 엄격해야 한다.

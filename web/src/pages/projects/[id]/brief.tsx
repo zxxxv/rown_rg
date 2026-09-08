@@ -20,6 +20,7 @@ import {
   type DesignBriefPayload,
   decideDesignBrief,
   getDesignBrief,
+  type PatentPlan,
   parseDesignBriefPayload,
 } from "@/api/checkpoints";
 import { ApiError } from "@/api/client";
@@ -32,13 +33,9 @@ import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HelpTip } from "@/components/ui/help-tip";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   type DraftChapter,
   draftId,
@@ -65,7 +62,10 @@ function toDraftChapters(sections: BriefSection[]): DraftChapter[] {
       direction: s.direction,
       key_points: s.key_points,
       analysts: s.analysts,
-      builds_on: s.builds_on ?? [],
+      // 게이트 payload에도 검색어를 싣는다 - 옛 프로젝트(config.outline 없음)를 여기서
+      // 고쳐 보낼 때 빈 값으로 덮지 않게(2026-09-08).
+      patent_keyword: s.patent_keyword,
+      patent_keyword_en: s.patent_keyword_en,
     });
   }
   return [...byChapter.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
@@ -262,6 +262,84 @@ function ReviewSummary({
   );
 }
 
+/** 특허 집계 계획 - 수집 **전에** 절별로 무엇을 검색할지 예고한다.
+
+    일반 검색 질의(절의 검색:)는 이미 이 화면에서 사전 공개되는데 특허만 사후에
+    보여주면 "무엇이 검색될지 미리 본다"는 이 게이트의 약속이 특허에서만 깨진다.
+
+    검색어는 **읽기 전용**이다 - 정본은 목차의 절별 입력이고, 여기서도 고치게 하면
+    정본이 둘이 되어 어긋난다. 표의 수치는 전부 DB 집계값이라 AI가 만들지 않는다. */
+function PatentPlanCard({
+  plan,
+  editable,
+  value,
+  onChange,
+}: {
+  plan: PatentPlan;
+  editable: boolean;
+  value: PatentEdits;
+  onChange: (next: PatentEdits) => void;
+}) {
+  const yearFrom = value.year_from ?? plan.year_from;
+  const yearTo = value.year_to ?? plan.year_to;
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-bg-secondary p-4">
+      <div className="flex items-start gap-2">
+        <Search className="mt-0.5 h-4 w-4 shrink-0 text-fg-secondary" />
+        <div className="flex flex-col gap-1">
+          <p className="text-sm font-medium text-fg">특허 데이터 수집 계획</p>
+          <p className="text-xs text-fg-secondary">
+            아래 절은 특허 통계가 있어야 쓸 수 있습니다. 검색어는 목차 화면에서 절마다 정합니다 -
+            고치려면 목차를 수정한 뒤 계획을 다시 계산하세요.
+          </p>
+        </div>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {plan.sections.map((s) => (
+          <li key={s.label} className="rounded-md bg-bg px-3 py-2 text-xs">
+            <span className="text-fg">{s.label}</span>
+            <span className="text-fg-tertiary"> - 검색어 </span>
+            <code className="font-mono text-fg-secondary">{s.keyword || "(없음)"}</code>
+            {s.from_user ? null : (
+              <span className="ml-1 text-[11px] text-fg-tertiary">(절 제목에서 자동)</span>
+            )}
+            <span className="text-fg-tertiary"> · 해외 </span>
+            {s.keyword_en ? (
+              <code className="font-mono text-fg-secondary">{s.keyword_en}</code>
+            ) : (
+              <span className="text-[11px] text-fg-tertiary">(국문에서 번역)</span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label htmlFor="patent-year-from" className="flex flex-col gap-1">
+          <span className="text-[11px] text-fg-tertiary">출원연도 시작</span>
+          <Input
+            id="patent-year-from"
+            type="number"
+            value={yearFrom || ""}
+            disabled={!editable}
+            onChange={(e) => onChange({ ...value, year_from: Number(e.target.value) || 0 })}
+          />
+        </label>
+        <label htmlFor="patent-year-to" className="flex flex-col gap-1">
+          <span className="text-[11px] text-fg-tertiary">출원연도 끝</span>
+          <Input
+            id="patent-year-to"
+            type="number"
+            value={yearTo || ""}
+            disabled={!editable}
+            onChange={(e) => onChange({ ...value, year_to: Number(e.target.value) || 0 })}
+          />
+        </label>
+      </div>
+      <p className="text-[11px] text-fg-tertiary">조회 대상: {plan.databases.join(" · ")}</p>
+      <p className="text-[11px] text-fg-tertiary">{plan.note}</p>
+    </div>
+  );
+}
+
 /** 같은 질의를 쓰는 절이 있으면 그 사실을 먼저 알린다 - 겹치는 걸 지적하는 편이
     있는 걸 검토하라는 것보다 잘 걸린다. AI가 갈래 질의를 제안했으면 함께 보여준다. */
 function DuplicateWarning({ brief }: { brief: DesignBriefPayload }) {
@@ -408,214 +486,12 @@ function TopicOwnership({ brief }: { brief: DesignBriefPayload }) {
   );
 }
 
-// 폴백은 tokens.css의 토큰 값과 같게 - 한 파일 안에서 --chart-ink 폴백이 두 값으로
-// 갈라져 있었다(#a3a19c/#52514e). 이제 토큰이 정의돼 폴백은 비상용일 뿐이다.
-const FLOW_EDGE = "var(--chart-ink, #52514e)";
-const FLOW_CROSS = "var(--chart-accent, #c26d3f)";
-const FLOW_GRID = "var(--chart-grid, #d6d5d2)";
-const FLOW_INK = "var(--chart-ink, #52514e)";
+// '절 간 흐름' SVG 그래프는 걷어냈다(2026-09-08 사용자 결정) - 작성이 앞 절 전문을 순차로
+// 받는 누적 문맥으로 바뀌어 작성 순서는 곧 목차 순서다. 무엇을 받는지는 각 절 카드의
+// '← 받는 입력' 줄(flows)이 그대로 담당한다.
 
-/** 절 간 흐름 그래프 - 행=장, 열=절, 화살표=산출을 받아 쓰는 관계.
- *
- * 22건을 텍스트 목록으로 늘어놓으면 훑을 수 없다(2026-08-14 지적). 그림에서는
- * "장마다 같은 사슬 + 장을 건너는 점선 몇 개"라는 구조가 한눈에 잡힌다.
- * 무엇을 받는지(carries)는 선 툴팁과 각 절 카드의 '← 받는 입력' 줄이 담당한다.
- */
-function FlowGraph({ brief }: { brief: DesignBriefPayload }) {
-  const plan = brief.ai_plan;
-  const flows = plan?.flows ?? [];
-  if (!plan || (flows.length === 0 && plan.orphans.length === 0)) return null;
-
-  const PAD = 14;
-  const CELL_W = 88;
-  const CELL_H = 58;
-  const NODE_W = 48;
-  const NODE_H = 26;
-  const chapters = [...new Set(brief.sections.map((s) => s.chapter_number))].sort((a, b) => a - b);
-  const rowOf = new Map(chapters.map((c, i) => [c, i] as const));
-  const maxCol = Math.max(1, ...brief.sections.map((s) => s.section_number));
-  const width = PAD * 2 + (maxCol - 1) * CELL_W + NODE_W;
-  const height = PAD * 2 + (chapters.length - 1) * CELL_H + NODE_H;
-  const orphanSet = new Set(plan.orphans);
-
-  const pos = (label: string) => {
-    const [c, s] = label.split(".").map(Number);
-    const row = rowOf.get(c);
-    if (row === undefined || !s) return null;
-    const x = PAD + (s - 1) * CELL_W;
-    const y = PAD + row * CELL_H;
-    return { x, y, xc: x + NODE_W / 2, yc: y + NODE_H / 2 };
-  };
-
-  const jump = (label: string) =>
-    document
-      .getElementById(`brief-sec-${label}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-
-  return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border p-4">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-        <p className="text-xs font-medium text-fg">절 간 흐름 (AI 판단)</p>
-        {/* 범례는 견본으로 - 설명 문단은 읽히지 않는다(2026-08-14 지적). 전달 내용은
-            선 툴팁과 각 절의 "←" 줄이 담당하므로 여기서 말로 안내하지 않는다. */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-fg-tertiary">
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="26" height="8" aria-hidden="true">
-              <line x1="0" y1="4" x2="19" y2="4" stroke={FLOW_EDGE} strokeWidth="1.4" />
-              <path d="M 19 0.5 L 26 4 L 19 7.5 z" fill={FLOW_EDGE} />
-            </svg>
-            산출을 받음
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="26" height="8" aria-hidden="true">
-              <line
-                x1="0"
-                y1="4"
-                x2="19"
-                y2="4"
-                stroke={FLOW_CROSS}
-                strokeWidth="1.4"
-                strokeDasharray="4 3"
-              />
-              <path d="M 19 0.5 L 26 4 L 19 7.5 z" fill={FLOW_CROSS} />
-            </svg>
-            다른 장으로 전달
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="18" height="12" aria-hidden="true">
-              <rect
-                x="1"
-                y="1"
-                width="16"
-                height="10"
-                rx="3"
-                fill="var(--chart-node, #ffffff)"
-                stroke={FLOW_CROSS}
-                strokeDasharray="3 2"
-              />
-            </svg>
-            연결 없음
-          </span>
-        </div>
-      </div>
-      <div className="overflow-x-auto">
-        <svg width={width} height={height} role="img" aria-label="절 간 흐름 그래프">
-          <defs>
-            <marker
-              id="flow-arrow"
-              viewBox="0 0 8 8"
-              refX="7"
-              refY="4"
-              markerWidth="7"
-              markerHeight="7"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 0 L 8 4 L 0 8 z" fill={FLOW_EDGE} />
-            </marker>
-            <marker
-              id="flow-arrow-cross"
-              viewBox="0 0 8 8"
-              refX="7"
-              refY="4"
-              markerWidth="7"
-              markerHeight="7"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 0 L 8 4 L 0 8 z" fill={FLOW_CROSS} />
-            </marker>
-          </defs>
-          {flows.map((f) => {
-            const a = pos(f.from);
-            const b = pos(f.to);
-            if (!a || !b) return null;
-            const cross = f.from.split(".")[0] !== f.to.split(".")[0];
-            const sameRow = a.y === b.y;
-            let d: string;
-            if (sameRow && Math.abs(b.xc - a.xc) <= CELL_W + 1) {
-              // 이웃 절 - 곧은 화살표
-              d = `M ${a.x + NODE_W} ${a.yc} L ${b.x - 2} ${b.yc}`;
-            } else if (sameRow) {
-              // 같은 장에서 절을 건너뜀 - 행 위로 아치
-              d = `M ${a.xc + NODE_W / 4} ${a.y} Q ${(a.xc + b.xc) / 2} ${a.y - 26} ${
-                b.xc - NODE_W / 4
-              } ${b.y - 2}`;
-            } else {
-              // 장을 건너는 관계 - 아래(위)로 완만한 곡선
-              d = `M ${a.xc} ${a.y + NODE_H} C ${a.xc} ${a.y + NODE_H + 30} ${b.xc} ${
-                b.y - 30
-              } ${b.xc} ${b.y - 2}`;
-            }
-            const tip = `${f.from} → ${f.to}${f.carries ? ` : ${f.carries}` : ""}`;
-            return (
-              <g key={`${f.from}-${f.to}-${f.carries}`}>
-                <path
-                  d={d}
-                  fill="none"
-                  stroke={cross ? FLOW_CROSS : FLOW_EDGE}
-                  strokeWidth={1.4}
-                  strokeDasharray={cross ? "4 3" : undefined}
-                  markerEnd={cross ? "url(#flow-arrow-cross)" : "url(#flow-arrow)"}
-                />
-                {/* 얇은 곡선은 툴팁을 잡기 어렵다 - 투명한 굵은 히트 영역을 겹친다 */}
-                <path d={d} fill="none" stroke="transparent" strokeWidth={10}>
-                  <title>{tip}</title>
-                </path>
-              </g>
-            );
-          })}
-          {brief.sections.map((s) => {
-            const label = `${s.chapter_number}.${s.section_number}`;
-            const p = pos(label);
-            if (!p) return null;
-            const orphan = orphanSet.has(label);
-            return (
-              <a
-                key={label}
-                href={`#brief-sec-${label}`}
-                aria-label={`${label} ${s.title} 절로 이동`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  jump(label);
-                }}
-                className="cursor-pointer"
-              >
-                <rect
-                  x={p.x}
-                  y={p.y}
-                  width={NODE_W}
-                  height={NODE_H}
-                  rx={6}
-                  fill="var(--chart-node, #ffffff)"
-                  stroke={orphan ? FLOW_CROSS : FLOW_GRID}
-                  strokeDasharray={orphan ? "3 2" : undefined}
-                />
-                <text
-                  x={p.xc}
-                  y={p.yc + 4}
-                  textAnchor="middle"
-                  fontSize={11}
-                  fontFamily="monospace"
-                  fill={FLOW_INK}
-                >
-                  {label}
-                </text>
-                <title>
-                  {label} {s.title}
-                </title>
-              </a>
-            );
-          })}
-        </svg>
-      </div>
-      {plan.orphans.length > 0 ? (
-        <p className="text-[11px] text-fg-tertiary">
-          앞 절 산출을 쓰지 않는 절(점선 상자): {plan.orphans.join(" · ")} - 독립적이어도 정상일 수
-          있지만, 받아야 할 절이 빠진 것일 수도 있습니다.
-        </p>
-      ) : null}
-    </div>
-  );
-}
+/** 사람이 고친 특허 검색식(빈 필드는 원안 유지) */
+type PatentEdits = Partial<Pick<PatentPlan, "year_from" | "year_to">>;
 
 interface PlanFields {
   goal: string;
@@ -822,6 +698,7 @@ export default function BriefPage() {
   const [submitting, setSubmitting] = useState(false);
   // 절별 계획 수정본(label → fields) - 승인 시 AI 원안 대신 이것이 작성 계약으로 커밋된다.
   const [planEdits, setPlanEdits] = useState<Record<string, PlanFields>>({});
+  const [patentEdits, setPatentEdits] = useState<PatentEdits>({});
   const reviewId = gate?.review_point_id;
   // 재계산으로 게이트가 갈리면 수정본은 옛 계획 기준이라 버린다.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reviewId 변경만 감지
@@ -970,6 +847,16 @@ export default function BriefPage() {
         outline,
         action,
         aiPlan: action === "replan" ? undefined : planOverride,
+        // 특허 검색식은 사람 수정본이 원안을 덮는다 - 안 고쳤으면 원안 그대로 보낸다
+        // (커밋이 있어야 수집이 그 값을 쓴다. 안 보내면 화면과 실행이 갈라진다).
+        // 기간은 목차와 무관한 값이라 '목차 고치기'·'계획 다시 계산'에도 함께 보낸다 -
+        // 종전엔 replan이면 버려져 화면에 남은 수정본을 서버가 본 적이 없었다(2026-09-08).
+        patentPlan: !brief?.patent_plan
+          ? undefined
+          : {
+              year_from: patentEdits.year_from ?? brief.patent_plan.year_from,
+              year_to: patentEdits.year_to ?? brief.patent_plan.year_to,
+            },
       });
       // 재조회는 기다리지 않는다 - 결정 직후 서버가 다음 단계를 여는 동안 응답이 몇 초
       // 늦을 수 있고(모델 로드 등), 그동안 화면이 멈춘 것처럼 보였다(2026-08-15 지적).
@@ -1073,6 +960,14 @@ export default function BriefPage() {
             />
             <div className="flex min-w-0 flex-col gap-4">
               <div id="check-dupq" className="scroll-mt-4">
+                {brief.patent_plan ? (
+                  <PatentPlanCard
+                    plan={brief.patent_plan}
+                    editable={gateOpen}
+                    value={patentEdits}
+                    onChange={setPatentEdits}
+                  />
+                ) : null}
                 <DuplicateWarning brief={brief} />
               </div>
               <div id="check-overlaps" className="scroll-mt-4">
@@ -1110,7 +1005,6 @@ export default function BriefPage() {
                   </Button>
                 </div>
               ) : null}
-              <FlowGraph brief={brief} />
               {brief.warnings.sections_without_analyst.length > 0 ? (
                 <p id="check-noagent" className="scroll-mt-4 text-xs text-fg-tertiary">
                   담당 에이전트가 없는 절: {brief.warnings.sections_without_analyst.join(" · ")}
@@ -1168,15 +1062,13 @@ export default function BriefPage() {
                                   </span>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-sm">
-                                  <p className="mb-1 font-medium">
-                                    경고가 걸린 절 {warnCount}개
-                                  </p>
+                                  <p className="mb-1 font-medium">경고가 걸린 절 {warnCount}개</p>
                                   <ul className="space-y-1 text-xs">
-                                    {(
-                                      warnDetailsByChapter.get(group.chapter_number) ?? []
-                                    ).map((line) => (
-                                      <li key={line}>{line}</li>
-                                    ))}
+                                    {(warnDetailsByChapter.get(group.chapter_number) ?? []).map(
+                                      (line) => (
+                                        <li key={line}>{line}</li>
+                                      ),
+                                    )}
                                   </ul>
                                 </TooltipContent>
                               </Tooltip>

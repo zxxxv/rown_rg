@@ -53,6 +53,12 @@ class ProjectState(BaseModel):
     # — 절별 상세는 section_rehearsals 테이블이 진실이고 이건 이번 실행의 요약이다.
     rehearsal: dict | None = None
 
+    # 질의 실행 대장 — 수집이 **실제로 던진** 검색 질의와 끝내 안 던진 필수 검색어.
+    # 게이트 payload로 사람에게 보여 "특허 통계를 검색하긴 했나"를 눈으로 확인시킨다.
+    # 영속화 대상 아님(review_points의 payload로 남는다).
+    # {"fired": [...], "missing": [...], "by_chapter": {"4": {"fired": n, "missing": [...]}}}
+    research_ledger: dict | None = None
+
     # 절별 생성 지표 — section_id → {evidence_count, volume_scaled, ...}. sections.meta로
     # 영속화돼 화면이 '자료 부족' 배지를 띄운다(본문에 메타 서술을 넣지 않기 위한 통로).
     section_meta: dict[UUID, dict] = Field(default_factory=dict)

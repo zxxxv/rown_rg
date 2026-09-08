@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from uuid import UUID
 
 import structlog
@@ -28,13 +29,28 @@ from src.services.sections.scrub import scrub_leftovers
 
 logger = structlog.get_logger(__name__)
 
+# 마커 상속 태그 — 누적 스택에서 물려받은 전역 자료 번호(generation/cumulative.inherit_markers).
+_GLOBAL_TAG_RE = re.compile(r"\(자료\s*G\d+(?:\s*,\s*G\d+)*\)")
+
+
+def _tags_to_markers(text: str) -> str:
+    return _GLOBAL_TAG_RE.sub(
+        lambda m: "(출처 " + ", ".join(re.findall(r"G(\d+)", m.group(0))) + ")", text
+    )
+
 
 def _local_to_global(
     content: str,
     cited_chunk_ids: list[UUID],
     chunk_to_global: dict[UUID, int],
 ) -> dict[int, int]:
-    """로컬 번호 → 전역 번호. 로컬 n의 첫 등장 순서가 cited_chunk_ids 순서라는 규약을 편다."""
+    """로컬 번호 → 전역 번호. 로컬 n의 첫 등장 순서가 cited_chunk_ids 순서라는 규약을 편다.
+
+    ⚠구계약 폴백 전용(pool_chunk_ids 없는 옛 행). 이 규약은 본문 수정에 취약하다 —
+    절 간 소거층이 첫 등장 마커가 든 줄을 지우면 그 뒤 전부가 한 칸씩 밀려 절
+    전체 인용이 엉뚱한 자료로 재귀속된다(2026-09-08 E3 실사고: 2↔29 자리 맞바꿈,
+    소거 7~10건 절에 오귀속 집중). 새 경로는 _local_to_global_pool을 쓴다.
+    """
     mapping: dict[int, int] = {}
     for i, n in enumerate(numbers_in_order(content)):
         if i >= len(cited_chunk_ids):
@@ -45,10 +61,33 @@ def _local_to_global(
     return mapping
 
 
+def _local_to_global_pool(
+    content: str,
+    pool_chunk_ids: list[str],
+    chunk_to_global: dict[UUID, int],
+) -> dict[int, int]:
+    """로컬 번호 → 전역 번호, 프롬프트 풀 순서 기준(정본 경로).
+
+    로컬 n의 진짜 의미는 "근거팩 n번째 청크"다(작성 프롬프트의 번호 매김 그 자체,
+    meta.pool_chunk_ids로 절마다 보존됨). 본문에 몇 번이 몇 번째로 등장하든, 어떤
+    결정층이 줄을 지우든 무관하게 결정적이다 — 첫 등장 순서 규약의 밀림 사고
+    (2026-09-08)를 원천 차단한다. 풀 범위 밖 번호는 매핑에서 빠져 마커가 제거된다
+    (환각 번호 처리, 종전과 동일).
+    """
+    mapping: dict[int, int] = {}
+    for n in set(numbers_in_order(content)):
+        if 1 <= n <= len(pool_chunk_ids):
+            g = chunk_to_global.get(UUID(pool_chunk_ids[n - 1]))
+            if g is not None:
+                mapping[n] = g
+    return mapping
+
+
 def renumber_content(
     content: str,
     cited_chunk_ids: list[UUID],
     chunk_to_global: dict[UUID, int],
+    pool_chunk_ids: list[str] | None = None,
 ) -> str:
     """본문 로컬 번호 → 전역 번호 재작성 (순수 함수).
 
@@ -57,14 +96,21 @@ def renumber_content(
     차트 펜스의 source 필드도 같은 매핑으로 바꾼다 — 마커만 바꾸면 차트에 로컬
     번호가 그대로 노출된다(2026-09-04 정독 실측 6건).
     """
-    mapping = _local_to_global(content, cited_chunk_ids, chunk_to_global)
-    return renumber_chart_sources(renumber_marks(content, mapping), mapping)
+    if pool_chunk_ids:
+        mapping = _local_to_global_pool(content, pool_chunk_ids, chunk_to_global)
+    else:
+        mapping = _local_to_global(content, cited_chunk_ids, chunk_to_global)
+    out = renumber_chart_sources(renumber_marks(content, mapping), mapping)
+    # 마커 상속 태그("(자료 Gg)")는 이미 전역 번호다 — 로컬 재번호를 거치지 않고
+    # 여기서 (출처 g)로 되돌린다.
+    return _tags_to_markers(out)
 
 
 def citation_chunk_map(
     content: str,
     cited_chunk_ids: list[UUID],
     chunk_to_global: dict[UUID, int],
+    pool_chunk_ids: list[str] | None = None,
 ) -> dict[int, list[UUID]]:
     """전역 번호 → 그 번호가 실제로 가리킨 청크들 (순수 함수).
 
@@ -74,6 +120,17 @@ def citation_chunk_map(
     떠 절 meta에 남긴다 — 이게 근거 추적의 유일한 원천이다.
     """
     out: dict[int, list[UUID]] = {}
+    if pool_chunk_ids:
+        for n in set(numbers_in_order(content)):
+            if 1 <= n <= len(pool_chunk_ids):
+                cid = UUID(pool_chunk_ids[n - 1])
+                g = chunk_to_global.get(cid)
+                if g is None:
+                    continue
+                bucket = out.setdefault(g, [])
+                if cid not in bucket:
+                    bucket.append(cid)
+        return out
     for i, _n in enumerate(numbers_in_order(content)):
         if i >= len(cited_chunk_ids):
             break
@@ -139,26 +196,51 @@ async def renumber_state(state: ProjectState) -> ProjectState:
     """선택 확정 초안 전체를 전역 번호로 재작성한 state를 돌려준다(조립 진입점)."""
     drafts = state.selected_drafts()
     all_chunk_ids = {cid for d in drafts for cid in d.cited_chunk_ids}
+    # 풀 기반 매핑(정본 경로)은 인용 여부와 무관하게 풀의 모든 청크 번호를 풀 수
+    # 있어야 한다 — cited만 모으면 "본문엔 있는데 cited 추출이 놓친" 번호가 삭제된다.
+    for m in (state.section_meta or {}).values():
+        for cs in m.get("pool_chunk_ids") or []:
+            try:
+                all_chunk_ids.add(UUID(cs))
+            except (ValueError, TypeError):
+                continue
     chunk_to_global = await build_chunk_to_global(state.project_id, all_chunk_ids)
     if not chunk_to_global:
         return state
 
     new_sets = []
     meta: dict[UUID, dict] = {}
+    n_skipped = 0
     for cset in state.section_candidates:
         chosen = state.section_selections.get(cset.section_id)
         new_cands = []
         for cand in cset.candidates:
             if cand.candidate_id == chosen:
                 cited = list(cand.draft.cited_chunk_ids)
-                # 매핑은 재작성 전 본문(로컬 번호) 기준으로만 뜰 수 있다 — 순서 주의.
-                mapping = citation_chunk_map(cand.draft.content, cited, chunk_to_global)
                 prior = dict(state.section_meta.get(cset.section_id) or {})
+                if prior.get("citation_chunks"):
+                    # 이미 전역 번호다 — citation_chunks는 재번호가 남기는 유일한 흔적이라
+                    # 이게 있으면 그 본문은 이 함수(또는 재작성 저장)를 한 번 거쳤다.
+                    # 다시 돌리면 전역 번호를 로컬로 읽어 인용이 통째로 뒤바뀐다
+                    # (2026-09-08 E5: 미완성 게이트 뒤 재개 조립이 완성 절을 세 번 재번호).
+                    n_skipped += 1
+                    meta[cset.section_id] = prior
+                    new_cands.append(cand)
+                    continue
+                # 풀 기반 매핑(정본): 로컬 n = 근거팩 n번째. 첫 등장 순서 규약은
+                # 소거층의 줄 삭제에 밀려 절 전체가 오귀속됐다(2026-09-08 E3 실사고).
+                pool = prior.get("pool_chunk_ids") or None
+                # 매핑은 재작성 전 본문(로컬 번호) 기준으로만 뜰 수 있다 — 순서 주의.
+                mapping = citation_chunk_map(
+                    cand.draft.content, cited, chunk_to_global, pool_chunk_ids=pool
+                )
                 prior["citation_chunks"] = {
                     str(g): [str(c) for c in cids] for g, cids in sorted(mapping.items())
                 }
                 meta[cset.section_id] = prior
-                renumbered = renumber_content(cand.draft.content, cited, chunk_to_global)
+                renumbered = renumber_content(
+                    cand.draft.content, cited, chunk_to_global, pool_chunk_ids=pool
+                )
                 # 조립은 본문이 최종 확정되는 단일 지점 — 여기서 작성 잔재를 결정적으로
                 # 세정한다(출처 배정 메모·오염 마커·기형 callout·'본 파트').
                 # 검출만 하면 사람이 지워야 한다(2026-08-15 검증런: 메모 13건+ 노출).
@@ -178,6 +260,7 @@ async def renumber_state(state: ProjectState) -> ProjectState:
         "citations.renumbered",
         project_id=str(state.project_id),
         n_chunks=len(chunk_to_global),
+        n_already_global=n_skipped,
     )
     return state.model_copy(update={"section_candidates": new_sets}).with_section_meta(meta)
 

@@ -57,6 +57,9 @@ class PresetSectionRead(BaseModel):
     agents: list[str] = Field(default_factory=list)
     # 이 절이 앞 절의 확정값 위에서 쓰는 의존("4.1"|"4.1(지표)"|"4.*") - 사실 대장 주입
     builds_on: list[str] = Field(default_factory=list)
+    # 특허 검색어(국문·영문) - 특허 관점 절의 KIPRIS 검색식. 프리셋에 저장돼 살아 넘어온다.
+    patent_keyword: str = ""
+    patent_keyword_en: str = ""
 
 
 class PresetChapterRead(BaseModel):
@@ -85,6 +88,10 @@ class UserPresetSectionIn(BaseModel):
     # 목차의 프리셋 저장 6연속 422). 이제 목차 쪽도 5에서 막아 두 화면이 같은 상한.
     agents: list[str] = Field(default_factory=list, max_length=5)
     builds_on: list[str] = Field(default_factory=list, max_length=4)
+    # 특허 검색어 - 목차 편집기가 보내는 값을 그대로 보관한다(안 받으면 조용히 버려져
+    # 다음 프로젝트가 빈 검색어로 시작했다, 2026-09-08).
+    patent_keyword: str = Field("", max_length=300)
+    patent_keyword_en: str = Field("", max_length=300)
 
 
 class UserPresetChapterIn(BaseModel):

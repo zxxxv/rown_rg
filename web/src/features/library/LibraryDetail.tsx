@@ -66,6 +66,7 @@ const KIND_LABEL: Record<SourceKind, string> = {
   library: "내부",
   upload: "업로드",
   web_search: "웹 검색",
+  patent: "특허 DB",
 };
 
 function countDescendants(node: LibraryNode): {

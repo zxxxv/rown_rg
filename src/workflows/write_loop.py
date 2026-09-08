@@ -20,6 +20,7 @@ from src.clients.llm.base import LLMClient, Message
 from src.clients.llm.exceptions import LLMClientError
 from src.core.builds_on import batches as builds_on_batches
 from src.core.builds_on import parse_ref
+from src.core.citations import numbers_in_order
 from src.core.config import settings
 from src.core.section_plan import dump_section_plan, load_section_plan
 from src.core.sentry_budget import capture_budgeted
@@ -39,9 +40,14 @@ from src.services.generation.candidates import (
     generate_section_candidates,
 )
 from src.services.generation.cumulative import (
+    FOLDED_SOURCE_RULE,
+    far_digest,
     handoff_note,
+    inherit_markers,
     reserved_output_tokens,
     stack_char_budget,
+    strip_avoidance_memos,
+    tidy_conjunctions,
 )
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
@@ -68,7 +74,11 @@ from src.services.qa.heading_check import (
 )
 from src.services.qa.keypoints import RETRY_MIN_MISSED, missed_keypoints
 from src.services.retrieval.section import SectionRetriever
+from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
+from src.services.sections.part_refs import scrub_part_artifacts
+from src.services.sections.scrub import collapse_marker_memos
+from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
 
@@ -90,7 +100,12 @@ ChunkLoader = Callable[[list[UUID]], Awaitable[list[RetrievedChunk]]]
 
 def design_writing_plan(state: ProjectState, section: SectionPlan) -> str:
     """이 절의 승인된 구성안(writing_plan)만 — 파트 소주제 계획의 입력. 없으면 빈 문자열."""
-    raw = state.options.get("_design_plan") if isinstance(state.options, dict) else None
+    return design_writing_plan_for(state.options, section)
+
+
+def design_writing_plan_for(options: Any, section: SectionPlan) -> str:
+    """options(config) 기준 — 재작성 경로처럼 ProjectState가 없는 호출부와 공유한다."""
+    raw = options.get("_design_plan") if isinstance(options, dict) else None
     note = raw.get(str(section.section_id)) if isinstance(raw, dict) else None
     if not isinstance(note, dict):
         return ""
@@ -103,7 +118,12 @@ def design_plan_note(state: ProjectState, section: SectionPlan) -> str:
     출처는 config["_design_plan"](설계 브리프 게이트에서 사람이 보고 승인한 계획).
     runner._commit_design_plan이 커밋하고, 목차가 바뀌면 함께 버려진다(어긋남 방지).
     """
-    raw = state.options.get("_design_plan") if isinstance(state.options, dict) else None
+    return design_plan_note_for(state.options, section)
+
+
+def design_plan_note_for(options: Any, section: SectionPlan) -> str:
+    """options(config) 기준 — 작성 루프와 재작성이 같은 문구를 받는다(2026-09-08 배선)."""
+    raw = options.get("_design_plan") if isinstance(options, dict) else None
     if not isinstance(raw, dict):
         return ""
     note = raw.get(str(section.section_id))
@@ -154,8 +174,21 @@ async def run_write_loop(
     rules: list[str] | None = None,
     chunk_loader: ChunkLoader | None = None,
     term_entries: list[dict[str, Any]] | None = None,
+    chunk_to_global_fn: Callable[[set[UUID]], Awaitable[dict[UUID, int]]] | None = None,
+    full_plan: Sequence[SectionPlan] | None = None,
+    resume_texts: dict[UUID, str] | None = None,
+    instruction: str = "",
 ) -> ProjectState:
     """section_plan의 각 섹션을 검색→후보 생성→정적 게이트로 처리해 state에 적재.
+
+    증분 재개(stages.write)는 section_plan을 남은 절만으로 줄여 부른다. 그때 full_plan은
+    문서 전체 순서, resume_texts는 건너뛴 완성 절의 본문(절 id → 본문)이다 — 누적 전문
+    스택과 절 간 소거가 앞 절을 알아야 하므로 이 둘이 없으면 재개 라운드의 첫 절이
+    앞 절을 하나도 못 받는다(2026-09-08 E5 실사고: 크레딧 소진 뒤 재개 경로 점검).
+
+    instruction은 사람이 그 자리에서 준 편집 지시다(절 재작성 경로). 작성 방향 위에
+    "최우선"으로 얹고 검색 재채점 앵커에도 병합한다 — 프롬프트에만 넣으면 지시에 맞는
+    청크가 근거 풀에 안 들어와 모델이 지시를 못 따르거나 근거 없이 쓴다(2026-08-14 결정).
 
     검색은 주입된 retrieve로, 생성은 generate_section_candidates(client 주입 가능)로.
     섹션별 WriterContext가 페르소나·방향·분량 목표를 프롬프트에 주입하고, 에이전트
@@ -185,12 +218,24 @@ async def run_write_loop(
     # 완성 절의 몫은 meta["chain_summary"]에서 복원된다(사실 대장과 같은 패턴).
     chain_mode = str(settings.write_narrative_chain or "off")
 
-    # 누적 전문(실험 E) — 절 라벨 → 이 실행에서 완성된 절의 본문(차트 변환 전).
-    # 켜지면 스케줄이 전면 순차가 되고, 각 절이 앞 절 전문을 캐시 스택으로 받는다.
-    # 증분 재개로 건너뛴 완성 절의 본문은 이 라운드 메모리에 없다 — 그 절은 스택에서
-    # 빠지고 경고만 남긴다(실험 경로 한정 수용).
+    # 누적 전문(실험 E) — 절 라벨 → 완성된 절의 본문(차트 변환 전). 켜지면 스케줄이
+    # 전면 순차가 되고, 각 절이 앞 절 전문을 캐시 스택으로 받는다. 증분 재개로 건너뛴
+    # 완성 절은 resume_texts(행 본문)로 시드한다 — 없으면 재개 첫 절이 앞 절을 못 받는다.
     cumulative_on = bool(settings.write_cumulative_context)
-    completed_full: dict[str, str] = {}
+    # 문서 전체 순서 — 재개 라운드의 section_plan은 남은 절뿐이라 앞 절 탐색은 이걸 쓴다.
+    plan_order: list[SectionPlan] = list(full_plan) if full_plan else list(state.section_plan)
+    label_by_id = {s.section_id: f"{s.chapter_number}.{s.section_number}" for s in plan_order}
+    completed_full: dict[str, str] = {
+        label_by_id[sid]: text
+        for sid, text in (resume_texts or {}).items()
+        if sid in label_by_id and text.strip()
+    }
+    # 건너뛴 완성 절의 meta(근거 풀 등)는 행에서 복원된 state.section_meta에 있다.
+    kept_section_meta: dict[UUID, dict] = dict(state.section_meta or {})
+
+    def _prev_meta(section_id: UUID) -> dict:
+        return section_meta.get(section_id) or kept_section_meta.get(section_id) or {}
+
     # 순차 승계(실험 S) — 전문 노출 없이 순차 + 승계 지시만(E팔 정독의 분해 실험,
     # generation/cumulative.handoff_note). 누적(E)이 켜져 있으면 그쪽 인트로가 같은
     # 지시를 이미 담고 있어 노트는 겹치지 않게 생략한다.
@@ -270,10 +315,21 @@ async def run_write_loop(
     # 주입 경고 임시 보관 — section_meta가 검색 뒤에야 만들어져 직접 못 적는다.
     ledger_warns: dict[UUID, list[str]] = {}
 
+    # 순차 스케줄(누적 전달)에서는 진행 위치가 곧 남은 시간이라 라벨에 k/N을 싣는다 —
+    # 병렬에서는 절 4개가 동시에 떠 있어 위치가 뜻이 없다.
+    n_sections = len(plan_order)
+    pos_by_id = {s.section_id: i + 1 for i, s in enumerate(plan_order)}
+
+    def _step_label(section: SectionPlan) -> str:
+        head = f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}"
+        if cumulative_on or sequential_on:
+            return f"{head} ({pos_by_id.get(section.section_id, 0)}/{n_sections})"
+        return head
+
     async def _process_section(section: SectionPlan) -> SectionCandidateSet:
         # 절 단위 취소 지점 — 세마포어 대기 중이던 절도 시작 전에 여기서 멈춘다.
         cancel.raise_if_cancelled(pid)
-        label = f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}"
+        label = _step_label(section)
         emit_step(pid, "writing", label, "started")
         ctx = build_writer_context(section, analyst_catalog, rules)
         note = design_plan_note(state, section)
@@ -281,13 +337,20 @@ async def run_write_loop(
             # 설계 검토에서 승인된 실행 계획 — 게이트가 보여준 계획대로 쓰게 하는 계약.
             # 이 주입이 없으면 계획은 화면 장식이고 작성기는 계획을 본 적 없는 채로 쓴다.
             ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))
+        # 사람이 준 편집 지시 — 계획 뒤에 얹어 "최우선"이 마지막에 남는다.
+        search_plan = section
+        if instruction.strip():
+            extra = f"편집 지시(최우선 반영): {instruction.strip()}"
+            ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, extra) if x))
+            merged = " — ".join(p for p in (section.direction.strip(), instruction.strip()) if p)
+            search_plan = section.model_copy(update={"direction": merged})
         if chain_mode != "off":
             # 서사 사슬 주입 — 스케줄러의 사슬 의존 때문에 이 시점엔 앞 절 요약이
             # 전부 적립돼 있다(요약 실패 절만 빠지고, 그 절은 없는 채로 진행).
             chain_note = format_chain_injection(_chain_prior(section))
             if chain_note:
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, chain_note) if x))
-        chunks = await retrieve(section)
+        chunks = await retrieve(search_plan)
         if section.builds_on:
             # 사실 대장 주입 — 앞 배치가 적립한 확정값을 구조화된 형태로 싣는다.
             # 서술 요약으로 잇는 실험은 무근거 +39% 순손해였다(services/ledger 참조).
@@ -344,12 +407,36 @@ async def run_write_loop(
             # 이 라운드에 본문이 없는 절이다(경고로 남겨 채점이 대조한다).
             priors: list[tuple[str, str]] = []
             missing: list[str] = []
-            for prev in state.section_plan:
+            prev_by_label: dict[str, SectionPlan] = {}
+            # 마커 상속(2026-09-08): 앞 절 본문의 로컬 마커를 전역 자료 태그로 바꿔 싣는다
+            # — 베껴도 정답. 전역 번호는 주입된 매핑 함수로(테스트 경로는 None=원문 그대로).
+            inherit_map: dict[UUID, int] = {}
+            if chunk_to_global_fn is not None:
+                pool_ids: set[UUID] = set()
+                for prev in plan_order:
+                    if prev.section_id == section.section_id:
+                        break
+                    prev_pool = _prev_meta(prev.section_id).get("pool_chunk_ids")
+                    for raw in prev_pool or []:
+                        try:
+                            pool_ids.add(UUID(str(raw)))
+                        except (ValueError, TypeError):
+                            continue
+                if pool_ids:
+                    try:
+                        inherit_map = await chunk_to_global_fn(pool_ids)
+                    except Exception:
+                        logger.warning("write_loop.inherit_map_failed", project_id=str(pid))
+            for prev in plan_order:
                 if prev.section_id == section.section_id:
                     break
                 prev_label = f"{prev.chapter_number}.{prev.section_number}"
+                prev_by_label[prev_label] = prev
                 text = completed_full.get(prev_label)
                 if text:
+                    if inherit_map:
+                        pool = _prev_meta(prev.section_id).get("pool_chunk_ids") or []
+                        text = inherit_markers(text, [str(p) for p in pool], inherit_map)
                     priors.append((prev_label, text))
                 else:
                     missing.append(prev_label)
@@ -373,61 +460,127 @@ async def run_write_loop(
                 fixed_chars=fixed_chars,
             )
             cap = min(settings.write_cumulative_max_chars, budget)
-            prior_msgs, n_stacked, dropped = build_prior_stack(priors, max_chars=cap)
+            # 하이브리드 창(E3, 2026-09-07): 예산 안은 전문, 밖은 요지 강등. E2의 순수
+            # 탈락은 비용이 실증됐다 — 4.2가 못 본 절(1.1·1.2)의 근거를 다시 쓰며
+            # 출처가 뒤바뀌었다(정독 critical). 요지 몫을 먼저 떼고 전문을 최신 우선
+            # 적재, 밀려난 절은 제목+브리프 요지 한 줄로 남긴다(far_digest).
+            digest_reserve = 2_000 if priors else 0
+            prior_msgs, n_stacked, folded = build_prior_stack(
+                priors, max_chars=max(0, cap - digest_reserve)
+            )
+            if folded:
+                plan_notes = (
+                    state.options.get("_design_plan") if isinstance(state.options, dict) else None
+                )
+
+                def _plan_digest(label: str) -> str:
+                    prev = prev_by_label.get(label)
+                    raw = (
+                        plan_notes.get(str(prev.section_id))
+                        if prev is not None and isinstance(plan_notes, dict)
+                        else None
+                    )
+                    bits = []
+                    if isinstance(raw, dict):
+                        owns = str(raw.get("owns") or "").strip()
+                        est = str(raw.get("establishes") or "").strip()
+                        if owns:
+                            bits.append(f"다룬 것: {owns[:200]}")
+                        if est:
+                            bits.append(f"확정해 넘긴 것: {est[:200]}")
+                    return " / ".join(bits)
+
+                far_note = far_digest(
+                    [
+                        (
+                            lab,
+                            prev_by_label[lab].title if lab in prev_by_label else "",
+                            _plan_digest(lab),
+                        )
+                        for lab in folded
+                    ]
+                )
+                far_msg = Message(role="user", content=far_note)
+                if prior_msgs:
+                    prior_msgs = [prior_msgs[0], far_msg, *prior_msgs[1:]]
+                else:
+                    prior_msgs = [far_msg]
+                # (A)형 오귀속 예방(2026-09-08): 요지만 받은 절의 내용엔 번호를 새로
+                # 달지 않게 — 정답 청크가 이 절 풀에 없으면 번호를 지어낸다(출처 22 사건).
+                ctx = replace(
+                    ctx,
+                    guidance="\n\n".join(
+                        x
+                        for x in (ctx.guidance, FOLDED_SOURCE_RULE.format(labels=", ".join(folded)))
+                        if x
+                    ),
+                )
             meta_entry = section_meta[section.section_id]
             meta_entry["cumulative_stacked"] = n_stacked
-            # 창 설계용 계측(2026-09-07) — E2가 창 예산 재계산의 실측을 벌어 온다.
-            meta_entry["cumulative_stack_chars"] = sum(len(t) for _, t in priors) - sum(
-                len(t) for lab, t in priors if lab in dropped
+            # 창 설계용 계측(2026-09-07) — 창 예산 재계산의 실측을 벌어 온다.
+            meta_entry["cumulative_stack_chars"] = sum(
+                len(t) for lab, t in priors if lab not in folded
             )
             meta_entry["cumulative_budget_chars"] = cap
-            if dropped:
-                # 캡 발화 = E2 판정의 전제 조건 — 조용히 지나가면 안 된다.
-                meta_entry["cumulative_dropped"] = dropped
+            if folded:
+                # 창 발화 기록 = 판정의 전제 조건 — 조용히 지나가면 안 된다.
+                meta_entry["cumulative_folded"] = folded
                 logger.warning(
-                    "write_loop.stack_overflow",
+                    "write_loop.stack_folded",
                     project_id=str(pid),
                     section=f"{section.chapter_number}.{section.section_number}",
-                    dropped=dropped,
+                    folded=folded,
                     budget_chars=cap,
                 )
             if n_stacked < len(priors):
                 meta_entry["cumulative_truncated"] = True
             if prior_msgs:
-                # 절 간 부정 목록(E2의 단독 변수, 2026-09-07) — 절 내부에서 실효가
-                # 실측된 메커니즘(파트 간 수치·소개 재사용 억제)의 절 경계 확장.
-                # E1 실측: 전문을 '참고하라'는 지시만으로는 앵커링을 못 눌렀다
-                # (재서술 7→11). 스택 텍스트에서 결정적으로 뽑고, 값 주입으로 내려온
-                # 확정값은 제외한다(주입 계약 "그 값을 그대로 사용하라"와 충돌 방지).
-                kept_texts = [t for lab, t in priors if lab not in dropped]
+                # 절 간 부정 목록(E3에서 축소·재편, 2026-09-07 사용자 결정) — 1차
+                # 제약은 토픽 소유권 지시, 목록은 고유 토큰만 보조로. E2 실측: 맨
+                # 2~3자리 숫자는 지표 문맥 없이 토큰만 금지라 다른 지표의 정당한
+                # 사용과 충돌했고, 충돌마다 회피 판단이 교정 메모로 본문에 샜다
+                # (정독 6건, 단일 최대 감점원). 값 주입 확정값은 계속 제외.
+                kept_texts = [t for lab, t in priors if lab not in folded]
                 injected_vals = {
                     str(e.get("value", ""))
                     for e in select_for_refs(list(section.builds_on), ledger_by_label)[0]
                 }
                 neg_numbers = [
-                    t for t in _numbers_used(kept_texts, limit=80) if t not in injected_vals
-                ]
+                    t
+                    for t in _numbers_used(kept_texts, limit=200)
+                    if t not in injected_vals
+                    and (sum(ch.isdigit() for ch in t) >= 4 or "." in t or "," in t)
+                ][:30]
                 neg_entities = _entities_introduced(kept_texts, limit=25)
+                neg_lines = [
+                    "앞 절이 이미 다룬 토픽의 재서술 금지가 1차 규칙이다 — 실행 계획의"
+                    " '타 절 소관 토픽'·'이어받는 전제' 지시를 따르고, 겹치는 내용은"
+                    ' "(해당 절 참조)" 한 문장으로 접속하라.'
+                ]
                 if neg_numbers or neg_entities:
-                    neg_lines = [
-                        "다음은 앞 절 본문에 이미 서술된 항목이다 — 다시 서술하지 말고,"
-                        ' 그 내용이 필요하면 "(해당 절 참조)" 한 문장으로 접속하라.'
-                        " 단 '앞 절에서 확정된 값' 블록에 명시된 값은 예외로, 그대로"
-                        " 인용해 쓴다:"
-                    ]
+                    neg_lines.append(
+                        "아래는 앞 절에 이미 쓰인 고유 수치·소개 표기다. 다시 서술하지"
+                        " 말라. 단 '앞 절에서 확정된 값' 블록의 값은 예외로 그대로"
+                        " 인용한다. 목록과 겹친다고 문장을 비틀거나 회피하지 말고,"
+                        " 겹치면 참조로 접속하라 — 회피·교정 사유를 본문에 적는 것은"
+                        " 금지다:"
+                    )
                     if neg_numbers:
                         neg_lines.append("- 이미 쓴 수치: " + ", ".join(neg_numbers))
                     if neg_entities:
-                        neg_lines.append("- 이미 소개된 표기: " + ", ".join(neg_entities))
-                    neg_note = "\n".join(neg_lines)
-                    ctx = replace(
-                        ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x)
-                    )
-                    meta_entry["cross_negative"] = {
-                        "numbers": len(neg_numbers),
-                        "entities": len(neg_entities),
-                        "chars": len(neg_note),
-                    }
+                        # 회피 동기 제거(E3 정독: 이름 언급까지 피하려다 "이외에도 또한
+                        # 보에스타핀" 비문 7곳) — 금지는 괄호 영문 병기의 재소개뿐이다.
+                        neg_lines.append(
+                            "- 이미 소개된 표기(괄호 영문 병기를 다시 달지 말라는 뜻이며,"
+                            " 이름 자체는 자유롭게 써라): " + ", ".join(neg_entities)
+                        )
+                neg_note = "\n".join(neg_lines)
+                ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, neg_note) if x))
+                meta_entry["cross_negative"] = {
+                    "numbers": len(neg_numbers),
+                    "entities": len(neg_entities),
+                    "chars": len(neg_note),
+                }
             if missing:
                 section_meta[section.section_id]["cumulative_missing"] = missing
                 logger.warning(
@@ -521,6 +674,38 @@ async def run_write_loop(
         def _normalize(text: str) -> str:
             text = strip_title_reprint(text, section.title)
             text = fix_heading_numbers(text, section.chapter_number, section.section_number)
+            # 파트 번호 잔재(`###` 헤딩·유령 소절 참조) 세정 — E4 정독 3.3절 8회 회귀.
+            text, n_parts = scrub_part_artifacts(text)
+            if n_parts:
+                section_meta[section.section_id]["part_artifacts_scrubbed"] = (
+                    section_meta[section.section_id].get("part_artifacts_scrubbed", 0) + n_parts
+                )
+            # 마커 안 메모("(출처 24 → 출처 23)"·"(출처 48, 2.1절 참조)")는 재번호 전에 접어야
+            # 번호가 로컬로 남지 않는다 — 조립 세정은 재번호 뒤라 늦다(E5 실측 5건).
+            text, n_memos = collapse_marker_memos(text)
+            if n_memos:
+                section_meta[section.section_id]["marker_memos_collapsed"] = (
+                    section_meta[section.section_id].get("marker_memos_collapsed", 0) + n_memos
+                )
+            if cumulative_on:
+                # 부정 목록 회피 메모 소거(E3) — 자기회귀 생성은 지우기가 없어 중간
+                # 교정이 주석으로 남는다(E2 정독 6건, 단일 최대 감점원). 지운 실물은
+                # meta로 노출한다(조용한 삭제 금지 계약).
+                text, memos = strip_avoidance_memos(text)
+                if memos:
+                    section_meta[section.section_id].setdefault("memo_scrubbed", []).extend(memos)
+                    logger.info(
+                        "write_loop.memo_scrubbed",
+                        project_id=str(pid),
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        n=len(memos),
+                    )
+                # 회피 '행동'의 비문(이중 접속·표 셀 선두 접속사) 잔존분 안전망.
+                text, n_conj = tidy_conjunctions(text)
+                if n_conj:
+                    section_meta[section.section_id]["conjunctions_tidied"] = (
+                        section_meta[section.section_id].get("conjunctions_tidied", 0) + n_conj
+                    )
             return normalize_marker_spacing(text)
 
         drafts = [d.model_copy(update={"content": _normalize(d.content)}) for d in drafts]
@@ -667,12 +852,7 @@ async def run_write_loop(
         meta = section_meta.setdefault(section.section_id, {})
         meta["write_failed"] = True
         meta["fail_detail"] = f"{kind}: {exc}"
-        emit_step(
-            pid,
-            "writing",
-            f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}",
-            "failed",
-        )
+        emit_step(pid, "writing", _step_label(section), "failed")
         if draft_store is not None:
             # 실패 절도 행으로 남긴다(status=failed·빈 본문) — 미리보기가
             # '이 절은 비었음'을 정직하게 보여주고 재작성 진입점이 된다.
@@ -826,25 +1006,69 @@ async def run_write_loop(
                 results_by_id[sec.section_id] = res
     # candidate_sets 순서 = section_plan 순서(배치가 섞어도 산출 순서는 직렬과 동일).
     candidate_sets = [results_by_id[s.section_id] for s in state.section_plan]
+
     # 절 간 중복 소거 — 병렬 작성이 남긴 복사 문장을 뒤 절에서 줄 단위로 걷는다. 검출
     # (qa/cross_section)만 있고 지우는 손이 없어 재작성 뒤에도 critical로 남았다
     # (2026-09-06 철강 4장: 내역사업 절 4개가 1.1·1.2 문장을 9~13건씩). 실패 절은 없다.
-    labeled = [
-        (
-            f"{s.chapter_number}.{s.section_number}",
-            results_by_id[s.section_id].survivors[0].draft.content,
-        )
-        for s in state.section_plan
-        if results_by_id[s.section_id].survivors
-    ]
+    # 건너뛴 완성 절(재개)은 참조로만 들어간다 — 뒤 절이 그 문장을 되풀이하면 걷되,
+    # 그 절 자체는 이 라운드 결과가 아니라 손대지 않는다(아래 적용 루프가 남은 절만 돈다).
+    def _labeled_texts() -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for s in plan_order:
+            label = f"{s.chapter_number}.{s.section_number}"
+            res = results_by_id.get(s.section_id)
+            if res is not None:
+                if res.survivors:
+                    out.append((label, res.survivors[0].draft.content))
+            elif label in completed_full:
+                out.append((label, completed_full[label]))
+        return out
+
+    labeled = _labeled_texts()
+
+    def _rebuild_cited(draft: SectionDraft, meta: dict) -> None:
+        # 본문을 지웠으면 cited도 같이 재규약(2026-09-08 E3 실사고) — 첫 등장 순서
+        # 규약을 쓰는 하위 소비자가 남아 있는 한, 줄 삭제 후 cited를 안 고치면
+        # renumber가 절 전체를 한 칸 밀린 자료로 재귀속한다(2↔29 자리 맞바꿈).
+        # 풀 기준으로 결정적으로 다시 만든다.
+        pool = meta.get("pool_chunk_ids") or []
+        if not pool:
+            return
+        rebuilt: list[UUID] = []
+        for num in numbers_in_order(draft.content):
+            if 1 <= num <= len(pool):
+                cid = UUID(pool[num - 1])
+                if cid not in rebuilt:
+                    rebuilt.append(cid)
+        draft.cited_chunk_ids = rebuilt
+
     if len(labeled) >= 2:
+        original_by_label = dict(labeled)
         dedup = dedup_across_sections(labeled)
         for s in state.section_plan:
             label = f"{s.chapter_number}.{s.section_number}"
             if label in dedup.removed and results_by_id[s.section_id].survivors:
-                results_by_id[s.section_id].survivors[0].draft.content = dedup.contents[label]
+                draft = results_by_id[s.section_id].survivors[0].draft
+                # 선행사 보호(E3 정독): 지운 줄 뒤가 지시어면 그 줄은 되살린다.
+                content, restored = restore_antecedents(
+                    original_by_label[label], dedup.contents[label], dedup.removed[label]
+                )
+                draft.content = content
                 meta = section_meta.setdefault(s.section_id, {})
-                meta["cross_dedup_removed"] = dedup.removed[label]
+                meta["cross_dedup_removed"] = [r for r in dedup.removed[label] if r not in restored]
+                if restored:
+                    meta["antecedent_restored"] = restored
+                _rebuild_cited(draft, meta)
+        # 표 재게재 소거 — 문장 소거층이 못 보는 표 블록(E3 정독: 1.2 표가 4.3에 통째).
+        new_tables, removed_tables = dedup_tables_across(_labeled_texts())
+        for s in state.section_plan:
+            label = f"{s.chapter_number}.{s.section_number}"
+            if label in new_tables and results_by_id[s.section_id].survivors:
+                draft = results_by_id[s.section_id].survivors[0].draft
+                draft.content = new_tables[label]
+                meta = section_meta.setdefault(s.section_id, {})
+                meta["table_dedup_removed"] = removed_tables[label]
+                _rebuild_cited(draft, meta)
         if dedup.n_removed:
             logger.info(
                 "write_loop.cross_dedup",
@@ -945,7 +1169,8 @@ def auto_select_survivors(state: ProjectState) -> ProjectState:
 
 
 def overlay_working_copy(
-    state: ProjectState, working: dict[UUID, tuple[str, list[UUID]]]
+    state: ProjectState,
+    working: dict[UUID, tuple[str, list[UUID]] | tuple[str, list[UUID], dict]],
 ) -> ProjectState:
     """sections 행(작업 사본)을 후보 draft 위에 덮어쓴다 — 행 내용이 항상 우선.
 
@@ -955,12 +1180,18 @@ def overlay_working_copy(
     후보가 없는 절(전멸, 또는 QA 게이트 제거 후 크래시 복구로 후보 자체가 소실)에
     행 내용이 있으면 합성 후보로 승격+선택 기록해 조립에 포함시킨다 — plan 기준
     순회라 sections 행만으로도 조립 가능한 상태를 재구성할 수 있다.
+
+    행에 meta가 딸려 오면(세 번째 원소) 이 라운드 메모리에 없는 절의 meta로 쓴다 —
+    근거 풀·재번호 흔적(citation_chunks)이 있어야 조립이 그 절을 다시 재번호하지
+    않고, 저장이 행 meta를 빈 값으로 덮지 않는다(2026-09-08 E5: 재개 조립이 1.1~2.2를
+    세 번 재번호해 인용 12개→5개, 풀·대장·누적 지표 전부 유실).
     """
     if not working and not state.section_candidates:
         return state
     by_sec = {cs.section_id: cs for cs in state.section_candidates}
     updated = state
     new_sets: list[SectionCandidateSet] = []
+    carried_meta: dict[UUID, dict] = {}
     for plan in state.section_plan:
         cset = by_sec.pop(plan.section_id, None)
         row = working.get(plan.section_id)
@@ -968,7 +1199,14 @@ def overlay_working_copy(
             if cset is not None:
                 new_sets.append(cset)
             continue
-        content, cited = row
+        content, cited = row[0], row[1]
+        row_meta = row[2] if len(row) > 2 and isinstance(row[2], dict) else None
+        if row_meta:
+            # 행이 기억하는 것이 바닥, 이 라운드가 새로 안 것이 위.
+            carried_meta[plan.section_id] = {
+                **row_meta,
+                **(state.section_meta.get(plan.section_id) or {}),
+            }
         if cset is not None and cset.candidates:
             new_sets.append(
                 cset.model_copy(
@@ -996,6 +1234,8 @@ def overlay_working_copy(
             updated = updated.record_selection(plan.section_id, cand.candidate_id)
     # plan 밖 후보는 그대로 유지(방어 — 정상 흐름에선 발생하지 않는다)
     new_sets.extend(by_sec.values())
+    if carried_meta:
+        updated = updated.with_section_meta(carried_meta)
     return updated.with_section_candidates(new_sets)
 
 

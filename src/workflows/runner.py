@@ -122,6 +122,39 @@ async def _apply_design_brief(
 _PLAN_FIELD_MAX_CHARS = 2000
 
 
+async def _commit_patent_query(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    payload: dict[str, Any] | None,
+    decision: dict[str, Any] | None = None,
+) -> None:
+    """승인된 특허 검색식을 config["_patent_query"]에 커밋 — 수집이 그대로 쓴다.
+
+    _commit_design_plan과 같은 계약이다: **사람이 고친 값(decision)이 AI 원안
+    (payload)보다 우선**하고, 원안은 payload에 남아 감사 이력이 유지된다. 커밋하지
+    않으면 게이트가 보여준 검색식은 안내문일 뿐이고 수집은 그것을 본 적 없이 돈다.
+    """
+    override = (decision or {}).get("patent_plan")
+    source = override if isinstance(override, dict) else (payload or {}).get("patent_plan")
+    if not isinstance(source, dict):
+        return
+    saved = {
+        key: source[key]
+        # 검색어·CPC는 여기 없다 - 검색어 정본은 목차이고 CPC는 BigQuery 전용이다.
+        for key in ("year_from", "year_to")
+        if key in source
+    }
+    if not saved:
+        return
+    project = await session.get(Project, project_id)
+    if project is None:
+        return
+    project.config = {**(project.config or {}), "_patent_query": saved}
+    logger.info(
+        "patent_query.committed", project_id=str(project_id), **{"cpc": saved.get("cpc_prefixes")}
+    )
+
+
 async def _commit_design_plan(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -445,7 +478,10 @@ async def _rehydrate_qa_selection(
         .scalars()
         .all()
     )
-    working = {row.id: (row.content, [uuid.UUID(str(s)) for s in row.source_ids]) for row in rows}
+    working = {
+        row.id: (row.content, [uuid.UUID(str(s)) for s in row.source_ids], dict(row.meta or {}))
+        for row in rows
+    }
     return overlay_working_copy(state, working)
 
 
@@ -729,16 +765,19 @@ async def _execute_run(project_id: uuid.UUID) -> None:
             #
             # 재개 지점을 함께 적는다(2026-09-06 철강 런 실사고): 본문 있는 절 때문에
             # 파생 상태가 REVIEWING이 되고, 그대로 재시작하면 advance가 작성을 건너뛰고
-            # 조립로 직행해 같은 '미작성 N개'로 즉시 재실패하는 루프가 된다. 색인부터
-            # 되밟으면 색인은 증분 스킵, 작성은 빈 절만 채우므로 손실이 없다(reopen과
-            # 같은 처방 — 그때는 사람이 SQL로 풀어야 했다).
+            # 조립로 직행해 같은 '미작성 N개'로 즉시 재실패하는 루프가 된다.
+            # 마커는 WRITING — 러너가 INDEXING 완료로 읽어 곧장 작성(빈 절만)으로 간다.
+            # 종전 RESEARCHING은 색인·리허설을 다시 돌았고(E5 실측 20분), 리허설이
+            # 다시 연 자료 게이트가 파생 REVIEWING으로 동기화돼 조립로 직행하는 같은
+            # 루프를 게이트 뒤에서 되풀이했다(2026-09-08). 파생 규칙도 부분 작성을
+            # WRITING으로 보게 고쳤지만(services/projects/derive), 마커가 있어야 빠르다.
             try:
                 async with open_session() as recovery:
                     row = await recovery.get(Project, project_id)
                     if row is not None:
                         row.config = {
                             **(row.config or {}),
-                            "resume_from": ProjectStage.RESEARCHING.value,
+                            "resume_from": ProjectStage.WRITING.value,
                         }
                         await recovery.commit()
             except Exception:
@@ -903,6 +942,9 @@ async def resume_run(project_id: uuid.UUID, decision: dict[str, Any]) -> None:
                 # 계약으로 커밋. 목차를 고친 채 곧장 진행하면 계획이 옛 목차 기준이라
                 # 커밋하지 않는다(재계산 라운드를 돌면 새 계획이 커밋된다).
                 await _commit_design_plan(session, project_id, review.payload, decision)
+            # 특허 검색 기간은 목차와 무관한 값이라 재계산·목차 수정 라운드에도 커밋한다 —
+            # 종전엔 replan이면 버려져, 화면에 남은 수정본을 수집이 본 적이 없었다(2026-09-08).
+            await _commit_patent_query(session, project_id, review.payload, decision)
         # 자료 풀 확정: 사람이 제외한 출처를 같은 커밋에서 is_included=false로 반영한다.
         n_excluded = 0
         if gate == ReviewGate.SOURCE_POOL.value:

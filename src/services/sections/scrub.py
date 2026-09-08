@@ -36,7 +36,13 @@ _MEMO_RES = (
 _CORRUPT_MARKER_RE = re.compile(r"\(출[^\s처()]{1,12}처(?=\s*\d)")
 # 화살표 재지정 메모 — "(출처 24 → 21)" → "(출처 21)"(2026-09-06 철강 2.2 실측). 재번호
 # 과정의 화살표가 그대로 남은 형태로, 위 _REASSIGN_RE("… → (출처 n))")와 괄호 구조가 다르다.
-_ARROW_RENUMBER_RE = re.compile(r"\(출처\s*[\d,\s]+\s*→\s*([\d,\s]+?)\s*\)")
+# "(출처 24 → 출처 23)"·"(출처 2, 6 → 출처 2)"처럼 화살표 뒤에 라벨을 다시 쓴 변형도
+# 같은 뜻이다(2026-09-08 E5 1.1·2.1 실측 4건 — 작성기의 자기 교정 흔적).
+_ARROW_RENUMBER_RE = re.compile(r"\(출처\s*[\d,\s]+\s*→\s*(?:출처\s*)?([\d,\s]+?)\s*\)")
+# 마커에 절 참조를 섞은 형태 — "(출처 48, 2.1절 참조)": 번호 마커와 참조 문구를 갈라
+# "(출처 48) (2.1절 참조)"로. 섞인 채로는 재번호 정규식이 못 알아봐 로컬 번호가 유령으로
+# 남는다(2026-09-08 E5 4.2 실측).
+_MARKER_WITH_REF_RE = re.compile(r"\(출처\s*([\d,\s]+?)\s*[,;]\s*([\d.]+절\s*참조)\)")
 # 범위 한정 메모 — "(출처 16, 18에 해당하지 않는 범위로 한정)"(2026-09-06 철강 3.3 실측).
 # 출처 선택 메모 — "(출처 13, 17 중 출처 13 적용)": 후보 중 하나를 골랐다는 작성 메모가 마커
 # 안에 남는다(2026-09-06 철강 3.1 재작성 실측, HWPX 본문에 그대로 노출). 고른 번호만 남긴다.
@@ -124,6 +130,28 @@ def _scrub_table_cells(content: str) -> tuple[str, int]:
     return joined, n
 
 
+def collapse_marker_memos(content: str) -> tuple[str, int]:
+    """마커 안 메모를 목표 번호만 남기고 접는다 — **재번호 전에** 돌리는 결정적 세정.
+
+    화살표·교체·선택 메모("(출처 24 → 출처 23)")는 번호를 품고 있어, 재번호 뒤에 접으면
+    로컬 번호가 전역 번호 자리에 그대로 남아 오귀속이 된다(E5 실측: 1.1·2.1 4건이 재번호를
+    비켜가 로컬 24·23 등이 본문에 노출). 작성 직후 정규화 사슬에서 먼저 접어 재번호가
+    정상 마커로 읽게 한다. scrub_leftovers(조립)는 세정 밖 경로용 이중 방어로 그대로 둔다.
+    """
+    out = content
+    n_total = 0
+    for pattern, repl in (
+        (_REASSIGN_RE, r" (출처 \1)"),
+        (_REPLACE_RE, r" (출처 \1)"),
+        (_ARROW_RENUMBER_RE, r"(출처 \1)"),
+        (_PICK_MEMO_RE, r"(출처 \1)"),
+        (_MARKER_WITH_REF_RE, r"(출처 \1) (\2)"),
+    ):
+        out, n = pattern.subn(repl, out)
+        n_total += n
+    return out, n_total
+
+
 def scrub_leftovers(content: str) -> tuple[str, list[str]]:
     """(세정된 본문, 세정 내역). 내역이 비면 손대지 않은 것."""
     notes: list[str] = []
@@ -142,6 +170,7 @@ def scrub_leftovers(content: str) -> tuple[str, list[str]]:
     out = _sub(_REPLACE_RE, r" (출처 \1)", "출처 교체 메모 정리", out)
     out = _sub(_ARROW_RENUMBER_RE, r"(출처 \1)", "출처 재지정 화살표 메모 정리", out)
     out = _sub(_PICK_MEMO_RE, r"(출처 \1)", "출처 선택 메모 정리", out)
+    out = _sub(_MARKER_WITH_REF_RE, r"(출처 \1) (\2)", "마커 안 절 참조 분리", out)
     out = _sub(_EXPLAIN_MEMO_RE, r"(출처 \1)", "출처 설명 메모 정리", out)
     out = _sub(_STRAY_LOCAL_NO_RE, "", "마커 뒤 낙오 번호 제거", out)
     for i, memo in enumerate(_MEMO_RES):

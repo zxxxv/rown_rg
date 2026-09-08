@@ -997,6 +997,9 @@ def _source_entry(index: int, src: SourceRef) -> str:
     line = f"[{index}] {_bib_label(src)}"
     if src.url:
         line += f" ({src.url})"
+    # 특허 집계(PATENT)에는 검색 시각을 찍지 않는다 - 그 자료의 재현 근거는 '언제
+    # 봤는가'가 아니라 자료 본문에 인쇄된 **검색식**이다. 웹 문서는 판이 없어 시각이
+    # 서지가 되지만, API 집계는 같은 검색식이면 같은 값이 나온다.
     if src.source_type == SourceType.WEB_SEARCH and src.collected_at is not None:
         stamp = src.collected_at.astimezone(_KST).strftime("%Y.%m.%d %H:%M")
         line += f" ({stamp} 검색)"

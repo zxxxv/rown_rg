@@ -171,6 +171,28 @@ def _scrub_base64_sources(node: Any) -> tuple[Any, int]:
     return node, 0
 
 
+def _extract_queries(node: Any) -> list[str]:
+    """중첩 구조를 재귀 순회하며 도구 입력의 ``query`` 문자열을 발화 순서대로 모은다.
+
+    고정 경로(``server_tool_use.input.query``)로 훑지 않는 이유는 base64 치환기가
+    3차까지 재발한 것과 같다 — 동적 필터링 웹도구(비-Haiku)는 검색을 code_execution
+    컨테이너 안에서 돌려 블록 중첩이 다르다. 값으로 판정하면 중첩이 바뀌어도 걸린다.
+    """
+    if isinstance(node, dict):
+        out: list[str] = []
+        q = node.get("query")
+        if isinstance(q, str) and q.strip():
+            out.append(q.strip())
+        for key, value in node.items():
+            if key == "query":
+                continue
+            out += _extract_queries(value)
+        return out
+    if isinstance(node, list):
+        return [q for value in node for q in _extract_queries(value)]
+    return []
+
+
 # 캐시 브레이크포인트를 붙여도 안전한 블록 유형 — 서버 도구 결과·텍스트.
 # 목록에 없는 유형(thinking 등)에 붙이면 400으로 챕터가 통째로 죽으므로 보수적으로 간다.
 _CACHEABLE_BLOCK_TYPES = frozenset(
@@ -365,6 +387,7 @@ class AnthropicAdapter(BaseLLMAdapter):
         # 시스템+도구+요청 프리픽스만은 항상 재사용되게 하는 안전망이다.
         _move_cache_boundary(anth_messages)
         sources: dict[str, dict[str, Any]] = {}  # url -> WebSource 필드(부분 누적)
+        queries: list[str] = []  # 실제 발화된 검색 질의(순서 보존·중복 제거)
         text_parts: list[str] = []
         in_tok = out_tok = cached_tok = cache_write_tok = 0
         stop_reason = "end_turn"
@@ -402,6 +425,7 @@ class AnthropicAdapter(BaseLLMAdapter):
             cached_tok += getattr(result.usage, "cache_read_input_tokens", 0) or 0
             cache_write_tok += getattr(result.usage, "cache_creation_input_tokens", 0) or 0
             self._collect_sources(result.content, sources)
+            self._collect_queries(result.content, queries)
             text_parts += [
                 getattr(b, "text", "") for b in result.content if getattr(b, "type", "") == "text"
             ]
@@ -439,6 +463,15 @@ class AnthropicAdapter(BaseLLMAdapter):
                 n_sources=len(sources),
             )
         web_sources = [WebSource(**fields) for fields in sources.values()]
+        # 발화 0건은 정상이 아니다 — 검색 도구를 켜고 부른 콜이므로 최소 1건은 나와야
+        # 한다. 0이면 캡처가 고장 났거나(SDK 블록 변경) 모델이 검색을 안 한 것이고,
+        # 둘 다 침묵하면 안 된다(계측 먼저 의심).
+        logger.info(
+            "anthropic.web_queries",
+            n_queries=len(queries),
+            n_sources=len(web_sources),
+            queries=queries[:20],
+        )
         return CompletionResponse(
             content="".join(text_parts),
             input_tokens=in_tok,
@@ -448,7 +481,25 @@ class AnthropicAdapter(BaseLLMAdapter):
             model=model,
             stop_reason=stop_reason,
             web_sources=web_sources,
+            web_queries=queries,
         )
+
+    @staticmethod
+    def _collect_queries(blocks: Any, queries: list[str]) -> None:
+        """도구 사용 블록에서 실제 발화된 검색 질의를 순서대로 누적(중복 제거)."""
+        seen = set(queries)
+        for b in blocks:
+            btype = str(
+                getattr(b, "type", "") or (b.get("type", "") if isinstance(b, dict) else "")
+            )
+            if "tool_use" not in btype and "web_search" not in btype:
+                # 회수 결과(web_fetch_tool_result)는 본문이 커서 순회 대상에서 뺀다.
+                # 검색 결과 블록은 provider가 질의를 되싣는 변형이 있어 포함한다.
+                continue
+            for q in _extract_queries(_block_to_dict(b)):
+                if q not in seen:
+                    seen.add(q)
+                    queries.append(q)
 
     @staticmethod
     def _build_web_tools(cfg: WebSearchConfig, model: str) -> list[dict[str, Any]]:

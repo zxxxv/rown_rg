@@ -50,6 +50,20 @@ class ProjectFacts:
     n_sections: int
     n_written: int
     finalized: bool
+    # 목차가 정한 절 수(config 정본). 0이면 모른다 — 행 수로 대신 잰다.
+    n_planned: int = 0
+
+
+def _planned_sections(config: dict) -> int:
+    from src.core.section_plan import SECTION_PLAN_KEY, load_section_plan
+
+    raw = config.get(SECTION_PLAN_KEY)
+    if not raw:
+        return 0
+    try:
+        return len(load_section_plan(raw))
+    except Exception:  # 옛 형식·깨진 값 — 모른다고 답한다
+        return 0
 
 
 async def collect_facts(session: AsyncSession, project: Project) -> ProjectFacts:
@@ -83,6 +97,7 @@ async def collect_facts(session: AsyncSession, project: Project) -> ProjectFacts
         n_sections=int(n_sections or 0),
         n_written=int(n_written or 0),
         finalized=project.completed_at is not None,
+        n_planned=_planned_sections(config),
     )
 
 
@@ -107,10 +122,15 @@ def derive_stage(project: Project, facts: ProjectFacts, *, running: bool) -> Pro
             pass
     if facts.finalized:
         return ProjectStage.COMPLETED
-    if facts.n_written > 0:
+    # 본문이 '다' 있어야 검토 차례다. 일부만 있으면 아직 쓸 절이 남은 것이라 WRITING —
+    # 절반만 쓰인 런을 REVIEWING으로 읽으면 재개가 작성을 건너뛰고 조립로 직행해
+    # '미작성 N개'로 즉시 재실패한다(2026-09-08 E5: 크레딧 소진 뒤 4/10 상태에서 게이트
+    # 재개가 이 길로 두 번 죽었다). 기대 절 수는 목차 정본이 우선, 모르면 행 수.
+    expected = max(facts.n_planned, facts.n_sections)
+    if facts.n_written > 0 and facts.n_written >= expected:
         # 본문이 있는데 확정 전 = 사람이 볼 차례다. 다시 열기가 정확히 이 자리로 온다.
         return ProjectStage.REVIEWING
-    if facts.n_chunks > 0:
+    if facts.n_chunks > 0 or facts.n_written > 0:
         return ProjectStage.WRITING
     if facts.n_sources > 0:
         return ProjectStage.RESEARCHING

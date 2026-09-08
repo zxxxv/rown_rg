@@ -58,7 +58,7 @@ from src.services.user_presets import list_public_presets, list_user_presets
 router = APIRouter(prefix="/library", tags=["library"])
 
 ALL_ROLES: list[str] = [r.value for r in Role]
-VALID_SOURCE_KINDS = {"gov", "academic", "media", "library", "upload", "web_search"}
+VALID_SOURCE_KINDS = {"gov", "academic", "media", "library", "upload", "web_search", "patent"}
 MAX_UPLOAD_BYTES = settings.max_upload_bytes  # 단일 진실 = config(2026-09-03 통일)
 
 
@@ -120,10 +120,15 @@ async def _get_parent_folder(session: AsyncSession, parent_id: UUID | None) -> L
 # 프로젝트 소스 타입(project_sources.source_type) → (id 접미사, 가상 하위 폴더 라벨).
 _SOURCE_GROUPS: list[tuple[str, str, str]] = [
     ("web_search", "ai", "AI 수집 자료"),
+    ("patent", "pat", "특허 집계 자료"),
     ("upload", "up", "사용자 업로드"),
     ("library", "lib", "라이브러리 참조"),
 ]
-_REGISTERED_BY = {"web_search": "AI 수집", "library": "라이브러리 참조"}
+_REGISTERED_BY = {
+    "web_search": "AI 수집",
+    "patent": "특허 DB 집계",
+    "library": "라이브러리 참조",
+}
 
 
 def _source_size(src: ProjectSource, content_md: str, node_sizes: dict[UUID, int]) -> int:
@@ -157,7 +162,7 @@ def _source_file(
     content_url: str | None = None
     if src.source_type == "library" and src.library_node_id is not None:
         download_url = f"library/files/{src.library_node_id}/download"
-    elif src.source_type == "web_search" and src.url:
+    elif src.source_type in ("web_search", "patent") and src.url:
         download_url = src.url
     # 수집 본문이 있으면 인라인 뷰어 경로를 준다 — 클릭 시 라이브러리 안에서 원문을 표시.
     if content_md.strip():

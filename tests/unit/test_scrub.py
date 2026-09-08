@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from src.services.sections.scrub import scrub_leftovers
+from src.services.sections.scrub import collapse_marker_memos, scrub_leftovers
 
 
 class TestSourceMemoRemoval:
@@ -35,6 +35,32 @@ class TestSourceMemoRemoval:
         cleaned, notes = scrub_leftovers(body)
         assert "(출처 22)" in cleaned
         assert "(출처 12에서 제외된 품목)" in cleaned
+
+
+class TestCollapseMarkerMemosBeforeRenumber:
+    """재번호 전 접기(2026-09-08 E5) - 마커 안 메모의 번호가 로컬로 남아 유령이 되는 것을 막는다."""
+
+    def test_arrow_with_label_collapses_to_target(self):
+        body = "ㅇ 준수비용이 증가함(출처 24 → 출처 23). 리스크로 작용함(출처 2, 6 → 출처 2)"
+        out, n = collapse_marker_memos(body)
+        assert out == "ㅇ 준수비용이 증가함(출처 23). 리스크로 작용함(출처 2)"
+        assert n == 2
+
+    def test_marker_with_section_ref_is_split(self):
+        body = "사례가 확인됨(출처 48, 2.1절 참조)"
+        out, n = collapse_marker_memos(body)
+        assert out == "사례가 확인됨(출처 48) (2.1절 참조)"
+        assert n == 1
+
+    def test_plain_markers_untouched(self):
+        body = "정상 마커(출처 3, 4)와 산문 (출처 12에서 제외된 품목) 참조"
+        out, n = collapse_marker_memos(body)
+        assert out == body and n == 0
+
+    def test_assembly_scrub_also_handles_label_arrow(self):
+        cleaned, notes = scrub_leftovers("증가함(출처 24 → 출처 23)")
+        assert cleaned == "증가함(출처 23)"
+        assert any("화살표" in n for n in notes)
 
 
 class TestMarkerAndCalloutRepair:

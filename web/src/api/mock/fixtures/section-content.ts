@@ -1,4 +1,18 @@
-import type { SectionContentResponse } from "@/api/types";
+import type { ProcessingInfo, SectionContentResponse } from "@/api/types";
+
+/** 결정층 처리 내역 없음 - 시연 본문은 병렬 작성·무처리 절로 둔다 */
+const NO_PROCESSING: ProcessingInfo = {
+  cumulative: false,
+  stacked: null,
+  folded: [],
+  memo_scrubbed: [],
+  cross_dedup_removed: [],
+  antecedent_restored: [],
+  table_dedup_removed: [],
+  conjunctions_tidied: 0,
+  part_artifacts_scrubbed: 0,
+  citation_repairs: 0,
+};
 
 export const RICH_2_3 = `## 2.3 인구·고령화 영향
 
@@ -64,6 +78,7 @@ const CONTENTS: Record<string, Omit<SectionContentResponse, "id" | "title">> = {
     qa_status: "passed",
     level: 2,
     evidence: { count: 24, scarce: false, plan_failed: false },
+    processing: NO_PROCESSING,
     figures: [
       {
         caption: "고령 인구 비중 추이",
@@ -104,6 +119,7 @@ const CONTENTS: Record<string, Omit<SectionContentResponse, "id" | "title">> = {
     level: 2,
     figures: [],
     evidence: { count: 24, scarce: false, plan_failed: false },
+    processing: NO_PROCESSING,
     citations: [
       {
         number: 1,
@@ -148,6 +164,7 @@ export function buildSectionContent(
     qa_status: "passed",
     level: sectionId.includes(".") ? 2 : 1,
     evidence: { count: 24, scarce: false, plan_failed: false },
+    processing: NO_PROCESSING,
     citations: [],
     figures: [],
   };

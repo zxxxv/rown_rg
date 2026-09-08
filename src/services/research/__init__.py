@@ -3,6 +3,7 @@ from src.services.research.web_research import (
     ResearchResult,
     ResearchSpec,
     WebResearchService,
+    unfired_queries,
 )
 
 __all__ = [
@@ -10,4 +11,5 @@ __all__ = [
     "ResearchResult",
     "ResearchSpec",
     "WebResearchService",
+    "unfired_queries",
 ]

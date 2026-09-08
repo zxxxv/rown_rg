@@ -36,6 +36,7 @@ from src.services.qa.cross_section import (
 from src.services.qa.gate import (
     claim_units,
     derived_numbers,
+    korean_magnitude,
     normalize_haystack,
     normalize_number,
     number_in_text,
@@ -137,6 +138,46 @@ def _rebuild_cited(content: str, chunk_of: dict[int, UUID]) -> list[UUID]:
     return [chunk_of[n] for n in numbers_in_order(content) if n in chunk_of]
 
 
+# 교정(마커 이동) 전용 정밀 규칙(2026-09-08 E4 정독: 자동 교정 12건 중 5건이 오귀속 생성).
+# 검출 눈금(gate.numeric_mentions)은 그대로 두고, '옮길 자격'만 좁힌다 — 옮기는 건
+# 본문을 바꾸는 일이라 검출보다 정밀도가 우선이다.
+# ①서수·순위·조문·절번호는 수치가 아니다: "제2차"의 2, "10위권"의 10, "3.3.2 참조".
+_ORDINAL_SUFFIX_RE = re.compile(r"^\s*(?:차|위|권|절|장|호|번|째|단계|항|조)")
+_SECTION_NO_RE = re.compile(r"^\d+\.\d+(?:\.\d+)+$")
+
+
+def _repair_eligible(tok: str, bare: str) -> bool:
+    """이 토큰을 근거로 마커를 옮겨도 되는가 — 서수·순위·절번호·짧은 맨 숫자는 불가."""
+    if _SECTION_NO_RE.match(tok):
+        return False
+    # 토크나이저가 "3.3.2"를 "3.3"으로 집는다 — 바로 뒤에 ".숫자"가 이어지면 절번호다.
+    if re.search(rf"(?<![\d.]){re.escape(tok)}\.\d", bare):
+        return False
+    pos = bare.find(tok)
+    if pos >= 0:
+        before = bare[max(0, pos - 2) : pos]
+        after = bare[pos + len(tok) : pos + len(tok) + 4]
+        if before.rstrip().endswith("제") or _ORDINAL_SUFFIX_RE.match(after):
+            return False
+        if "참조" in after:
+            return False
+    digits = re.sub(r"\D", "", tok)
+    # 3자리 미만 맨 정수·짧은 %는 우연 일치가 흔해 옮기는 근거가 못 된다("10%", "14").
+    if len(digits) < 3 and "." not in tok and korean_magnitude(tok) is None:
+        return False
+    return True
+
+
+def _bounded_in_text(tok: str, haystack_norm: str) -> bool:
+    """대상 청크 판정용 — 숫자 경계까지 본다("14건"이 "114건"의 부분문자열로 맞는 것 차단)."""
+    if not number_in_text(tok, haystack_norm):
+        return False
+    core = re.escape(re.sub(r"[^\d.]", "", tok).rstrip("."))
+    if not core:
+        return True
+    return re.search(rf"(?<![\d.]){core}(?![\d])", haystack_norm) is not None
+
+
 def _has_ghost_numbers(content: str, chunk_of: dict[int, UUID]) -> bool:
     """규약 밖 번호(마커 수 > cited 길이)가 있으면 참 — 재규약이 자리 배정을 어긋나게
     할 수 있어 이 절은 손대지 않는다(유령 출처 경고가 따로 잡는 기형 초안)."""
@@ -188,12 +229,17 @@ def repair_citations(
                 missing.append(tok)
         if not missing:
             continue  # 유지 — 인용 청크에 실재
-        # 교정 대상 탐색: 빠진 수치 **전부**를 가진 단일 청크만 인정한다.
+        # 옮길 자격: 빠진 수치 전부가 교정 근거로 쓸 만해야 한다(서수·순위·절번호·
+        # 짧은 맨 숫자 제외). 자격 미달이면 보류 — 검출기 경고 몫.
+        if not all(_repair_eligible(tok, bare) for tok in missing):
+            held.extend(missing)
+            continue
+        # 교정 대상 탐색: 빠진 수치 **전부**를 숫자 경계까지 맞춰 가진 단일 청크만 인정.
         target: UUID | None = None
         for cid, text in norm_pool.items():
             if cid == cited_id:
                 continue
-            if all(number_in_text(tok, text) for tok in missing):
+            if all(_bounded_in_text(tok, text) for tok in missing):
                 target = cid
                 break
         if target is None:

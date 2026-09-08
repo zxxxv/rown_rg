@@ -127,3 +127,87 @@ class TestRewriteCharts:
             lambda content: SimpleNamespace(converted=False, content=content, types=[], skipped=[]),
         )
         assert edit._scrubbed(draft, plan) is draft
+
+
+class TestDesignPlanWiring:
+    """재작성도 설계 검토의 실행 계획을 받는다(2026-09-08). 목차를 고쳐 설계가 갱신돼도
+    재작성만 옛 방식(설계 없이)으로 쓰던 병리의 처방. 작성 루프와 같은 문구·같은 자리."""
+
+    def _options(self, plan: SectionPlan) -> dict:
+        return {
+            "_design_plan": {
+                str(plan.section_id): {
+                    "goal": "정책 비교의 축을 세운다",
+                    "writing_plan": "① 국내 정책 ② 해외 정책 ③ 시사점",
+                    "owns": "정책 비교",
+                }
+            }
+        }
+
+    async def test_design_note_lands_in_guidance_before_instruction(self, monkeypatch):
+        captured: dict = {}
+
+        async def fake_split(section, chunks, **kw):
+            return None
+
+        async def fake_candidates(section, chunks, **kw):
+            captured["guidance"] = kw["context"].guidance
+            return [SectionDraft(section_id=section.section_id, content="본문", cited_chunk_ids=[])]
+
+        monkeypatch.setattr(edit, "generate_section_split", fake_split)
+        monkeypatch.setattr(edit, "generate_section_candidates", fake_candidates)
+
+        async def fake_retrieve(plan: SectionPlan):
+            return []
+
+        plan = _plan()
+        await edit.regenerate_section(
+            section=plan,
+            retrieve=fake_retrieve,
+            instruction="수치를 앞세워서",
+            model="test-model",
+            options=self._options(plan),
+        )
+        g = captured["guidance"]
+        assert "설계 검토에서 승인된 이 절의 실행 계획" in g
+        assert "정책 비교" in g
+        assert g.index("실행 계획") < g.index("편집 지시(최우선 반영)")
+
+    async def test_writing_plan_becomes_plan_hint_for_split(self, monkeypatch):
+        captured: dict = {}
+
+        async def fake_split(section, chunks, **kw):
+            captured["plan_hint"] = kw.get("plan_hint")
+            return None
+
+        async def fake_candidates(section, chunks, **kw):
+            return [SectionDraft(section_id=section.section_id, content="본문", cited_chunk_ids=[])]
+
+        monkeypatch.setattr(edit, "generate_section_split", fake_split)
+        monkeypatch.setattr(edit, "generate_section_candidates", fake_candidates)
+        monkeypatch.setattr(edit, "plan_part_count", lambda _min_chars: 2)
+
+        async def fake_retrieve(plan: SectionPlan):
+            return []
+
+        plan = _plan()
+        await edit.regenerate_section(
+            section=plan, retrieve=fake_retrieve, model="test-model", options=self._options(plan)
+        )
+        assert captured["plan_hint"] == "① 국내 정책 ② 해외 정책 ③ 시사점"
+
+    async def test_without_options_or_project_is_unchanged(self, monkeypatch):
+        captured: dict = {}
+        _wire_fakes(monkeypatch, captured)
+
+        async def fake_candidates(section, chunks, **kw):
+            captured["guidance"] = kw["context"].guidance
+            return [SectionDraft(section_id=section.section_id, content="본문", cited_chunk_ids=[])]
+
+        monkeypatch.setattr(edit, "generate_section_candidates", fake_candidates)
+
+        async def fake_retrieve(plan: SectionPlan):
+            return []
+
+        await edit.regenerate_section(section=_plan(), retrieve=fake_retrieve, model="test-model")
+        assert "실행 계획" not in (captured["guidance"] or "")

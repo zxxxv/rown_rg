@@ -13,6 +13,7 @@ LangGraph 노드는 `await WebResearchService().collect(spec)`만 래핑하면 �
 from __future__ import annotations
 
 import json
+import math
 import re
 from urllib.parse import urlparse
 
@@ -41,6 +42,9 @@ SYSTEM_PROMPT = """너는 보고서 작성을 위한 웹 리서처다.
 - 브리프의 **필수 검색어**는 그 절의 분석 관점이 요구하는 검색이다 — 각각을 최소
   1회 web_search로 실제로 던져라(비슷한 다른 검색으로 대체 금지). 특허분석·시장분석
   같은 관점은 그 데이터(출원 통계·시장 규모 수치)가 안 걷히면 절이 통째로 빈다.
+- `must_fire_queries`가 있으면 **그것이 이번 호출의 전부다**. 1차 수집에서 안 던져진
+  것으로 확인된 검색어이므로, 목록의 각 문자열을 **하나도 빠짐없이 web_search로 그대로
+  던져라**. 다른 검색을 추가하지 말고, 비슷한 질의로 대체하지도 마라.
 - 절 방향(direction)이 축을 가운뎃점(·)으로 열거하면(예: "사회·기술·경제·환경·정치
   분석") 각 축마다 검색을 나눠 던져라 — 한 축도 안 덮이면 그 축은 본문에서 통째로
   빠진다.
@@ -113,6 +117,12 @@ DEFAULT_SEARCH_SCOPE = "all"
 SUPPLEMENT_HINT = " (추가 심화 자료: 통계·사례·상반된 관점)"
 
 
+def domain_list(csv: str) -> list[str] | None:
+    """쉼표 구분 설정값 → 도메인 목록. 비면 None(필터 미적용)."""
+    items = [d.strip() for d in (csv or "").split(",") if d.strip()]
+    return items or None
+
+
 def collection_topic(topic: str, chapter_title: str, *, supplement: bool = False) -> str:
     """챕터 1콜의 수집 질의 주제 — '범위 앵커 — 장 제목'.
 
@@ -142,6 +152,10 @@ class ResearchSpec(BaseModel):
     briefs: list[str] = []
     # 검색 범위(domestic|balanced|global) — 프로젝트 설정에서 온다.
     scope: str = DEFAULT_SEARCH_SCOPE
+    # 이 장에서 **반드시 발화돼야 하는** 검색어(분석 관점이 요구하는 데이터 질의).
+    # briefs 안에도 문장으로 실리지만 그건 프롬프트고, 이 목록은 발화 여부를 대조하는
+    # 계약이다 — 프롬프트로 부탁만 하고 확인을 안 해서 특허 질의가 통째로 빠졌다.
+    required_queries: list[str] = []
 
 
 class CollectedSource(BaseModel):
@@ -158,6 +172,10 @@ class ResearchResult(BaseModel):
     sources: list[CollectedSource]
     manifest: dict  # 모델이 낸 raw 매니페스트(디버그·추적용)
     coverage_gaps: list[str]  # 출처가 하나도 안 붙은 목차 섹션
+    # 질의 실행 대장 — 모델이 실제로 던진 질의와, 필수 검색어 중 안 던진 것.
+    # 커버리지를 추측이 아니라 측정치로 만든다(2026-09-06).
+    queries: list[str] = []
+    missing_queries: list[str] = []
 
 
 class WebResearchService:
@@ -182,13 +200,17 @@ class WebResearchService:
         max_uses: int = 5,
         max_fetch_uses: int | None = None,
         max_tokens: int = 8000,
+        must_fire: list[str] | None = None,
     ) -> ResearchResult:
+        # must_fire = 1차 수집에서 안 던져진 필수 검색어. 재실행 라운드는 이것만 본다
+        # (같은 브리프로 다시 부르면 같은 질의를 다시 안 던진다 — 실측된 반복 회피).
         user = json.dumps(
             {
                 "topic": spec.topic,
                 "report_type": spec.report_type,
                 "outline": spec.outline,
                 **({"section_briefs": spec.briefs} if spec.briefs else {}),
+                **({"must_fire_queries": must_fire} if must_fire else {}),
             },
             ensure_ascii=False,
         )
@@ -204,6 +226,11 @@ class WebResearchService:
                 fetch_pages=True,
                 user_country=settings.research_user_country or country,
                 allowed_domains=allowed_domains,
+                # 한정(allowed)과 차단(blocked)은 함께 못 보낸다 — 한정이 이미 더 센
+                # 제약이고, 둘을 같이 보내면 provider가 400으로 거부한다.
+                blocked_domains=None
+                if allowed_domains
+                else domain_list(settings.research_blocked_domains),
             ),
         )
         response = await self.llm.complete(request)
@@ -213,6 +240,8 @@ class WebResearchService:
         await self._fill_pdf_bodies(sources)
         covered = {sec for s in sources for sec in s.matched_sections}
         coverage_gaps = [sec for sec in spec.outline if sec not in covered]
+        required = must_fire if must_fire is not None else spec.required_queries
+        missing = unfired_queries(required, response.web_queries)
 
         logger.info(
             "web_research.collected",
@@ -221,9 +250,17 @@ class WebResearchService:
             n_sources=len(sources),
             n_with_body=sum(1 for s in sources if s.content_md),
             coverage_gaps=len(coverage_gaps),
+            n_queries=len(response.web_queries),
+            n_required=len(required),
+            missing_queries=missing,
         )
         return ResearchResult(
-            spec=spec, sources=sources, manifest=manifest, coverage_gaps=coverage_gaps
+            spec=spec,
+            sources=sources,
+            manifest=manifest,
+            coverage_gaps=coverage_gaps,
+            queries=list(response.web_queries),
+            missing_queries=missing,
         )
 
     async def _fill_pdf_bodies(self, sources: list[CollectedSource]) -> None:
@@ -242,6 +279,43 @@ class WebResearchService:
             if body and not source.content_md:
                 source.content_md = body
         logger.info("web_research.pdf_filled", requested=len(targets), filled=len(bodies))
+
+
+# 필수 검색어가 "발화됐다"고 인정하는 토큰 겹침 비율. 모델은 지시받은 문자열을 그대로
+# 던지지 않고 어순·조사·부가어를 바꾼다("철강 특허 동향" → "steel patent trends 2026").
+# 완전 일치를 요구하면 대장이 전부 미발화로 뜨고, 낮추면 아무 질의나 통과한다.
+_QUERY_MATCH_RATIO = 0.6
+# 대조에서 버릴 토큰 — 어느 질의에나 붙어 겹침을 부풀린다.
+_QUERY_STOPWORDS = frozenset(
+    {"분석", "동향", "현황", "관련", "자료", "the", "of", "and", "in", "for", "on", "2026"}
+)
+
+
+def _query_tokens(text: str) -> set[str]:
+    """질의 → 대조용 토큰 집합(소문자·기호 제거·불용어 제거)."""
+    raw = re.split(r"[^0-9A-Za-z가-힣]+", text.lower())
+    return {t for t in raw if len(t) >= 2 and t not in _QUERY_STOPWORDS}
+
+
+def unfired_queries(required: list[str], issued: list[str]) -> list[str]:
+    """필수 검색어 중 **어느 발화 질의로도 덮이지 않은 것**을 순서대로 돌려준다.
+
+    덮임 판정은 토큰 겹침이다 — 필수 질의의 토큰 중 _QUERY_MATCH_RATIO 이상이 한
+    발화 질의 안에 있으면 그 검색은 이뤄진 것으로 본다. 여러 발화를 합쳐서 덮는 것은
+    인정하지 않는다(두 질의에 절반씩 흩어진 것은 그 검색을 한 게 아니다).
+    """
+    fired = [_query_tokens(q) for q in issued]
+    missing: list[str] = []
+    for req in required:
+        want = _query_tokens(req)
+        if not want:
+            continue
+        # ceil이다 - round는 토큰 4개짜리 질의에서 필요치를 2로 깎아 절반만
+        # 겹쳐도 '검색했다'가 된다(단위 테스트 test_split_across_two_queries).
+        need = max(1, math.ceil(len(want) * _QUERY_MATCH_RATIO))
+        if not any(len(want & got) >= need for got in fired):
+            missing.append(req)
+    return missing
 
 
 def _parse_manifest(text: str) -> dict:

@@ -18,7 +18,7 @@ import {
   Table2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -29,12 +29,14 @@ import {
 } from "@/api/checkpoints";
 import { ApiError } from "@/api/client";
 import { estimateLabel, formatUsd, useCostBasis } from "@/api/cost";
+import { useRewriteBatch, useRewriteBatchStatus } from "@/api/drift";
 import { progressKeys, useConfirmedStalled, useProgressSnapshot } from "@/api/progress";
 import { useProject } from "@/api/projects";
 import {
+  invalidateSection,
+  sectionKeys,
   useProjectSections,
   useRewriteBlock,
-  useRewriteSection,
   useSaveSection,
   useSectionContent,
   useSectionEvidence,
@@ -43,6 +45,7 @@ import {
 import type {
   ChapterNode,
   FigurePlaceholder,
+  ProcessingInfo,
   SectionCitation,
   SectionNode,
   SectionStatus,
@@ -55,6 +58,15 @@ import { LoadingSkeleton } from "@/components/feedback/LoadingSkeleton";
 import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { HelpTip } from "@/components/ui/help-tip";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -102,6 +114,135 @@ const WARNING_LABEL: Record<string, string> = {
   uncited_claims: "무근거 주장",
   renderable: "렌더 가능",
 };
+
+/** 문서 순서에서 이 절 **뒤**에 오는 완성 절들.
+ *
+ * 누적 문맥(앞 절 전문을 순차로 받아 쓰기)에서는 뒤 절이 이 절의 옛 본문을 전제로
+ * 쓰였다. 앞 절을 다시 쓰면 그 전제가 낡으므로, 어디까지 번지는지 사람이 보고 고른다
+ * (자동 실행은 하지 않는다 - 2026-09-08 결정). */
+function downstreamSections(
+  tree: ChapterNode[],
+  sectionId: string,
+): { id: string; label: string; title: string }[] {
+  const flat = tree.flatMap((ch, ci) =>
+    ch.children.map((s, si) => ({
+      id: s.id,
+      label: `${ci + 1}.${si + 1}`,
+      title: s.title,
+      status: s.status,
+    })),
+  );
+  const at = flat.findIndex((s) => s.id === sectionId);
+  if (at < 0) return [];
+  return flat.slice(at + 1).filter((s) => s.status === "completed");
+}
+
+/** 결정층이 이 절을 손본 건수 - 배지 숫자와 펼침 목록이 같은 눈금을 쓴다. */
+function processingCount(p: ProcessingInfo): number {
+  return (
+    p.memo_scrubbed.length +
+    p.cross_dedup_removed.length +
+    p.antecedent_restored.length +
+    p.table_dedup_removed.length +
+    p.conjunctions_tidied +
+    p.part_artifacts_scrubbed +
+    p.citation_repairs
+  );
+}
+
+/** 절 헤더 배지 - 누적 문맥으로 쓴 절인지, 작성 뒤 자동 정리가 몇 건인지.
+ *
+ * 순차·누적 작성으로 바뀐 뒤 절이 앞 절을 얼마나 보고 썼는지가 검토의 전제가 됐다
+ * (창 예산에 걸려 요지만 받은 절은 앞 절 수치를 새로 지어낼 위험이 크다). */
+function ProcessingBadges({ processing }: { processing: ProcessingInfo }) {
+  const count = processingCount(processing);
+  return (
+    <>
+      {processing.cumulative ? (
+        <Badge
+          variant="secondary"
+          title={
+            processing.folded.length > 0
+              ? `앞 절 전문을 받아 순차로 쓴 절입니다. 창 예산 때문에 요지만 받은 절: ${processing.folded.join(", ")}`
+              : "앞 절 전문을 받아 순차로 쓴 절입니다"
+          }
+        >
+          앞 절 {processing.stacked ?? 0}개 이어 씀
+          {processing.folded.length > 0 ? ` · 요지 ${processing.folded.length}` : ""}
+        </Badge>
+      ) : null}
+      {count > 0 ? (
+        <Badge
+          variant="outline"
+          className="font-normal"
+          title="작성 뒤 결정층이 손본 내역입니다 - 본문 위 '자동 정리' 펼침에서 실물을 봅니다"
+        >
+          자동 정리 {count}건
+        </Badge>
+      ) : null}
+    </>
+  );
+}
+
+/** 결정층 처리 내역 펼침 - 지운 문장·메모·표는 실물을, 나머지는 건수를 보인다.
+ *
+ * 결정층은 본문을 말없이 바꾼다. 바뀐 것이 안 보이면 결정층이 조용히 틀려도
+ * 사람이 못 잡는다(조용한 삭제 금지). 그래서 지운 실물을 그대로 늘어놓는다. */
+function ProcessingNotes({ processing }: { processing: ProcessingInfo }) {
+  const count = processingCount(processing);
+  if (count === 0 && !processing.cumulative) return null;
+  const counts: string[] = [];
+  if (processing.conjunctions_tidied > 0)
+    counts.push(`접속사 정리 ${processing.conjunctions_tidied}곳`);
+  if (processing.part_artifacts_scrubbed > 0)
+    counts.push(`파트 번호 잔재 제거 ${processing.part_artifacts_scrubbed}곳`);
+  if (processing.citation_repairs > 0)
+    counts.push(`출처 표기 교정 ${processing.citation_repairs}건`);
+  const lists: Array<{ label: string; items: string[] }> = [
+    { label: "회피 메모 소거", items: processing.memo_scrubbed },
+    { label: "앞 절과 겹쳐 걷어낸 문장", items: processing.cross_dedup_removed },
+    { label: "지시어가 끊겨 되살린 문장", items: processing.antecedent_restored },
+    { label: "앞 절 표와 같아 참조로 접은 표", items: processing.table_dedup_removed },
+  ].filter((g) => g.items.length > 0);
+  return (
+    <details className="group border-b border-border bg-bg-secondary px-6 py-2.5">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-fg">
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-fg-tertiary" aria-hidden />
+        자동 정리 {count}건
+        {processing.cumulative
+          ? ` · 앞 절 ${processing.stacked ?? 0}개 전문을 받아 작성${
+              processing.folded.length > 0 ? ` (요지만 받은 절 ${processing.folded.length})` : ""
+            }`
+          : ""}
+        <span className="ml-auto text-fg-tertiary group-open:hidden">펼치기</span>
+        <span className="ml-auto hidden text-fg-tertiary group-open:inline">접기</span>
+      </summary>
+      <div className="mt-2 flex flex-col gap-2 text-xs text-fg-secondary">
+        {processing.cumulative && processing.folded.length > 0 ? (
+          <p>
+            요지만 받은 앞 절: {processing.folded.join(", ")} - 이 절들의 수치는 새로 인용하지 않고
+            참조로만 잇도록 지시했습니다.
+          </p>
+        ) : null}
+        {counts.length > 0 ? <p>{counts.join(" · ")}</p> : null}
+        {lists.map((g) => (
+          <div key={g.label}>
+            <p className="font-medium text-fg">
+              {g.label} {g.items.length}건
+            </p>
+            <ul className="mt-0.5 flex flex-col gap-0.5 pl-3">
+              {g.items.map((item) => (
+                <li key={`${g.label}:${item}`} className="list-disc break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 /** 보고서 통합 작업공간 - 미리보기·본문 검토(QA)·편집을 한 화면으로(2026-08-07).
  *
@@ -432,6 +573,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
                 contentQuery={contentQuery}
                 qaWarnings={qaWarnings}
                 editable={!running}
+                downstream={downstreamSections(tree, selectedId)}
                 onEvidenceOpenChange={handleEvidenceOpenChange}
               />
             ) : (
@@ -860,6 +1002,7 @@ function ChapterSectionBlock({
               자료 부족
             </Badge>
           ) : null}
+          {query.data ? <ProcessingBadges processing={query.data.processing} /> : null}
         </h3>
         <Button variant="ghost" size="sm" onClick={onOpen}>
           <Pencil className="mr-1 h-4 w-4" />
@@ -975,12 +1118,15 @@ function SectionView({
   contentQuery,
   qaWarnings,
   editable,
+  downstream = [],
   onEvidenceOpenChange,
 }: {
   projectId: string;
   sectionId: string;
   contentQuery: ReturnType<typeof useSectionContent>;
   qaWarnings: QaSelectWarning[];
+  /** 이 절 뒤의 완성 절들 - 다시 쓴 뒤 "함께 다시 쓸까요"를 물을 대상 */
+  downstream?: { id: string; label: string; title: string }[];
   /** 근거 드로어가 열리고 닫힐 때 알린다 - 부모가 절 트리를 접어 자리를 내준다. */
   onEvidenceOpenChange?: (open: boolean) => void;
   /** 생성이 끝나야 편집·재작성을 연다 - 작성 중 초안은 재생성으로 갈아치워질 수 있고,
@@ -993,7 +1139,17 @@ function SectionView({
   // 본문 마커에 근거 원문을 붙이려면 절과 함께 받아야 한다(패널과 같은 캐시를 쓴다).
   const evidenceQuery = useSectionEvidence(projectId, sectionId, EVIDENCE_UI_ENABLED);
   const save = useSaveSection(projectId, sectionId);
-  const rewrite = useRewriteSection(projectId, sectionId);
+  // 절 전체 재작성은 백그라운드 작업으로 건다. 요청 안에서 돌리면 파트 5개에 4~5분이
+  // 걸려 브라우저 30초 타임아웃이 먼저 끊고 "재작성 실패"로 보였다(2026-09-07 실사용 -
+  // 서버는 끝까지 써서 저장했는데 화면만 실패였다). 묶음 재작성의 작업 큐를 한 절짜리로
+  // 쓰고, 상태를 폴링해 끝나면 본문을 다시 받는다. 화면을 떠나도 서버 작업은 계속된다.
+  const sectionQc = useQueryClient();
+  const rewriteBatch = useRewriteBatch(projectId);
+  const [rewriteWatching, setRewriteWatching] = useState(false);
+  const rewriteStatus = useRewriteBatchStatus(projectId, rewriteWatching);
+  // 폴링 첫 응답이 옛 작업의 잔상(running=false)일 수 있어, 도는 것을 한 번 본 뒤의
+  // 멈춤만 완료로 읽는다.
+  const sawRewriteRunning = useRef(false);
   const setLock = useSetSectionLock(projectId, sectionId);
   const costBasis = useCostBasis(projectId);
   const rewriteBlock = useRewriteBlock(projectId, sectionId);
@@ -1014,8 +1170,58 @@ function SectionView({
   // 쓰기 불편하다는 실사용 지적, 2026-08-09).
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [instruction, setInstruction] = useState("");
+  // 지시를 목차의 작성 방향에 저장할지 - 켜면 다음 재작성에도 적용되고 목차 편집
+  // 화면이 같은 문장을 보인다. 끄면 이번 1회만(종전 동작).
+  const [saveInstruction, setSaveInstruction] = useState(false);
+  // 재작성 뒤 "뒤 절도 다시 쓸까요" 확인창. 전파 실행 자체일 때는 다시 묻지 않는다.
+  const [askPropagate, setAskPropagate] = useState(false);
+  const [propagatePicked, setPropagatePicked] = useState<Set<string>>(new Set());
+  const propagatingRef = useRef(false);
   // 표→그래프 변환 중인 블록 위치 - 대화상자에서 유형·축을 고르고 저장한다.
   const [convertIdx, setConvertIdx] = useState<number | null>(null);
+
+  // 절 재작성 작업의 끝을 받는다 - 실패면 그 이유를, 성공이면 새 본문을.
+  const rewriteStatusData = rewriteStatus.data;
+  useEffect(() => {
+    if (!rewriteWatching || !rewriteStatusData) return;
+    if (rewriteStatusData.running) {
+      sawRewriteRunning.current = true;
+      return;
+    }
+    if (!sawRewriteRunning.current) return;
+    sawRewriteRunning.current = false;
+    setRewriteWatching(false);
+    const failures = Object.values(rewriteStatusData.failures ?? {});
+    if (rewriteStatusData.cancelled) {
+      toast.info("재작성이 중단되었습니다.");
+      return;
+    }
+    if (failures.length > 0) {
+      toast.error("재작성 실패", { description: failures[0] });
+      return;
+    }
+    void invalidateSection(sectionQc, projectId, sectionId);
+    const wasPropagation = propagatingRef.current;
+    propagatingRef.current = false;
+    if (wasPropagation) {
+      // 뒤 절 묶음이 끝났다 - 트리·본문 캐시를 통째로 다시 받는다(여러 절이 바뀌었다).
+      void sectionQc.invalidateQueries({ queryKey: sectionKeys.all });
+      toast.success("이어지는 절까지 다시 썼습니다.");
+      return;
+    }
+    toast.success("AI가 이 섹션을 다시 작성했습니다.");
+    setSelectedIdx(new Set());
+    setEditingIdx(null);
+    setBlockDraft("");
+    setInstruction("");
+    setEditing(false);
+    // 앞 절이 바뀌면 뒤 절은 낡은 본문을 전제로 남는다(누적 문맥). 자동으로 번지지
+    // 않고 매번 묻는다 - 대상과 값을 보고 사람이 고른다(2026-09-08 결정).
+    if (downstream.length > 0) {
+      setPropagatePicked(new Set(downstream.map((s) => s.id)));
+      setAskPropagate(true);
+    }
+  }, [rewriteWatching, rewriteStatusData, sectionQc, projectId, sectionId, downstream]);
 
   // 옛 원고를 보는 중이면 본문 자리에 그 내용을 편다. 편집·선택은 그동안 막는다
   // (읽는 것과 고치는 것을 섞으면 어느 원고를 고치는지 알 수 없다).
@@ -1153,7 +1359,8 @@ function SectionView({
 
   if (!data) return null;
 
-  const busy = save.isPending || rewrite.isPending || rewriteBlock.isPending;
+  const busy =
+    save.isPending || rewriteBatch.isPending || rewriteWatching || rewriteBlock.isPending;
 
   const clearBlockSelection = () => {
     setSelectedIdx(new Set());
@@ -1330,13 +1537,51 @@ function SectionView({
 
   const onRewriteSection = async () => {
     try {
-      await rewrite.mutateAsync(instruction.trim());
-      toast.success("AI가 이 섹션을 다시 작성했습니다.");
-      clearBlockSelection();
-      setEditing(false);
+      propagatingRef.current = false;
+      const res = (await rewriteBatch.mutateAsync({
+        sectionIds: [sectionId],
+        instruction: instruction.trim(),
+        saveInstruction: saveInstruction && instruction.trim().length > 0,
+      })) as { started?: boolean };
+      if (!res.started) {
+        toast.info("다른 재작성이 아직 진행 중입니다", {
+          description: "끝난 뒤 다시 시도하세요.",
+        });
+        return;
+      }
+      sawRewriteRunning.current = false;
+      setRewriteWatching(true);
+      toast.info("AI가 이 절을 다시 쓰고 있습니다", {
+        description: "보통 2~5분 걸립니다. 화면을 떠나도 계속되고, 끝나면 본문이 갱신됩니다.",
+      });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : "재작성에 실패했습니다.";
       toast.error("재작성 실패", { description: msg });
+    }
+  };
+
+  /** 고른 뒤 절을 이어서 다시 쓴다 - 지시는 싣지 않는다(이 절의 지시가 뒤 절 계약은 아니다). */
+  const onPropagate = async () => {
+    const ids = downstream.filter((s) => propagatePicked.has(s.id)).map((s) => s.id);
+    setAskPropagate(false);
+    if (ids.length === 0) return;
+    try {
+      propagatingRef.current = true;
+      const res = (await rewriteBatch.mutateAsync({ sectionIds: ids })) as { started?: boolean };
+      if (!res.started) {
+        propagatingRef.current = false;
+        toast.info("다른 재작성이 아직 진행 중입니다", { description: "끝난 뒤 다시 시도하세요." });
+        return;
+      }
+      sawRewriteRunning.current = false;
+      setRewriteWatching(true);
+      toast.info(`이어지는 절 ${ids.length}개를 다시 쓰고 있습니다`, {
+        description: "앞 절부터 차례로 씁니다. 화면을 떠나도 계속됩니다.",
+      });
+    } catch (err) {
+      propagatingRef.current = false;
+      const msg = err instanceof ApiError ? err.message : "재작성에 실패했습니다.";
+      toast.error("이어지는 절 재작성 실패", { description: msg });
     }
   };
 
@@ -1355,6 +1600,7 @@ function SectionView({
               자료 부족
             </Badge>
           ) : null}
+          <ProcessingBadges processing={data.processing} />
           {data.qa_status === "passed" ? (
             <Badge variant="default" className="bg-bg-success text-fg-success">
               QA 통과
@@ -1488,6 +1734,8 @@ function SectionView({
         </div>
       ) : null}
 
+      <ProcessingNotes processing={data.processing} />
+
       {qaWarnings.length > 0 ? (
         <div className="flex flex-col gap-1.5 border-b border-fg-warning/30 bg-bg-warning px-6 py-3">
           <p className="text-xs font-medium text-fg">정적검사 경고 {qaWarnings.length}건</p>
@@ -1529,14 +1777,15 @@ function SectionView({
               오른쪽 일부가 가려지는 것은 감수한다(부모가 절 트리를 접어 본문을 왼쪽으로
               넓혀 주는 보정만 유지). */}
           <div className="min-w-0 px-6 py-4">
-            {(rewrite.isPending || rewriteBlock.isPending) && (
+            {(rewriteWatching || rewriteBlock.isPending) && (
               <div className="mb-3 flex items-center gap-2 rounded border border-border-info bg-bg-info px-3 py-2 text-xs text-fg-info">
                 <Sparkles className="h-4 w-4 animate-pulse" />
                 AI가 {rewriteBlock.isPending ? "선택한 블록을" : "이 섹션을"} 다시 작성하고
                 있습니다…
+                {rewriteWatching ? " 보통 2~5분 걸리고, 화면을 떠나도 계속됩니다." : null}
               </div>
             )}
-            {blocks.length === 0 && !rewrite.isPending ? (
+            {blocks.length === 0 && !rewriteWatching ? (
               // 작성 실패로 빈 절 - 본문이 없으니 블록 편집 대신 재작성 진입점을 바로 준다
               // (2026-08-14 지적: 빈 절에서 재작성 버튼이 없어 복구 경로가 막혔다).
               <EmptyState
@@ -2073,6 +2322,32 @@ function SectionView({
               </button>
             ) : null}
           </div>
+          {/* 지시를 계약으로 승격 - 같은 요구("수치를 더 촘촘히")를 재작성할 때마다 다시
+              타이핑하던 것을 없앤다. 목차의 작성 방향과 이 칸이 갈라져 있던 것도 여기서
+              합쳐진다(2026-09-08 일원화). 블록 재작성은 절 계약이 아니라 제외. */}
+          {selectedBlocks.length === 0 ? (
+            <label
+              htmlFor="rewrite-save-instruction"
+              className="flex w-full cursor-pointer items-center gap-1.5 text-[11px] text-fg-secondary"
+            >
+              <Checkbox
+                id="rewrite-save-instruction"
+                checked={saveInstruction}
+                onCheckedChange={(v) => setSaveInstruction(v === true)}
+                disabled={busy || !instruction.trim()}
+              />
+              이 지시를 이 절의 작성 방향에 저장
+              <HelpTip title="작성 방향에 저장하면">
+                <p>
+                  지시가 <b>목차의 작성 방향</b>에 덧붙어, 다음에 이 절을 다시 쓸 때도 그대로
+                  적용됩니다. 목차 편집 화면에서도 같은 문장이 보이고 거기서 고칠 수 있습니다.
+                </p>
+                <p>
+                  끄면 이번 재작성에만 쓰이고 사라집니다. 한 번만 손보는 요구라면 끈 채로 두세요.
+                </p>
+              </HelpTip>
+            </label>
+          ) : null}
           {/* 안 고르기 - 절 전체를 대상으로 할 때만. 블록 하나에 3안은 견줄 거리가
               못 되고 값만 는다. 지시는 위 칸을 그대로 쓴다(지시 칸이 둘이면 어느 쪽이
               먹는지 모른다). */}
@@ -2115,6 +2390,63 @@ function SectionView({
           }}
         />
       ) : null}
+      {/* 앞 절을 다시 쓰면 뒤 절은 낡은 본문을 전제로 남는다 - 누적 문맥에서는 뒤 절이
+          앞 절 전문을 받아 쓰기 때문이다. 자동으로 번지지 않고 매번 묻는다: 대상과 값을
+          보이고 절별로 끌 수 있게(2026-09-08 결정). */}
+      <Dialog open={askPropagate} onOpenChange={setAskPropagate}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>이어지는 절도 다시 쓸까요?</DialogTitle>
+            <DialogDescription>
+              아래 절들은 이 절의 <b>바뀌기 전 내용</b>을 전제로 쓰였습니다. 고른 절만 앞에서부터
+              차례로 다시 씁니다. 나중에 개요의 '미반영'에서도 다시 걸 수 있습니다.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex max-h-64 flex-col gap-1 overflow-y-auto">
+            {downstream.map((s) => (
+              <label
+                key={s.id}
+                htmlFor={`propagate-${s.id}`}
+                className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-fg hover:bg-bg-secondary"
+              >
+                <Checkbox
+                  id={`propagate-${s.id}`}
+                  checked={propagatePicked.has(s.id)}
+                  onCheckedChange={(v) =>
+                    setPropagatePicked((prev) => {
+                      const next = new Set(prev);
+                      if (v === true) next.add(s.id);
+                      else next.delete(s.id);
+                      return next;
+                    })
+                  }
+                />
+                <span className="font-mono text-fg-tertiary">{s.label}</span>
+                <span className="truncate">{s.title}</span>
+              </label>
+            ))}
+          </div>
+          <DialogFooter className="items-center gap-2 sm:justify-between">
+            <span className="text-[11px] text-fg-tertiary">
+              {estimateLabel(costBasis.data, propagatePicked.size, { compact: true }) ??
+                `${propagatePicked.size}개 선택`}
+            </span>
+            <span className="flex gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setAskPropagate(false)}>
+                놔두기
+              </Button>
+              <Button
+                size="sm"
+                disabled={propagatePicked.size === 0}
+                onClick={() => void onPropagate()}
+              >
+                <Sparkles className="mr-1 h-3.5 w-3.5" />
+                {propagatePicked.size}개 다시 쓰기
+              </Button>
+            </span>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </article>
   );
 }

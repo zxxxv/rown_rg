@@ -36,6 +36,8 @@ TERM_MINING_KEY = "term_mining"
 _MAX_TERMS_PER_SOURCE = 80
 _MAX_DEF_CHARS = 240
 _MAX_KO_CHARS = 60
+# 채굴 표기 앞에 붙어 온 접속사 — 패턴 채굴이 문장 첫머리를 표기로 오인한 흔적.
+_LEADING_CONJ_RE = re.compile(r"^(?:또한|이외에도|그 외에도|그리고|아울러|및|즉|특히)\s+")
 _MAX_EN_CHARS = 80
 _MAX_ABBR_CHARS = 20
 
@@ -152,8 +154,11 @@ def _entry(
     context: str | None = None,
     origin: str = "pattern",
 ) -> dict[str, Any]:
+    # 선행 접속사는 표기가 아니다 — "또한 보에스타핀"이 표기로 적재돼 주입되면 본문에
+    # "이외에도 또한 보에스타핀" 같은 비문이 7곳 생겼다(2026-09-08 E4 정독 근인).
+    ko_clean = _LEADING_CONJ_RE.sub("", (ko or "").strip())
     return {
-        "ko": (ko or "").strip()[:_MAX_KO_CHARS] or None,
+        "ko": ko_clean[:_MAX_KO_CHARS] or None,
         "en": (en or "").strip()[:_MAX_EN_CHARS] or None,
         "abbr": (abbr or "").strip()[:_MAX_ABBR_CHARS] or None,
         "definition": (definition or "").strip()[:_MAX_DEF_CHARS] or None,

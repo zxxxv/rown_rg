@@ -429,3 +429,26 @@ class TestPrewarming:
         # 테이블 본문 ("a", "b", "1", "2")이 prewarm 입력에 들어가지 않아야 함.
         prewarm_text = " ".join(prewarm_call)
         assert "| a | b |" not in prewarm_text
+
+
+class TestSplitTableRows:
+    """표 청크 상한(2026-09-08) - 크기 계약을 우회하던 초대형 표를 행 단위로 쪼갠다."""
+
+    def test_small_table_untouched(self):
+        from src.services.indexing._chunking import _split_table_rows
+
+        t = "| a | b |\n|---|---|\n| 1 | 2 |"
+        assert _split_table_rows(t, 4000) == [t]
+
+    def test_oversized_table_split_with_header_repeated(self):
+        from src.services.indexing._chunking import _split_table_rows
+
+        rows = "\n".join(f"| 행{i} | {'값' * 30} |" for i in range(200))
+        t = "| 항목 | 값 |\n|---|---|\n" + rows
+        pieces = _split_table_rows(t, 2000)
+        assert len(pieces) > 1
+        assert all(len(p) <= 2000 + 80 for p in pieces)  # 머리행 반복분 여유
+        assert all(p.startswith("| 항목 | 값 |\n|---|---|\n") for p in pieces)
+        # 행이 하나도 유실되지 않는다
+        joined = "\n".join(pieces)
+        assert all(f"| 행{i} |" in joined for i in range(200))
