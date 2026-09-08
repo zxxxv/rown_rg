@@ -51,6 +51,35 @@ def test_violation_when_metric_line_has_other_number():
     assert "16" in out[0]["detail"] and "17" in out[0]["detail"]
 
 
+def test_no_violation_when_other_number_has_different_unit():
+    """같은 지표명 줄의 다른 속성 수치(건수)는 위반이 아니다 - E5 실측 오탐 2건."""
+    p1 = SectionPlan(chapter_number=2, section_number=2, title="수요")
+    p2 = SectionPlan(chapter_number=4, section_number=2, title="후보", builds_on=["2.2"])
+    config = config_with_plan({}, [p1, p2])
+    entry = {**_entry(), "metric": "고합금 STS 대형 단조소재", "value": "250", "unit": "mm"}
+    rows = _rows(
+        [p1, p2],
+        [
+            "ㅇ 고합금 STS 대형 단조소재는 두께 250mm 이상(출처 2)",
+            "| 고합금 STS 대형 단조소재·부품(②-5-D) | 13 |\n"
+            "ㅇ 고합금 STS 대형 단조소재 수요 제안 13건",
+        ],
+        [{"ledger_entries": [entry]}, {}],
+    )
+    assert injected_value_findings(rows, config) == []
+    # 같은 단위로 다른 값을 쓰면 위반
+    rows = _rows(
+        [p1, p2],
+        [
+            "ㅇ 고합금 STS 대형 단조소재는 두께 250mm 이상(출처 2)",
+            "ㅇ 고합금 STS 대형 단조소재는 두께 200mm 이상급으로 정의됨",
+        ],
+        [{"ledger_entries": [entry]}, {}],
+    )
+    out = injected_value_findings(rows, config)
+    assert len(out) == 1 and "200" in out[0]["detail"]
+
+
 def test_no_violation_when_value_matches():
     p1 = SectionPlan(chapter_number=2, section_number=2, title="수요")
     p2 = SectionPlan(chapter_number=4, section_number=3, title="추진", builds_on=["2.2"])

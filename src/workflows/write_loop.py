@@ -76,6 +76,7 @@ from src.services.retrieval.section import SectionRetriever
 from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
 from src.services.sections.part_refs import scrub_part_artifacts
+from src.services.sections.scrub import collapse_marker_memos
 from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
@@ -664,6 +665,13 @@ async def run_write_loop(
             if n_parts:
                 section_meta[section.section_id]["part_artifacts_scrubbed"] = (
                     section_meta[section.section_id].get("part_artifacts_scrubbed", 0) + n_parts
+                )
+            # 마커 안 메모("(출처 24 → 출처 23)"·"(출처 48, 2.1절 참조)")는 재번호 전에 접어야
+            # 번호가 로컬로 남지 않는다 — 조립 세정은 재번호 뒤라 늦다(E5 실측 5건).
+            text, n_memos = collapse_marker_memos(text)
+            if n_memos:
+                section_meta[section.section_id]["marker_memos_collapsed"] = (
+                    section_meta[section.section_id].get("marker_memos_collapsed", 0) + n_memos
                 )
             if cumulative_on:
                 # 부정 목록 회피 메모 소거(E3) — 자기회귀 생성은 지우기가 없어 중간

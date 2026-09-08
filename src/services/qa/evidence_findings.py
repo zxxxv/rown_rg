@@ -555,15 +555,36 @@ _DUP_MIN = 3
 _DUP_CRITICAL = 8
 
 
-_INJECT_MIN_METRIC_CHARS = 4
+_INJECT_MIN_METRIC_CHARS = 5
+
+
+def _mentions_with_unit(line: str, unit: str) -> list[str]:
+    """줄의 수치 언급 중 주입 엔트리와 같은 단위가 바로 뒤에 붙은 것만.
+
+    지표명은 같아도 다른 속성을 세는 수치는 위반이 아니다 — E5 실측: "고합금 STS 대형
+    단조소재" 주입값 250(mm)을 '수요 제안 13건'과, "전기용융로" 30(%)을 '후보 10건'과
+    맞세워 critical 2건이 떴다. 단위가 없는 엔트리는 종전대로 전부 본다.
+    """
+    if not unit:
+        return [t for t in numeric_mentions(line) if t]
+    out: list[str] = []
+    for t in numeric_mentions(line):
+        if not t:
+            continue
+        for m in re.finditer(re.escape(t), line):
+            tail = line[m.end() : m.end() + len(unit) + 2].lstrip()
+            if tail.startswith(unit):
+                out.append(t)
+                break
+    return out
 
 
 def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list[dict[str, Any]]:
     """앞 절에서 주입된 확정값(사실 대장)과 본문 값의 결정적 대조 → critical 행.
 
-    판정: 주입 엔트리의 지표명(4자 이상)이 본문 줄에 그대로 등장하는데 그 줄들 어디에도
-    주입값이 없고 다른 수치가 있으면 위반. 지표명이 본문에 없으면 판정하지 않는다
-    (재서술은 사용자 기준상 허용 — 여기서 잡는 건 '같은 지표에 다른 값'뿐).
+    판정: 주입 엔트리의 지표명(5자 이상)이 본문 줄에 그대로 등장하는데 그 줄들 어디에도
+    주입값이 없고 **같은 단위의** 다른 수치가 있으면 위반. 지표명이 본문에 없으면 판정하지
+    않는다(재서술은 사용자 기준상 허용 — 여기서 잡는 건 '같은 지표에 다른 값'뿐).
     """
     from src.core.section_plan import SECTION_PLAN_KEY, load_section_plan
     from src.services.ledger import select_for_refs
@@ -591,6 +612,7 @@ def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list
         for e in entries:
             metric = str(e.get("metric") or "").strip()
             value = str(e.get("value") or "").strip()
+            unit = str(e.get("unit") or "").strip()
             if len(metric) < _INJECT_MIN_METRIC_CHARS or not re.search(r"\d", value):
                 continue
             hit_lines = [ln for ln in lines if metric in ln]
@@ -600,7 +622,7 @@ def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list
             line_norms = [{normalize_number(t) for t in numeric_mentions(ln)} for ln in hit_lines]
             if v_norm and any(v_norm in norms for norms in line_norms):
                 continue
-            others = sorted({t for ln in hit_lines for t in numeric_mentions(ln) if t})
+            others = sorted({t for ln in hit_lines for t in _mentions_with_unit(ln, unit)})
             if others:
                 violations.append(f"{metric}: 주입값 {value} / 본문 {', '.join(others[:3])}")
         if violations:
