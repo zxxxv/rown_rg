@@ -1,10 +1,19 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Controller, FormProvider, useForm, useFormContext } from "react-hook-form";
+import { useBlocker } from "react-router-dom";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { HelpTip } from "@/components/ui/help-tip";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,6 +41,8 @@ export interface ProjectConfigFormProps {
   frozen?: boolean;
   defaultValues?: Partial<ProjectFormValues>;
   onSubmit?: (values: ProjectFormValues) => void | Promise<void>;
+  /** 저장하지 않은 변경 여부를 부모에게 알린다 - 개요가 이 값으로 패널 접기를 막는다. */
+  onDirtyChange?: (dirty: boolean) => void;
   onCancel?: () => void;
   submitting?: boolean;
 }
@@ -54,6 +65,7 @@ export function ProjectConfigForm({
   frozen = false,
   defaultValues,
   onSubmit,
+  onDirtyChange,
   onCancel,
   submitting,
 }: ProjectConfigFormProps) {
@@ -73,11 +85,37 @@ export function ProjectConfigForm({
     getValues,
     reset,
     watch,
-    formState: { dirtyFields, isSubmitting },
+    formState: { dirtyFields, isDirty, isSubmitting },
   } = form;
   // 생성 폼은 순수 메모리 상태라 잠깐 다른 화면에 다녀오거나 새로고침만 해도
   // 목차 편집이 통째로 날아갔다 - 브라우저에 초안을 남긴다(수정 모드는 서버가 진실).
   const draft = useProjectDraft(form, !isEdit, initialDraft);
+
+  // ─── 저장하지 않은 변경 ───
+  // 목차를 고쳐 놓고 저장을 안 누르면 그대로 사라진다 - 패널이 접히거나(아코디언은
+  // 접을 때 내용을 통째로 버린다) 다른 화면으로 가면 끝이다. 생성 폼은 브라우저에
+  // 자동 저장되므로 이 경고가 필요 없다(2026-09-08 사용자 요청).
+  const dirty = isEdit && !frozen && isDirty;
+  const dirtyChangeRef = useRef(onDirtyChange);
+  dirtyChangeRef.current = onDirtyChange;
+  useEffect(() => {
+    dirtyChangeRef.current?.(dirty);
+  }, [dirty]);
+  // 사라질 때는 '변경 없음'으로 돌려놓는다 - 부모에 켜진 채로 남으면 그 뒤로 패널이
+  // 안 접힌다(버리고 닫기로 언마운트되는 경로).
+  useEffect(() => () => dirtyChangeRef.current?.(false), []);
+  // 새로고침·창 닫기
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+  // 앱 안에서 다른 화면으로 - 라우터가 멈춰 세우고 물어본다.
+  const blocker = useBlocker(dirty);
 
   const onPresetChange = (preset: string | null) => {
     const current = getValues();
@@ -134,7 +172,11 @@ export function ProjectConfigForm({
 
   const submitValues = handleSubmit(async (values) => {
     await onSubmit?.(values);
-    if (!isEdit) clearProjectDraft(); // 저장됐으면 초안은 역할이 끝났다
+    if (!isEdit)
+      clearProjectDraft(); // 저장됐으면 초안은 역할이 끝났다
+    // 저장된 값이 새 기준이다 - 안 하면 저장한 뒤에도 '저장하지 않은 변경'이 남는다.
+    // 실패하면 위에서 던져 여기 못 오므로, 못 저장한 변경은 그대로 표시된다.
+    else reset(values);
   });
 
   const onClickSubmit = async () => {
@@ -152,11 +194,57 @@ export function ProjectConfigForm({
       jumpTo(first);
       return;
     }
-    await submitValues();
+    // 저장 실패는 호출부가 토스트로 알린다 - 여기서는 삼켜 '변경 있음'을 유지한다.
+    try {
+      await submitValues();
+    } catch {
+      /* 위에서 알렸다 */
+    }
   };
 
   return (
     <FormProvider {...form}>
+      {/* 저장 유도 띠 - 고친 것이 있는 동안만 화면 아래에 떠 있는다. 저장 단추는
+          긴 목차 맨 아래에 있어 스크롤하지 않으면 보이지 않는다. */}
+      {dirty ? (
+        <div className="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-4">
+          <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-fg-warning/50 bg-bg px-4 py-2 shadow-lg">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-fg-warning" aria-hidden />
+            <span className="text-xs text-fg">저장하지 않은 변경이 있습니다</span>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void onClickSubmit()}
+              disabled={submitting || isSubmitting}
+            >
+              {submitting || isSubmitting ? "저장 중…" : "저장"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      <Dialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) blocker.reset?.();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>저장하지 않은 변경이 있습니다</DialogTitle>
+            <DialogDescription>
+              지금 나가면 고친 목차·옵션이 사라집니다. 남아서 저장을 누르면 반영됩니다.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => blocker.proceed?.()}>
+              버리고 나가기
+            </Button>
+            <Button type="button" onClick={() => blocker.reset?.()}>
+              남아서 저장하기
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {/* 생성 = 2컬럼(본문+고정 요약 사이드바). 수정(edit)은 개요 아코디언 같은
           좁은 컨테이너에 임베드되므로 단일 컬럼 + 하단 액션 바로 그린다 -
           320px 고정 사이드바가 좁은 폭에서 본문을 짓누르는 문제 방지. */}
@@ -409,7 +497,13 @@ export function ProjectConfigForm({
               <ReadinessPanel issues={foldedIssues} onJump={jumpTo} compact />
             )}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {dirty ? (
+                  <span className="mr-1 inline-flex items-center gap-1.5 text-xs text-fg-warning">
+                    <span className="h-2 w-2 rounded-full bg-fg-warning" aria-hidden />
+                    저장하지 않은 변경
+                  </span>
+                ) : null}
                 <Badge variant="secondary">프리셋 · {presetLabel(watchedConfig.preset)}</Badge>
                 <Badge variant="secondary">
                   모델 · {MODEL_MODE_LABEL[watchedConfig.model_mode] ?? watchedConfig.model_mode}
@@ -422,10 +516,14 @@ export function ProjectConfigForm({
                   </Button>
                 ) : null}
                 {frozen ? null : (
+                  // 바뀐 것이 없으면 눌러도 할 일이 없다 - 흐리게 두어 '지금은 저장할
+                  // 것이 없다'를 말한다(고치면 위 띠와 함께 살아난다).
                   <Button
                     type="button"
+                    variant={dirty ? "default" : "outline"}
                     onClick={() => void onClickSubmit()}
-                    disabled={submitting || isSubmitting}
+                    disabled={submitting || isSubmitting || !dirty}
+                    title={dirty ? undefined : "바뀐 내용이 없습니다"}
                   >
                     {submitting || isSubmitting ? "처리 중…" : "저장"}
                   </Button>
