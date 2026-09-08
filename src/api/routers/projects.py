@@ -526,6 +526,8 @@ async def get_preset_detail(
                         key_points=list(s.key_points),
                         agents=list(s.agents),
                         builds_on=list(s.builds_on),
+                        patent_keyword=getattr(s, "patent_keyword", "") or "",
+                        patent_keyword_en=getattr(s, "patent_keyword_en", "") or "",
                     )
                     for s in ch.sections
                 ],

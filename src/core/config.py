@@ -91,7 +91,9 @@ class Settings(BaseSettings):
     # 순차로 돌리고 앞 절 '전문'을 캐시 스택으로 싣는다. 서사 사슬(C)의 요약과 달리
     # 원문 그대로라 요약 콜이 없고, 값 주입(사실 대장)은 인용 사슬 담당으로 함께 간다.
     # A팔(값 주입만) 대비 절 간 중복·수치 어긋남 실측 대조용(.env WRITE_CUMULATIVE_CONTEXT).
-    write_cumulative_context: bool = False
+    # E5 통합 런(2026-09-08, 정독 7.1·청크 대조 무근거 1.6%)으로 기본 채택 - 순차·누적이
+    # 기본이고 병렬 값 주입만은 실험용 off 경로로 남는다.
+    write_cumulative_context: bool = True
     # 누적 스택 상한(문자) — 거친 상수 상한. 실제 방어는 콜마다 동적 예산
     # (cumulative.stack_char_budget: 창 − 재시도 출력 − 실제 고정 입력)이고 이 값은
     # 그 위의 러프 필터다. 옛 16만 자는 창(20만 토큰)을 넘는 장식 캡이었다(2026-09-07

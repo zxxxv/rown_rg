@@ -31,12 +31,10 @@ import {
   chapterIssueCounts,
   collectOutlineIssues,
   type FormIssue,
-  formatRefLabel,
   indexOutlineIssues,
   LIMITS,
   MAX_AGENTS_PER_SECTION,
   type OutlineField,
-  parseRefLabel,
 } from "./validation";
 
 // ─── 목차 편집기(순수) - 장·절·에이전트 배정을 value/onChange로 편집한다 ───
@@ -95,8 +93,6 @@ export interface DraftSection {
   direction: string;
   key_points: string[];
   analysts: string[];
-  /** 의존 계약("4.1"|"4.1(지표)"|"4.*") - 앞 절 확정값을 받아 쓴다(사실 대장 주입) */
-  builds_on: string[];
   /** 특허 검색어(KIPRIS 자유검색) - 특허 관점이 배정된 절에서만 쓴다.
    *  비우면 절 제목에서 자동으로 뽑는다. */
   patent_keyword: string;
@@ -169,7 +165,6 @@ export function emptySection(): DraftSection {
     direction: "",
     key_points: [""],
     analysts: [],
-    builds_on: [],
     patent_keyword: "",
     patent_keyword_en: "",
   };
@@ -189,46 +184,18 @@ export function fromPreset(detail: PresetDetail): DraftChapter[] {
       direction: s.direction,
       key_points: [...s.key_points],
       analysts: [...s.agents],
-      builds_on: [...s.builds_on],
-      patent_keyword: "",
-      patent_keyword_en: "",
+      // 내 프리셋에 저장한 검색어가 다음 프로젝트로 넘어온다(2026-09-08).
+      patent_keyword: s.patent_keyword ?? "",
+      patent_keyword_en: s.patent_keyword_en ?? "",
     })),
   }));
 }
 
-/** builds_on id 토큰("s:<uuid>"|"c:<uuid>") → 현재 번호 표시("4.1"|"4.*").
- * 번호 문자열은 그대로 통과, 대상이 사라진 토큰은 null(의존도 함께 사라진 것). */
-function tokenToLabel(
-  raw: string,
-  secLabelById: Map<string, string>,
-  chNumById: Map<string, string>,
-): string | null {
-  const s = /^\s*s:([0-9a-fA-F-]{36})(?:\(\s*([^()]+?)\s*\))?\s*$/.exec(raw);
-  if (s) {
-    const label = secLabelById.get(s[1].toLowerCase());
-    if (!label) return null;
-    return s[2] ? `${label}(${s[2]})` : label;
-  }
-  const c = /^\s*c:([0-9a-fA-F-]{36})(?:\.\*)?\s*$/.exec(raw);
-  if (c) {
-    const num = chNumById.get(c[1].toLowerCase());
-    return num ? `${num}.*` : null;
-  }
-  return raw;
-}
-
 /** 저장된 outline → 편집기 초안. 서버 발급 id를 _id로 잇는다(정체성 왕복의 반쪽).
- * builds_on의 id 토큰은 현재 번호로 표시 변환한다 - 편집기 안은 항상 번호이고,
- * 번호→토큰 재해석은 저장 시점에 서버가 한다. */
+ * 이어받기(builds_on)는 편집기가 다루지 않는다 - 작성이 앞 절 전문을 순차로 받는
+ * 누적 문맥이라 사람이 절 간 의존을 적을 일이 없다(2026-09-08). 저장된 값은 서버가
+ * 그대로 보관한다. */
 export function fromOutline(outline: Outline): DraftChapter[] {
-  const secLabelById = new Map<string, string>();
-  const chNumById = new Map<string, string>();
-  outline.chapters.forEach((ch, ci) => {
-    if (ch.id) chNumById.set(ch.id.toLowerCase(), String(ci + 1));
-    ch.sections.forEach((s, si) => {
-      if (s.id) secLabelById.set(s.id.toLowerCase(), `${ci + 1}.${si + 1}`);
-    });
-  });
   return outline.chapters.map((ch) => ({
     _id: ch.id ?? draftId(),
     title: ch.title,
@@ -238,9 +205,6 @@ export function fromOutline(outline: Outline): DraftChapter[] {
       direction: s.direction,
       key_points: [...s.key_points],
       analysts: [...s.analysts],
-      builds_on: s.builds_on
-        .map((b) => tokenToLabel(b, secLabelById, chNumById))
-        .filter((b): b is string => b !== null),
       patent_keyword: s.patent_keyword ?? "",
       patent_keyword_en: s.patent_keyword_en ?? "",
     })),
@@ -262,7 +226,8 @@ export function toOutline(chapters: DraftChapter[]): Outline | undefined {
           direction: s.direction.trim(),
           key_points: s.key_points.map((k) => k.trim()).filter(Boolean),
           analysts: s.analysts,
-          builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
+          // 편집기는 이어받기를 다루지 않는다 - 빈 값으로 보내면 서버가 AI 흐름으로 채운다.
+          builds_on: [],
           patent_keyword: s.patent_keyword.trim(),
           patent_keyword_en: s.patent_keyword_en.trim(),
         })),
@@ -283,9 +248,9 @@ export function toPresetChapters(chapters: DraftChapter[]): PresetChapterDetail[
           direction: s.direction.trim(),
           key_points: s.key_points.map((k) => k.trim()).filter(Boolean),
           agents: s.analysts,
+          builds_on: [],
           patent_keyword: s.patent_keyword.trim(),
           patent_keyword_en: s.patent_keyword_en.trim(),
-          builds_on: s.builds_on.map((b) => b.trim()).filter(Boolean),
         })),
     }))
     .filter((ch) => ch.sections.length > 0);
@@ -299,71 +264,6 @@ function move<T>(arr: T[], index: number, delta: -1 | 1): T[] {
   next[index] = next[target];
   next[target] = item;
   return next;
-}
-
-// ─── 이어받기는 번호로 저장되고 번호는 위치에서 나온다 ───
-// 그래서 절을 옮기거나 지우면 "4.1"이 **말없이 다른 절**을 가리키게 된다(드래그를
-// 붙이면서 이 사고가 한 번의 손짓으로 일어난다). 구조가 바뀔 때마다 번호를 절
-// 정체성(_id)으로 되짚어 다시 매긴다 - 사람이 고른 것은 "그 절"이지 "그 번호"가 아니다.
-
-/** 위치 → 표시 번호. 편집기 안에서는 배열 위치가 곧 번호다(제목 없는 절도 한 칸 차지). */
-function refIndex(chapters: DraftChapter[]): {
-  idByLabel: Map<string, string>;
-  chapterIdByNum: Map<string, string>;
-  labelById: Map<string, string>;
-  numByChapterId: Map<string, string>;
-} {
-  const idByLabel = new Map<string, string>();
-  const chapterIdByNum = new Map<string, string>();
-  const labelById = new Map<string, string>();
-  const numByChapterId = new Map<string, string>();
-  chapters.forEach((ch, ci) => {
-    chapterIdByNum.set(String(ci + 1), ch._id);
-    numByChapterId.set(ch._id, String(ci + 1));
-    ch.sections.forEach((s, si) => {
-      const label = `${ci + 1}.${si + 1}`;
-      idByLabel.set(label, s._id);
-      labelById.set(s._id, label);
-    });
-  });
-  return { idByLabel, chapterIdByNum, labelById, numByChapterId };
-}
-
-/** 구조가 바뀐 뒤 builds_on 번호를 다시 매긴다(before의 번호 → 절 _id → after의 번호).
- * 대상이 사라졌으면 원래 표기를 남긴다 - 조용히 지우면 의존이 사라진 줄 모른다
- * (검증이 "없는 절을 가리킵니다"로 잡아 준다). 순수 함수. */
-export function withRemappedRefs(before: DraftChapter[], after: DraftChapter[]): DraftChapter[] {
-  const from = refIndex(before);
-  const to = refIndex(after);
-  let changed = false;
-  const remapped = after.map((ch) => ({
-    ...ch,
-    sections: ch.sections.map((s) => {
-      if (s.builds_on.length === 0) return s;
-      const next = s.builds_on.map((raw) => {
-        const ref = parseRefLabel(raw);
-        if (!ref) return raw;
-        if (ref.section === null) {
-          const chId = from.chapterIdByNum.get(String(ref.chapter));
-          const num = chId ? to.numByChapterId.get(chId) : undefined;
-          return num ? `${num}.*` : raw;
-        }
-        const secId = from.idByLabel.get(`${ref.chapter}.${ref.section}`);
-        const label = secId ? to.labelById.get(secId) : undefined;
-        if (!label) return raw;
-        const [chapter, section] = label.split(".");
-        return formatRefLabel({
-          chapter: Number(chapter),
-          section: Number(section),
-          metric: ref.metric,
-        });
-      });
-      if (next.every((v, i) => v === s.builds_on[i])) return s;
-      changed = true;
-      return { ...s, builds_on: next };
-    }),
-  }));
-  return changed ? remapped : after;
 }
 
 /** 절을 다른 자리로(다른 장으로도) 옮긴 새 목차. to.si는 **옮긴 뒤** 들어갈 자리. */
@@ -553,9 +453,8 @@ export function OutlineEditor({
       return next;
     });
 
-  // 구조가 바뀌는 모든 변경은 여기를 지난다 - builds_on 번호를 절 정체성으로 다시
-  // 매겨서, 옮기거나 지운 뒤에도 사람이 고른 "그 절"을 계속 가리키게 한다.
-  const emit = (next: DraftChapter[]) => onChange(withRemappedRefs(chapters, next));
+  // 구조가 바뀌는 모든 변경은 여기를 지난다.
+  const emit = (next: DraftChapter[]) => onChange(next);
 
   // ─── 드래그로 순서 바꾸기 ───
   // 라이브러리 없이 HTML5 드래그로 한다(의존성 0). 손잡이만 draggable이라 입력칸
@@ -623,7 +522,7 @@ export function OutlineEditor({
     const timer = window.setTimeout(() => {
       const el = document.getElementById(outlineElementId(focusTarget));
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
-      // 핵심 포인트·이어받기·에이전트는 입력 하나가 아니라 묶음이라 id가 감싼 div에
+      // 핵심 포인트·에이전트는 입력 하나가 아니라 묶음이라 id가 감싼 div에
       // 붙는다 - 그 안의 첫 컨트롤을 잡아 줘야 "이동"이 커서까지 옮긴 게 된다.
       const focusable =
         el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
@@ -1035,7 +934,6 @@ function SectionEditor({
   duplicated: boolean;
   /** 칸별 문제("ci:si:field") */
   issueByField: Map<string, FormIssue>;
-  /** 목차 전체 - 이어받기 후보 목록의 출처 */
   /** 펼쳐져 있는가 - 접히면 한 줄(번호·제목·에이전트·문제 배지)만 남는다 */
   expanded: boolean;
   onToggle: () => void;
@@ -1072,7 +970,7 @@ function SectionEditor({
   const needsPatentData = section.analysts.some((a) => a.includes("특허"));
   const autoPatentKeyword = needsPatentData ? patentKeywordFromTitle(section.title) : "";
   // 접힌 줄에도 그 절의 상태가 보여야 한다 - 35절을 접어 두고도 어디가 비었는지 안다.
-  const rowIssues = (["sectionTitle", "direction", "keyPoints", "analysts", "buildsOn"] as const)
+  const rowIssues = (["sectionTitle", "direction", "keyPoints", "analysts"] as const)
     .map((f) => issueOf(f))
     .filter((i): i is FormIssue => i !== undefined);
   const rowBlockers = rowIssues.filter((i) => i.level === "blocker").length;
@@ -1338,8 +1236,8 @@ function SectionEditor({
                       <b>"큰따옴표"</b> 는 그 말이 붙어 있는 문헌만 찾습니다
                     </li>
                     <li>
-                      <b>단어*</b> 로 끝을 열어 둡니다(수소환원* → 수소환원제철·수소환원로 등).
-                      다만 <b>다른 연산자와 섞으면 결과가 0건이 되니</b> 단독으로만 쓰세요.
+                      <b>단어*</b> 로 끝을 열어 둡니다(수소환원* → 수소환원제철·수소환원로 등). 다만{" "}
+                      <b>다른 연산자와 섞으면 결과가 0건이 되니</b> 단독으로만 쓰세요.
                     </li>
                   </ul>
                   <p>
@@ -1418,39 +1316,8 @@ function SectionEditor({
               />
             </Field>
           ) : null}
-          {/* '앞 절 이어받기' 입력 칸은 걷어냈다(2026-08-26 결정).
-              이어받기와 **작성 순서는 한 질문**이다 - 앞 절 내용이 있어야 쓸 수 있으니
-              순차로 쓰는 것이고, 그래서 둘을 따로 물으면 사람이 두 번 답해야 한다.
-              이제 목차가 확정되면 AI가 그래프 초안을 뽑고, 작성 루프가 그대로 순서로
-              쓴다(services/generation/dependency_graph). 손으로 적으라고 하면 아무도
-              안 적었다 - 예타 프리셋 146절 중 5절, v6 런 주입 적립 0건.
-              프리셋이 이미 적어 둔 값은 그대로 정본이라 AI가 덮지 않는다. */}
-          {section.builds_on.length > 0 ? (
-            <p className="flex flex-wrap items-center gap-1 pl-8 text-[11px] text-fg-tertiary">
-              <span>
-                이어받기: <span className="text-fg-secondary">{section.builds_on.join(", ")}</span>
-              </span>
-              <HelpTip title="이어받기란?">
-                <p>
-                  이 절이 <b>앞의 다른 절 내용을 받아 이어 쓴다</b>는 표시입니다. 옆에 적힌 번호가
-                  그 대상 절입니다.
-                </p>
-                <p>
-                  그래서 이 절은 <b>가리킨 절들보다 나중에 쓰입니다</b>. 앞 절에서 이미 말한 것을
-                  다시 설명하지 않고, 그 내용을 전제로 삼아 이어 갑니다.
-                </p>
-                <p>
-                  이 값은 여기서 고치지 않습니다. 프리셋이 적어 둔 값이 있으면 그대로 쓰고,
-                  <b>목차 전체에 한 곳도 없을 때만</b> 본문 작성이 시작될 때 AI가 절 사이 순서를 한
-                  번 뽑아 채웁니다.
-                </p>
-                <p>
-                  절을 지우거나 순서를 바꾸면 번호가 밀려 엉뚱한 절을 가리킬 수 있습니다. 그럴 때는
-                  오른쪽 '생성 준비'에 사유가 뜨니 그 안내대로 고쳐 주세요.
-                </p>
-              </HelpTip>
-            </p>
-          ) : null}
+          {/* 이어받기(builds_on) 표시는 걷어냈다(2026-09-08) - 작성이 앞 절 전문을 순차로
+              받는 누적 문맥이라 절 간 의존을 따로 보일 이유가 없다. */}
           {/* 이 절이 실제로 무엇으로 검색되는지 - 장 제목이 함께 들어간다는 사실을
             설명문으로 말하는 대신 결과를 보여준다. 확정 값은 실행 후 설계 검토 화면이
             서버에서 계산해 다시 보여준다. */}

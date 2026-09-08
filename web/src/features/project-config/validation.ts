@@ -2,9 +2,11 @@
  * core/outline.normalize_outline, api/schemas/project)의 거울.
  *
  * 왜 거울을 두는가: 지금까지 목차 쪽 계약은 서버만 알고 있었다. 절이 40개를 넘어도,
- * 이어받기가 없는 절을 가리켜도, 제목 없는 절이 조용히 버려져도 폼은 아무 말이
- * 없다가 "프로젝트 생성" 한 번에 422 토스트 한 줄로 끝났다 - 어느 절이 문제인지도
- * 알려주지 않았다(2026-08-25 사용자 지적).
+ * 제목 없는 절이 조용히 버려져도 폼은 아무 말이 없다가 "프로젝트 생성" 한 번에 422
+ * 토스트 한 줄로 끝났다 - 어느 절이 문제인지도 알려주지 않았다(2026-08-25 사용자 지적).
+ *
+ * 이어받기(builds_on) 검사는 걷어냈다(2026-09-08): 편집 칸이 이미 없고, 작성이 앞 절
+ * 전문을 순차로 받는 누적 문맥으로 바뀌어 절 간 의존을 사람이 적을 일이 없다.
  *
  * 여기는 순수 계산만 한다(DOM·폼 라이브러리 무관). 화면 둘이 같은 결과를 쓴다:
  *   - ReadinessPanel: 사이드바 체크리스트("무엇이 빠져서 생성이 안 되나")
@@ -26,8 +28,6 @@ export const LIMITS = {
   sectionTitle: 255,
   /** services/generation/planner.MAX_SECTIONS - 넘으면 생성이 422로 막힌다 */
   sections: 40,
-  /** core/builds_on.MAX_REFS_PER_SECTION */
-  refsPerSection: 2,
   /** projects._validate_rules_config */
   rules: 10,
 } as const;
@@ -46,7 +46,6 @@ export type OutlineField =
   | "direction"
   | "keyPoints"
   | "analysts"
-  | "buildsOn"
   | "patentKeyword"
   | "patentKeywordEn";
 
@@ -89,37 +88,11 @@ interface SectionLike {
   direction: string;
   key_points: string[];
   analysts: string[];
-  builds_on: string[];
 }
 
 interface ChapterLike {
   title: string;
   sections: SectionLike[];
-}
-
-/** builds_on 사람 표기 - core/builds_on._REF_RE의 거울("4.1" | "4.1(총사업비)" | "4.*"). */
-const REF_RE = /^\s*(\d+)\.(\d+|\*)(?:\(\s*([^()]+?)\s*\))?\s*$/;
-
-/** 이어받기 표기 1개의 해석 - section=null이면 장 전체("4.*"). */
-export interface ParsedRef {
-  chapter: number;
-  section: number | null;
-  metric: string | null;
-}
-
-/** 표기 → 해석. 못 읽으면 null(고르는 UI에서는 옛 값·손편집만 여기 걸린다). */
-export function parseRefLabel(raw: string): ParsedRef | null {
-  const m = REF_RE.exec(raw);
-  if (!m) return null;
-  const section = m[2] === "*" ? null : Number(m[2]);
-  // 장 전체 참조에 지표 지정은 뜻이 없다 - core/builds_on.parse_ref와 같은 규칙.
-  return { chapter: Number(m[1]), section, metric: section === null ? null : (m[3] ?? null) };
-}
-
-/** 해석 → 표기. 저장되는 문자열은 반드시 이 함수를 거친다(손으로 조립하지 않는다). */
-export function formatRefLabel(ref: ParsedRef): string {
-  const base = `${ref.chapter}.${ref.section === null ? "*" : ref.section}`;
-  return ref.section !== null && ref.metric?.trim() ? `${base}(${ref.metric.trim()})` : base;
 }
 
 const outlineTarget = (
@@ -154,27 +127,6 @@ export function foldIssues(issues: FormIssue[]): FormIssue[] {
 /** 목차만 본 문제 목록. 프리셋 편집기처럼 제목·주제가 없는 화면도 이것만 쓴다. */
 export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
   const issues: FormIssue[] = [];
-
-  // 제출 후의 번호를 미리 계산한다. 제목 없는 절·빈 장은 저장할 때 사라지므로,
-  // 편집기에 보이는 번호와 서버가 이어받기를 해석하는 번호가 어긋날 수 있다.
-  const survivingLabels = new Set<string>(); // 살아남는 절 - 편집기 번호 기준
-  const survivingChapters = new Set<number>(); // 살아남는 장 - 편집기 번호(1-base)
-  let shifted = false;
-  let cleanCi = 0;
-  chapters.forEach((ch, ci) => {
-    const titled = ch.sections.filter((s) => s.title.trim());
-    if (titled.length === 0) return;
-    cleanCi += 1;
-    survivingChapters.add(ci + 1);
-    if (cleanCi !== ci + 1) shifted = true;
-    let cleanSi = 0;
-    ch.sections.forEach((s, si) => {
-      if (!s.title.trim()) return;
-      cleanSi += 1;
-      survivingLabels.add(`${ci + 1}.${si + 1}`);
-      if (cleanSi !== si + 1) shifted = true;
-    });
-  });
 
   const total = countSubmittedSections(chapters);
   if (total === 0) {
@@ -248,8 +200,7 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
       const hasContent =
         s.direction.trim().length > 0 ||
         s.key_points.some((k) => k.trim()) ||
-        s.analysts.length > 0 ||
-        s.builds_on.length > 0;
+        s.analysts.length > 0;
 
       if (!title) {
         // 빈 줄 하나는 편집 중 자연스러운 상태다. 내용까지 적어 놓고 제목만 빠진
@@ -385,93 +336,8 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
           target: outlineTarget(ci, si, "analysts"),
         });
       }
-
-      // 앞 절 이어받기 - 서버(normalize_outline)가 422로 막는 것과 같은 검사를
-      // 같은 순서로 한다. 여기서 잡아야 만들기 전에 고칠 수 있다.
-      const refs = s.builds_on.map((r) => r.trim()).filter(Boolean);
-      const accepted = new Set<string>();
-      for (const raw of refs) {
-        const m = REF_RE.exec(raw);
-        if (!m) {
-          issues.push({
-            id: `sec-${ci}-${si}-ref-bad-${raw}`,
-            kind: "sec-ref-bad",
-            level: "blocker",
-            where: label,
-            message: `이어받기 표기를 읽을 수 없습니다: ${raw}. 절 번호로 적으세요(예: 4.1, 4.1(총사업비), 4.*).`,
-            target: outlineTarget(ci, si, "buildsOn"),
-          });
-          continue;
-        }
-        const chapterNo = Number(m[1]);
-        const isWhole = m[2] === "*";
-        const refLabel = `${chapterNo}.${m[2]}`;
-        if (isWhole) {
-          if (!survivingChapters.has(chapterNo)) {
-            issues.push({
-              id: `sec-${ci}-${si}-ref-noch-${raw}`,
-              kind: "sec-ref-noch",
-              level: "blocker",
-              where: label,
-              message: `이어받기가 없는 장을 가리킵니다: ${refLabel}`,
-              target: outlineTarget(ci, si, "buildsOn"),
-            });
-            continue;
-          }
-        } else if (refLabel === `${ci + 1}.${si + 1}`) {
-          issues.push({
-            id: `sec-${ci}-${si}-ref-self`,
-            kind: "sec-ref-self",
-            level: "blocker",
-            where: label,
-            message: "이어받기가 자기 자신을 가리킵니다.",
-            target: outlineTarget(ci, si, "buildsOn"),
-          });
-          continue;
-        } else if (!survivingLabels.has(refLabel)) {
-          issues.push({
-            id: `sec-${ci}-${si}-ref-nosec-${raw}`,
-            kind: "sec-ref-nosec",
-            level: "blocker",
-            where: label,
-            message: `이어받기가 없는 절을 가리킵니다: ${refLabel}`,
-            target: outlineTarget(ci, si, "buildsOn"),
-          });
-          continue;
-        }
-        const key = isWhole ? `c${chapterNo}` : refLabel;
-        if (accepted.has(key)) continue;
-        accepted.add(key);
-        if (accepted.size > LIMITS.refsPerSection) {
-          issues.push({
-            id: `sec-${ci}-${si}-ref-many`,
-            kind: "sec-ref-many",
-            level: "blocker",
-            where: label,
-            message: `이어받기는 절당 ${LIMITS.refsPerSection}개까지입니다. 더 필요하면 장 전체(${ci + 1}.*)로 적으세요.`,
-            target: outlineTarget(ci, si, "buildsOn"),
-          });
-          break;
-        }
-      }
     });
   });
-
-  // 번호 밀림 - 사라지는 줄 때문에 이어받기가 말없이 다른 절을 가리키게 된다.
-  // 서버는 제출된 목차의 위치로만 해석하므로, 여기서 막지 않으면 아무도 모른다.
-  const usesRefs = chapters.some((ch) => ch.sections.some((s) => s.builds_on.length > 0));
-  if (shifted && usesRefs) {
-    issues.push({
-      id: "outline-renumber",
-      kind: "outline-renumber",
-      level: "blocker",
-      paint: false,
-      where: "목차",
-      message:
-        "저장할 때 사라지는 줄(제목 없는 절·빈 장) 때문에 절 번호가 당겨집니다. 이어받기가 다른 절을 가리키게 되니 제목을 채우거나 그 줄을 지우세요.",
-      target: outlineTarget(0, 0, "sectionTitle"),
-    });
-  }
 
   for (const group of duplicateQueryGroups(chapters)) {
     const first = group.sections[0];

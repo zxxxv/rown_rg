@@ -31,6 +31,13 @@ from src.workflows.write_loop import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _parallel_default(monkeypatch):
+    """병렬 계약 테스트는 옛 기본(병렬 작성)을 전제한다 - 누적 문맥이 기본이 된 뒤(2026-09-08)
+    명시 고정. 누적 테스트(TestCumulativeContext)는 안에서 True로 다시 켠다."""
+    monkeypatch.setattr(settings, "write_cumulative_context", False)
+
+
 class _StubClient:
     """모든 호출에 같은 텍스트를 돌려주는 가짜 LLMClient."""
 

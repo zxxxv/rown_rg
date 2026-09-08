@@ -48,7 +48,6 @@ function toSection(v: unknown): DraftSection {
     analysts: strArray(s.analysts),
     patent_keyword: typeof s.patent_keyword === "string" ? s.patent_keyword : "",
     patent_keyword_en: typeof s.patent_keyword_en === "string" ? s.patent_keyword_en : "",
-    builds_on: strArray(s.builds_on),
   };
 }
 

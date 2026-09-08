@@ -218,6 +218,8 @@ export const BriefSectionSchema = z.object({
   key_points: z.array(z.string()).default([]),
   analysts: z.array(z.string()).default([]),
   builds_on: z.array(z.string()).default([]),
+  patent_keyword: z.string().catch(""),
+  patent_keyword_en: z.string().catch(""),
   search_query: z.string().default(""),
   volume: BriefVolumeSchema.nullish(),
 });

@@ -885,8 +885,9 @@ async def resume_run(project_id: uuid.UUID, decision: dict[str, Any]) -> None:
                 # 계약으로 커밋. 목차를 고친 채 곧장 진행하면 계획이 옛 목차 기준이라
                 # 커밋하지 않는다(재계산 라운드를 돌면 새 계획이 커밋된다).
                 await _commit_design_plan(session, project_id, review.payload, decision)
-                # 특허 검색식도 같은 계약으로 커밋 — 수집이 이 값을 그대로 쓴다.
-                await _commit_patent_query(session, project_id, review.payload, decision)
+            # 특허 검색 기간은 목차와 무관한 값이라 재계산·목차 수정 라운드에도 커밋한다 —
+            # 종전엔 replan이면 버려져, 화면에 남은 수정본을 수집이 본 적이 없었다(2026-09-08).
+            await _commit_patent_query(session, project_id, review.payload, decision)
         # 자료 풀 확정: 사람이 제외한 출처를 같은 커밋에서 is_included=false로 반영한다.
         n_excluded = 0
         if gate == ReviewGate.SOURCE_POOL.value:
