@@ -106,6 +106,23 @@ def inherit_markers(text: str, pool_chunk_ids: list[str], chunk_to_global: dict)
     return _LOCAL_MARK_RE.sub(_sub, text)
 
 
+def tag_global_markers(text: str) -> str:
+    """이미 **전역 번호**인 본문의 마커를 변환 없이 자료 태그로 씌운다(재작성 스택용).
+
+    작성 루프의 스택은 "이번 실행에서 쓴 절"을 전제하므로 inherit_markers가 로컬 n을
+    근거팩 n번째로 읽는다. 그런데 절 재작성은 **조립을 지난 본문**을 앞 절로 싣는다 —
+    그 번호는 이미 출처장 전역 번호라, 로컬로 읽으면 풀 안이면 다른 자료로 바뀌고 풀
+    밖이면 마커가 통째로 지워진다(2026-09-08 일원화 점검에서 발견). 전역은 그대로
+    태그만 씌우면 되고, 조립의 _tags_to_markers가 (출처 g)로 되돌린다.
+    """
+
+    def _sub(m: re.Match) -> str:
+        nums = list(dict.fromkeys(int(x) for x in re.findall(r"\d+", m.group(1) or m.group(2))))
+        return "(자료 " + ", ".join(f"G{n}" for n in nums) + ")" if nums else ""
+
+    return _LOCAL_MARK_RE.sub(_sub, text)
+
+
 def handoff_note(prior_titles: Sequence[tuple[str, str, str]]) -> str:
     """순차 승계 지시(실험 S) — 앞 절 '제목·다룬 것 목록'과 승계 선언 지시, 본문 전문 0자.
 

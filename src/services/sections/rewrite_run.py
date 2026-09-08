@@ -26,9 +26,10 @@ from sqlalchemy import select
 
 from src.core.section_plan import plan_from_config
 from src.core.state import ProjectState
-from src.core.types import SectionDraft, SectionPlan
+from src.core.types import ProjectStage, SectionDraft, SectionPlan
 from src.db.models.section import Section
 from src.db.session import async_session_maker
+from src.services.generation.cumulative import tag_global_markers
 
 if TYPE_CHECKING:  # pragma: no cover - 순환 import 회피(라우터가 Project를 넘긴다)
     from src.db.models.project import Project
@@ -41,9 +42,13 @@ class RewriteFailed(RuntimeError):
 
 
 async def _other_sections(
-    project_id: UUID, target_id: UUID
+    project_id: UUID, target_id: UUID, *, renumbered: bool
 ) -> tuple[dict[UUID, str], dict[UUID, dict]]:
-    """대상 절을 뺀 나머지 절의 (본문, meta) — 누적 스택·절 간 소거·사실 대장의 재료."""
+    """대상 절을 뺀 나머지 절의 (본문, meta) — 누적 스택·절 간 소거·사실 대장의 재료.
+
+    renumbered=True(조립을 지난 프로젝트)면 본문의 인용 번호가 이미 전역이다. 그대로
+    실으면 스택의 마커 상속이 로컬로 오독해 다른 자료를 가리키므로 태그로 씌워 넘긴다.
+    """
     async with async_session_maker() as session:
         rows = (
             (await session.execute(select(Section).where(Section.project_id == project_id)))
@@ -55,8 +60,9 @@ async def _other_sections(
     for row in rows:
         if row.id == target_id:
             continue
-        if (row.content or "").strip():
-            texts[row.id] = row.content
+        content = row.content or ""
+        if content.strip():
+            texts[row.id] = tag_global_markers(content) if renumbered else content
         if row.meta:
             metas[row.id] = dict(row.meta)
     return texts, metas
@@ -90,7 +96,9 @@ async def rewrite_section_via_loop(
     if not any(p.section_id == plan.section_id for p in full_plan):
         # 계획 정본에 없는 절(옛 프로젝트·행 폴백) — 그 절 하나로 문서 순서를 삼는다.
         full_plan = [plan]
-    texts, metas = await _other_sections(project.id, plan.section_id)
+    # 조립을 지난 프로젝트의 본문은 전역 번호다(renumber는 assemble에서 돈다).
+    renumbered = project.status in (ProjectStage.COMPLETED.value, ProjectStage.ARCHIVED.value)
+    texts, metas = await _other_sections(project.id, plan.section_id, renumbered=renumbered)
 
     state = ProjectState(
         project_id=project.id,
