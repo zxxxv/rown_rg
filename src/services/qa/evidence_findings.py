@@ -556,6 +556,9 @@ _DUP_CRITICAL = 8
 
 
 _INJECT_MIN_METRIC_CHARS = 5
+# 표에서 적립된 엔트리의 열 이름이 이름·구분 열이면 값은 문자열 셀에서 긁힌 숫자다
+# ("단위과제 후보명" 열의 "연산 30만톤급 …"에서 30) — 지표가 아니므로 대조하지 않는다.
+_NAME_COLUMN_RE = re.compile(r"(명|구분|품목|이름|항목|내용|범주)$")
 
 
 def _mentions_with_unit(line: str, unit: str) -> list[str]:
@@ -613,9 +616,18 @@ def injected_value_findings(rows: list[Section], config: dict[str, Any]) -> list
             metric = str(e.get("metric") or "").strip()
             value = str(e.get("value") or "").strip()
             unit = str(e.get("unit") or "").strip()
+            quals = e.get("qualifiers") if isinstance(e.get("qualifiers"), dict) else {}
+            column = str(quals.get("열") or "").strip()
             if len(metric) < _INJECT_MIN_METRIC_CHARS or not re.search(r"\d", value):
                 continue
+            if column and _NAME_COLUMN_RE.search(column):
+                continue
             hit_lines = [ln for ln in lines if metric in ln]
+            if column and not unit:
+                # 표 행 라벨이 지표명인 엔트리는 열 이름까지 같이 있는 줄만 같은 지표로 본다 —
+                # "고합금 STS 대형 단조소재" 250(핵심 요구 물성 열)을 '수요 제안 건수' 13과
+                # 맞세운 오탐(E5). 열 이름 없는 줄은 판정하지 않는다(정밀도 우선).
+                hit_lines = [ln for ln in hit_lines if column in ln]
             if not hit_lines:
                 continue
             v_norm = normalize_number(value)

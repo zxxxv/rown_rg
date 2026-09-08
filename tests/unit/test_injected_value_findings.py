@@ -80,6 +80,46 @@ def test_no_violation_when_other_number_has_different_unit():
     assert len(out) == 1 and "200" in out[0]["detail"]
 
 
+def test_table_row_entry_requires_column_name_and_skips_name_columns():
+    """표 행 라벨 엔트리는 열 이름이 함께 있는 줄만 대조, 이름 열에서 긁힌 숫자는 대조 안 함."""
+    p1 = SectionPlan(chapter_number=2, section_number=2, title="수요")
+    p2 = SectionPlan(chapter_number=4, section_number=2, title="후보", builds_on=["2.2"])
+    config = config_with_plan({}, [p1, p2])
+    by_col = {
+        **_entry(),
+        "metric": "고합금 STS 대형 단조소재",
+        "value": "250",
+        "unit": None,
+        "qualifiers": {"열": "핵심 요구 물성·규격"},
+    }
+    name_col = {
+        **_entry(),
+        "metric": "전기용융로 후보",
+        "value": "30",
+        "unit": None,
+        "qualifiers": {"열": "단위과제 후보명"},
+    }
+    rows = _rows(
+        [p1, p2],
+        [
+            "| 고합금 STS 대형 단조소재 | 250mm 이상 |\n| 전기용융로 후보 | 연산 30만톤급 |",
+            "| 고합금 STS 대형 단조소재·부품 | 13 |\nㅇ 전기용융로 후보에는 10개 항목이 연계됨",
+        ],
+        [{"ledger_entries": [by_col, name_col]}, {}],
+    )
+    assert injected_value_findings(rows, config) == []
+    # 열 이름이 같이 있는 줄에서 다른 값이면 위반
+    rows = _rows(
+        [p1, p2],
+        [
+            "| 고합금 STS 대형 단조소재 | 250mm 이상 |",
+            "ㅇ 핵심 요구 물성·규격상 고합금 STS 대형 단조소재는 200mm 이상급",
+        ],
+        [{"ledger_entries": [by_col]}, {}],
+    )
+    assert len(injected_value_findings(rows, config)) == 1
+
+
 def test_no_violation_when_value_matches():
     p1 = SectionPlan(chapter_number=2, section_number=2, title="수요")
     p2 = SectionPlan(chapter_number=4, section_number=3, title="추진", builds_on=["2.2"])
