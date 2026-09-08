@@ -751,6 +751,44 @@ class TestCumulativeContext:
         # 서사 사슬(요약)은 off 그대로 — 누적은 요약 콜을 만들지 않는다
         assert summarized == []
 
+    async def test_resume_round_receives_skipped_sections_full_text(self, monkeypatch):
+        """증분 재개: 남은 절만 도는 라운드도 건너뛴 완성 절의 전문을 스택으로 받는다.
+
+        E5 실사고(2026-09-08): 크레딧 소진으로 3.1~4.3이 실패한 뒤 재개하면 section_plan이
+        남은 절뿐이라 1.1~2.2 전문이 스택에서 통째로 빠졌고, 경고조차 없었다."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = self._plan()
+        done_text = "앞 절에서 확정한 시장 규모는 1,234억 원이다. " * 10
+        state = ProjectState(
+            user_id=uuid4(),
+            topic="주제",
+            section_plan=[plan[2]],
+            section_meta={plan[0].section_id: {"pool_chunk_ids": []}},
+        )
+
+        async def retrieve(section):
+            return [self._chunk()]
+
+        stub = _StubClient("본문 서술이 길게 이어집니다. " * 30)
+        result = await run_write_loop(
+            state,
+            retrieve=retrieve,
+            client=stub,
+            n=1,
+            full_plan=plan,
+            resume_texts={plan[0].section_id: done_text, plan[1].section_id: done_text},
+        )
+        assert len(stub.calls) == 1
+        text = " ".join(m.content for m in stub.calls[0].messages)
+        assert "[앞 절 1.1 전문]" in text and "[앞 절 1.2 전문]" in text
+        assert "1,234" in text
+        meta = result.section_meta[plan[2].section_id]
+        assert meta["cumulative_stacked"] == 2
+        assert "cumulative_missing" not in meta
+        # 남은 절만 결과로 나온다 — 건너뛴 절은 행이 정본이라 다시 만들지 않는다.
+        assert [c.section_id for c in result.section_candidates] == [plan[2].section_id]
+
     async def test_cap_stops_stacking_with_meta(self, monkeypatch):
         """상한 초과분은 얹지 않고(프리픽스 안정) 잘린 사실을 meta에 남긴다."""
         plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=10)

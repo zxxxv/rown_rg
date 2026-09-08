@@ -173,8 +173,15 @@ async def run_write_loop(
     chunk_loader: ChunkLoader | None = None,
     term_entries: list[dict[str, Any]] | None = None,
     chunk_to_global_fn: Callable[[set[UUID]], Awaitable[dict[UUID, int]]] | None = None,
+    full_plan: Sequence[SectionPlan] | None = None,
+    resume_texts: dict[UUID, str] | None = None,
 ) -> ProjectState:
     """section_plan의 각 섹션을 검색→후보 생성→정적 게이트로 처리해 state에 적재.
+
+    증분 재개(stages.write)는 section_plan을 남은 절만으로 줄여 부른다. 그때 full_plan은
+    문서 전체 순서, resume_texts는 건너뛴 완성 절의 본문(절 id → 본문)이다 — 누적 전문
+    스택과 절 간 소거가 앞 절을 알아야 하므로 이 둘이 없으면 재개 라운드의 첫 절이
+    앞 절을 하나도 못 받는다(2026-09-08 E5 실사고: 크레딧 소진 뒤 재개 경로 점검).
 
     검색은 주입된 retrieve로, 생성은 generate_section_candidates(client 주입 가능)로.
     섹션별 WriterContext가 페르소나·방향·분량 목표를 프롬프트에 주입하고, 에이전트
@@ -204,12 +211,24 @@ async def run_write_loop(
     # 완성 절의 몫은 meta["chain_summary"]에서 복원된다(사실 대장과 같은 패턴).
     chain_mode = str(settings.write_narrative_chain or "off")
 
-    # 누적 전문(실험 E) — 절 라벨 → 이 실행에서 완성된 절의 본문(차트 변환 전).
-    # 켜지면 스케줄이 전면 순차가 되고, 각 절이 앞 절 전문을 캐시 스택으로 받는다.
-    # 증분 재개로 건너뛴 완성 절의 본문은 이 라운드 메모리에 없다 — 그 절은 스택에서
-    # 빠지고 경고만 남긴다(실험 경로 한정 수용).
+    # 누적 전문(실험 E) — 절 라벨 → 완성된 절의 본문(차트 변환 전). 켜지면 스케줄이
+    # 전면 순차가 되고, 각 절이 앞 절 전문을 캐시 스택으로 받는다. 증분 재개로 건너뛴
+    # 완성 절은 resume_texts(행 본문)로 시드한다 — 없으면 재개 첫 절이 앞 절을 못 받는다.
     cumulative_on = bool(settings.write_cumulative_context)
-    completed_full: dict[str, str] = {}
+    # 문서 전체 순서 — 재개 라운드의 section_plan은 남은 절뿐이라 앞 절 탐색은 이걸 쓴다.
+    plan_order: list[SectionPlan] = list(full_plan) if full_plan else list(state.section_plan)
+    label_by_id = {s.section_id: f"{s.chapter_number}.{s.section_number}" for s in plan_order}
+    completed_full: dict[str, str] = {
+        label_by_id[sid]: text
+        for sid, text in (resume_texts or {}).items()
+        if sid in label_by_id and text.strip()
+    }
+    # 건너뛴 완성 절의 meta(근거 풀 등)는 행에서 복원된 state.section_meta에 있다.
+    kept_section_meta: dict[UUID, dict] = dict(state.section_meta or {})
+
+    def _prev_meta(section_id: UUID) -> dict:
+        return section_meta.get(section_id) or kept_section_meta.get(section_id) or {}
+
     # 순차 승계(실험 S) — 전문 노출 없이 순차 + 승계 지시만(E팔 정독의 분해 실험,
     # generation/cumulative.handoff_note). 누적(E)이 켜져 있으면 그쪽 인트로가 같은
     # 지시를 이미 담고 있어 노트는 겹치지 않게 생략한다.
@@ -290,8 +309,8 @@ async def run_write_loop(
 
     # 순차 스케줄(누적 전달)에서는 진행 위치가 곧 남은 시간이라 라벨에 k/N을 싣는다 —
     # 병렬에서는 절 4개가 동시에 떠 있어 위치가 뜻이 없다.
-    n_sections = len(state.section_plan)
-    pos_by_id = {s.section_id: i + 1 for i, s in enumerate(state.section_plan)}
+    n_sections = len(plan_order)
+    pos_by_id = {s.section_id: i + 1 for i, s in enumerate(plan_order)}
 
     def _step_label(section: SectionPlan) -> str:
         head = f"본문 작성 · {section.chapter_number}.{section.section_number} {section.title}"
@@ -379,10 +398,10 @@ async def run_write_loop(
             inherit_map: dict[UUID, int] = {}
             if chunk_to_global_fn is not None:
                 pool_ids: set[UUID] = set()
-                for prev in state.section_plan:
+                for prev in plan_order:
                     if prev.section_id == section.section_id:
                         break
-                    prev_pool = (section_meta.get(prev.section_id) or {}).get("pool_chunk_ids")
+                    prev_pool = _prev_meta(prev.section_id).get("pool_chunk_ids")
                     for raw in prev_pool or []:
                         try:
                             pool_ids.add(UUID(str(raw)))
@@ -393,7 +412,7 @@ async def run_write_loop(
                         inherit_map = await chunk_to_global_fn(pool_ids)
                     except Exception:
                         logger.warning("write_loop.inherit_map_failed", project_id=str(pid))
-            for prev in state.section_plan:
+            for prev in plan_order:
                 if prev.section_id == section.section_id:
                     break
                 prev_label = f"{prev.chapter_number}.{prev.section_number}"
@@ -401,7 +420,7 @@ async def run_write_loop(
                 text = completed_full.get(prev_label)
                 if text:
                     if inherit_map:
-                        pool = (section_meta.get(prev.section_id) or {}).get("pool_chunk_ids") or []
+                        pool = _prev_meta(prev.section_id).get("pool_chunk_ids") or []
                         text = inherit_markers(text, [str(p) for p in pool], inherit_map)
                     priors.append((prev_label, text))
                 else:
@@ -944,17 +963,25 @@ async def run_write_loop(
                 results_by_id[sec.section_id] = res
     # candidate_sets 순서 = section_plan 순서(배치가 섞어도 산출 순서는 직렬과 동일).
     candidate_sets = [results_by_id[s.section_id] for s in state.section_plan]
+
     # 절 간 중복 소거 — 병렬 작성이 남긴 복사 문장을 뒤 절에서 줄 단위로 걷는다. 검출
     # (qa/cross_section)만 있고 지우는 손이 없어 재작성 뒤에도 critical로 남았다
     # (2026-09-06 철강 4장: 내역사업 절 4개가 1.1·1.2 문장을 9~13건씩). 실패 절은 없다.
-    labeled = [
-        (
-            f"{s.chapter_number}.{s.section_number}",
-            results_by_id[s.section_id].survivors[0].draft.content,
-        )
-        for s in state.section_plan
-        if results_by_id[s.section_id].survivors
-    ]
+    # 건너뛴 완성 절(재개)은 참조로만 들어간다 — 뒤 절이 그 문장을 되풀이하면 걷되,
+    # 그 절 자체는 이 라운드 결과가 아니라 손대지 않는다(아래 적용 루프가 남은 절만 돈다).
+    def _labeled_texts() -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for s in plan_order:
+            label = f"{s.chapter_number}.{s.section_number}"
+            res = results_by_id.get(s.section_id)
+            if res is not None:
+                if res.survivors:
+                    out.append((label, res.survivors[0].draft.content))
+            elif label in completed_full:
+                out.append((label, completed_full[label]))
+        return out
+
+    labeled = _labeled_texts()
 
     def _rebuild_cited(draft: SectionDraft, meta: dict) -> None:
         # 본문을 지웠으면 cited도 같이 재규약(2026-09-08 E3 실사고) — 첫 등장 순서
@@ -990,15 +1017,7 @@ async def run_write_loop(
                     meta["antecedent_restored"] = restored
                 _rebuild_cited(draft, meta)
         # 표 재게재 소거 — 문장 소거층이 못 보는 표 블록(E3 정독: 1.2 표가 4.3에 통째).
-        after = [
-            (
-                f"{s.chapter_number}.{s.section_number}",
-                results_by_id[s.section_id].survivors[0].draft.content,
-            )
-            for s in state.section_plan
-            if results_by_id[s.section_id].survivors
-        ]
-        new_tables, removed_tables = dedup_tables_across(after)
+        new_tables, removed_tables = dedup_tables_across(_labeled_texts())
         for s in state.section_plan:
             label = f"{s.chapter_number}.{s.section_number}"
             if label in new_tables and results_by_id[s.section_id].survivors:

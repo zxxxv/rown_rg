@@ -2241,6 +2241,10 @@ async def write(state: ProjectState) -> ProjectState:
         term_entries=await _term_entries(state.project_id),
         # 마커 상속용 전역 번호 매핑 — 조립 재번호와 같은 진실(채택 자료 수집 순서).
         chunk_to_global_fn=partial(_chunk_to_global_for_write, state.project_id),
+        # 재개 라운드도 앞 절 전문·절 간 소거 참조를 잃지 않게 — 건너뛴 완성 절의
+        # 본문을 행에서 넘긴다(남은 절만 도는 루프가 문서 순서를 알아야 한다).
+        full_plan=state.section_plan,
+        resume_texts={sid: working[sid][0] for sid in done_ids},
     )
     if done_ids:
         # 전체 계획 복원 + 보존 절 meta 병합 — 이후 단계(조립·저장)는 전체 절 기준.
