@@ -134,16 +134,9 @@ async def _commit_patent_query(
     (payload)보다 우선**하고, 원안은 payload에 남아 감사 이력이 유지된다. 커밋하지
     않으면 게이트가 보여준 검색식은 안내문일 뿐이고 수집은 그것을 본 적 없이 돈다.
     """
-    override = (decision or {}).get("patent_plan")
-    source = override if isinstance(override, dict) else (payload or {}).get("patent_plan")
-    if not isinstance(source, dict):
-        return
-    saved = {
-        key: source[key]
-        # 검색어·CPC는 여기 없다 - 검색어 정본은 목차이고 CPC는 BigQuery 전용이다.
-        for key in ("year_from", "year_to")
-        if key in source
-    }
+    saved = merge_patent_plan(
+        (payload or {}).get("patent_plan"), (decision or {}).get("patent_plan")
+    )
     if not saved:
         return
     project = await session.get(Project, project_id)
@@ -151,8 +144,45 @@ async def _commit_patent_query(
         return
     project.config = {**(project.config or {}), "_patent_query": saved}
     logger.info(
-        "patent_query.committed", project_id=str(project_id), **{"cpc": saved.get("cpc_prefixes")}
+        "patent_query.committed",
+        project_id=str(project_id),
+        n_translations=len(saved.get("translations") or {}),
     )
+
+
+def merge_patent_plan(
+    original: dict[str, Any] | None, override: dict[str, Any] | None
+) -> dict[str, Any]:
+    """게이트 원안(payload)과 사람 수정본(decision)에서 커밋할 값을 고른다(순수 함수).
+
+    - 기간(year_from/to): 수정본이 있으면 수정본, 없으면 원안.
+    - 번역(translations): 원안의 절별 `keyword`→`keyword_en`. 수정본은 기간만 실어
+      보내므로(프론트 patentPlan) 원안에서 읽어야 한다 - 종전엔 수정본이 있으면 원안을
+      통째로 버려 게이트가 보여준 영문 식이 커밋되지 않았을 것이다.
+    검색어 자체·CPC는 여기 없다 - 검색어 정본은 목차이고 CPC는 BigQuery 전용이었다.
+    """
+    original = original if isinstance(original, dict) else {}
+    override = override if isinstance(override, dict) else {}
+    saved: dict[str, Any] = {}
+    for key in ("year_from", "year_to"):
+        if key in override:
+            saved[key] = override[key]
+        elif key in original:
+            saved[key] = original[key]
+    translations: dict[str, str] = {}
+    entries = override.get("sections") if isinstance(override.get("sections"), list) else None
+    if entries is None:
+        entries = original.get("sections") if isinstance(original.get("sections"), list) else []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        keyword = str(entry.get("keyword") or "").strip()
+        keyword_en = str(entry.get("keyword_en") or "").strip()
+        if keyword and keyword_en:
+            translations[keyword] = keyword_en
+    if translations:
+        saved["translations"] = translations
+    return saved
 
 
 async def _commit_design_plan(

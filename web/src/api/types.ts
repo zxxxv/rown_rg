@@ -57,6 +57,28 @@ export const AnalyzerSchema = z.enum([
 export type Analyzer = z.infer<typeof AnalyzerSchema>;
 
 // 사용자 확정 목차(config.outline) - 있으면 백엔드 planner가 LLM 없이 그대로 실행한다.
+/** 해외특허 조회 관청 - 백엔드 core/types.PATENT_COUNTRY_LABELS의 거울.
+ *  순서가 곧 체크박스·표시 순서다. 사용자가 지정한 네 관청(2026-09-14). */
+export const PATENT_COUNTRY_OPTIONS = [
+  { code: "US", label: "미국" },
+  { code: "EP", label: "유럽" },
+  { code: "JP", label: "일본" },
+  { code: "CN", label: "중국" },
+] as const;
+export const DEFAULT_PATENT_COUNTRIES: string[] = PATENT_COUNTRY_OPTIONS.map((c) => c.code);
+
+export function patentCountryLabel(code: string): string {
+  return PATENT_COUNTRY_OPTIONS.find((c) => c.code === code)?.label ?? code;
+}
+
+/** 체크 결과를 표시 순서로 정렬해 돌려준다 - 누른 순서가 저장 순서가 되면 안 된다. */
+export function togglePatentCountry(current: string[], code: string, on: boolean): string[] {
+  const next = new Set(current);
+  if (on) next.add(code);
+  else next.delete(code);
+  return PATENT_COUNTRY_OPTIONS.filter((c) => next.has(c.code)).map((c) => c.code);
+}
+
 // 장·절 번호는 배열 위치에서 파생되므로 클라이언트는 번호를 보내지 않는다.
 // 주의: .default()를 쓰면 zod input/output 타입이 갈라져 zodResolver와 어긋난다 -
 // 전 필드 필수(서버는 항상 전 필드 직렬화, 편집기도 항상 채움).
@@ -84,8 +106,10 @@ export const OutlineSectionSchema = z.object({
   // 파싱 실패가 config.catch(DEFAULT)로 번져 설정 화면이 통째로 기본값이 된다
   // (builds_on catch와 같은 규약).
   patent_keyword: z.string().catch(""),
-  // 해외특허 검색어(영문). 해외 DB는 한글 질의에 0건을 준다.
-  patent_keyword_en: z.string().catch(""),
+  // 해외특허 조회 관청(US·EP·JP·CN 중 고른 것). 빈 배열은 '해외 안 함'이고, 키가 없는
+  // 옛 프로젝트는 기본 4개국 - 서버 로더(section_plan.load_section_plan)와 같은 규칙.
+  // 영문 검색식 칸은 없다 - 사람은 국문만 적고 서버가 번역한다(2026-09-14).
+  patent_countries: z.array(z.string()).catch([...DEFAULT_PATENT_COUNTRIES]),
 });
 export type OutlineSection = z.infer<typeof OutlineSectionSchema>;
 

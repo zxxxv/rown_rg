@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { z } from "zod";
 import { ApiError, apiClient } from "@/api/client";
-import type { Outline } from "@/api/types";
+import { DEFAULT_PATENT_COUNTRIES, type Outline } from "@/api/types";
 
 // 실계약: POST /projects/{id}/decide - body {decision: dict}
 // 서버(runner.resume_run)는 최신 pending review_point를 결정값과 함께 resolved 처리한다.
@@ -219,7 +219,7 @@ export const BriefSectionSchema = z.object({
   analysts: z.array(z.string()).default([]),
   builds_on: z.array(z.string()).default([]),
   patent_keyword: z.string().catch(""),
-  patent_keyword_en: z.string().catch(""),
+  patent_countries: z.array(z.string()).catch([...DEFAULT_PATENT_COUNTRIES]),
   search_query: z.string().default(""),
   volume: BriefVolumeSchema.nullish(),
 });
@@ -318,7 +318,10 @@ export const PatentPlanSectionSchema = z.object({
   label: z.string(),
   /** 이 절에서 실제로 던질 국내 KIPRIS 검색어 */
   keyword: z.string().default(""),
-  /** 해외 검색어(영문). 비면 수집이 국문에서 번역해 쓴다. */
+  /** 해외 조회 관청(목차 체크박스 값). 비면 해외는 조회하지 않는다. */
+  countries: z.array(z.string()).default([]),
+  /** 해외 검색식(영문) - 서버가 국문에서 번역한 값. 이 식이 그대로 쓰이고 자료의
+   *  방법론 절에 인쇄된다. 비면 번역 실패(수집 때 한 번 더 시도). */
   keyword_en: z.string().default(""),
   /** true=목차에서 사람이 적음, false=절 제목에서 자동 추출 */
   from_user: z.boolean().default(false),

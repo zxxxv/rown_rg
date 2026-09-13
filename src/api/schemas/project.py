@@ -4,9 +4,22 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from src.core.types import ProjectStage
+from src.core.types import DEFAULT_PATENT_COUNTRIES, PATENT_COUNTRY_LABELS, ProjectStage
+
+
+def _validate_countries(values: list[str]) -> list[str]:
+    """해외 관청 코드 검증 - 표시 순서로 정렬·중복 제거, 모르는 코드는 거부."""
+    picked = {str(v).strip().upper() for v in values}
+    unknown = sorted(picked - set(PATENT_COUNTRY_LABELS))
+    if unknown:
+        raise ValueError(
+            f"지원하지 않는 해외 특허 관청: {', '.join(unknown)} "
+            f"(가능: {', '.join(PATENT_COUNTRY_LABELS)})"
+        )
+    return [code for code in DEFAULT_PATENT_COUNTRIES if code in picked]
+
 
 # status는 ProjectStage(core)를 단일 진실로 삼아 파생한다. 별도 Literal로 중복 정의하지 않는다.
 ProjectStatus = ProjectStage
@@ -57,9 +70,10 @@ class PresetSectionRead(BaseModel):
     agents: list[str] = Field(default_factory=list)
     # 이 절이 앞 절의 확정값 위에서 쓰는 의존("4.1"|"4.1(지표)"|"4.*") - 사실 대장 주입
     builds_on: list[str] = Field(default_factory=list)
-    # 특허 검색어(국문·영문) - 특허 관점 절의 KIPRIS 검색식. 프리셋에 저장돼 살아 넘어온다.
+    # 특허 검색어(국문) + 해외 조회 관청 - 특허 관점 절의 KIPRIS 검색 조건. 프리셋에
+    # 저장돼 살아 넘어온다. 영문 검색식은 없다 - 수집이 국문에서 번역한다(2026-09-14).
     patent_keyword: str = ""
-    patent_keyword_en: str = ""
+    patent_countries: list[str] = Field(default_factory=lambda: list(DEFAULT_PATENT_COUNTRIES))
 
 
 class PresetChapterRead(BaseModel):
@@ -91,7 +105,14 @@ class UserPresetSectionIn(BaseModel):
     # 특허 검색어 - 목차 편집기가 보내는 값을 그대로 보관한다(안 받으면 조용히 버려져
     # 다음 프로젝트가 빈 검색어로 시작했다, 2026-09-08).
     patent_keyword: str = Field("", max_length=300)
-    patent_keyword_en: str = Field("", max_length=300)
+    patent_countries: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_PATENT_COUNTRIES), max_length=8
+    )
+
+    @field_validator("patent_countries")
+    @classmethod
+    def _known_countries(cls, values: list[str]) -> list[str]:
+        return _validate_countries(values)
 
 
 class UserPresetChapterIn(BaseModel):
@@ -168,6 +189,16 @@ class OutlineSectionIn(BaseModel):
     # 의존 계약 - 저작은 번호("4.1")·저장은 id 토큰("s:<uuid>"). 검증·정규화는
     # 라우터 _validate_outline_config → core/outline.normalize_outline이 한다.
     builds_on: list[str] = Field(default_factory=list)
+    # 특허 검색 조건(특허 관점 절만 의미). 저장은 원본 dict가 그대로 가므로 여기는
+    # 검증만 한다 - 모르는 관청 코드는 조용히 버리지 않고 422로 알린다("골랐는데
+    # 안 먹는" 거짓 스위치를 만들지 않는다).
+    patent_keyword: str = Field("", max_length=300)
+    patent_countries: list[str] | None = Field(None, max_length=8)
+
+    @field_validator("patent_countries")
+    @classmethod
+    def _known_countries(cls, values: list[str] | None) -> list[str] | None:
+        return None if values is None else _validate_countries(values)
 
 
 class OutlineChapterIn(BaseModel):

@@ -70,7 +70,8 @@ def plan_fingerprint(plan: SectionPlan) -> str:
             list(plan.search_queries),
             list(plan.analysts),
             plan.patent_keyword,
-            plan.patent_keyword_en,
+            # 관청을 바꾸면 특허 자료(국가별 표)가 달라진다 - 검색 결과의 일부다.
+            list(plan.patent_countries),
         ],
         ensure_ascii=False,
     )

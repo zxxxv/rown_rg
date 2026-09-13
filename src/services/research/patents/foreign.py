@@ -20,8 +20,10 @@ BigQuery(Google Patents)를 붙였던 유일한 이유가 **출원국 축**이�
 
 ## 검색어는 영문이어야 한다
 
-한글 검색어는 0건이 온다(실측). 국내 검색어와 별개로 영문 용어가 필요하고, 그것은
-`cpc.suggest_patent_query`가 국문과 함께 제안해 설계 브리프에 예고된다.
+한글 검색어는 0건이 온다(2026-09-06 실측, 9/14 재확인: '수소환원제철' US 0·EP 0·
+JP 3·CN 0 vs 영문 307·145·8·153). 사람은 국문만 적고(2026-09-14 결정) 영문 검색식은
+`cpc.translate_patent_keyword`가 국문에서 번역한다 — 설계 브리프가 그 식을 수집 전에
+보여 주고, 자료의 방법론 절에 그대로 인쇄된다.
 """
 
 from __future__ import annotations
@@ -36,14 +38,12 @@ import httpx
 import structlog
 
 from src.core.config import settings
+from src.services.research.patents.query import DEFAULT_COUNTRIES
 
 logger = structlog.get_logger(__name__)
 
 SEARCH_URL = "http://plus.kipris.or.kr/openapi/rest/ForeignPatentAdvencedSearchService/freeSearch"
 DEFAULT_TIMEOUT_S = 30.0
-# 국제 비교의 표준 축. WO(PCT)는 국가가 아니라 국제출원이지만 글로벌 진입 의사를
-# 보여 주는 지표라 함께 싣는다.
-DEFAULT_COUNTRIES = ("US", "EP", "WO", "JP", "CN")
 # 국가당 콜 수. 총 건수(totalSearchCount)는 1콜로 정확히 나오고, 출원인·연도는 그
 # 1콜에 딸려 온 30건 표본으로 센다 — 국가 수만큼 곱해지는 자리라 늘리면 예산이 빠르게 준다.
 PAGES_PER_COUNTRY = 1
