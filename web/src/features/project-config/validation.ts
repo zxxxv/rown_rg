@@ -46,8 +46,7 @@ export type OutlineField =
   | "direction"
   | "keyPoints"
   | "analysts"
-  | "patentKeyword"
-  | "patentKeywordEn";
+  | "patentKeyword";
 
 export type IssueTarget =
   | { kind: "field"; elementId: string }

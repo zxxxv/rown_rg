@@ -183,7 +183,9 @@ def patent_plan(
     적힌 검색어가 없으면 절 제목에서 결정적으로 뽑은 값을 그대로 보여 준다 —
     화면이 예고한 것과 수집이 던지는 것이 같아야 이 게이트가 의미를 갖는다.
     """
+    from src.core.types import DEFAULT_PATENT_COUNTRIES
     from src.services.research.patents.cpc import keyword_from_topic
+    from src.services.research.patents.query import countries_phrase
     from src.services.retrieval.requirements import TYPE_PATENT, required_types
 
     targets = [s for s in plan if TYPE_PATENT in required_types(s)]
@@ -196,26 +198,36 @@ def patent_plan(
             {
                 "label": f"{s.chapter_number}.{s.section_number} {s.title}",
                 "keyword": typed or keyword_from_topic(s.title),
-                # 해외 검색어도 사람이 넣는다 - 비면 수집이 국문에서 번역해 쓰고
-                # 그 값은 자료 방법론 절에 인쇄된다.
-                "keyword_en": (s.patent_keyword_en or "").strip(),
+                # 해외 조회 관청 - 목차의 체크박스 값. 비면 해외는 조회하지 않는다.
+                "countries": list(s.patent_countries),
+                # 영문 검색식은 국문에서 **번역**한 값이다(2026-09-14: 사람은 국문만
+                # 적는다). 이 순수 함수는 LLM을 못 부르므로 비워 두고, 호출부
+                # (workflows/stages._patent_brief)가 채워 게이트에 미리 보인다.
+                "keyword_en": "",
                 # 사람이 목차에서 적었는지, 코드가 절 제목에서 뽑았는지 —
                 # 화면이 "자동으로 넣은 값"임을 표시할 수 있어야 고칠 마음이 생긴다.
                 "from_user": bool(typed),
             }
         )
+    # 데이터베이스 줄은 실제 조회 대상만 - 어느 절도 해외를 안 고르면 국내만 적는다.
+    picked = {c for s in targets for c in s.patent_countries}
+    databases = ["KIPRIS Plus 특허·실용(국내)"]
+    if picked:
+        ordered = [c for c in DEFAULT_PATENT_COUNTRIES if c in picked]
+        databases.append(f"KIPRIS Plus 해외특허({countries_phrase(ordered)})")
     return {
         "sections": sections,
         "year_from": year_from,
         "year_to": year_to,
-        "databases": ["KIPRIS Plus 특허·실용(국내)", "KIPRIS Plus 해외특허(US·EP·WO·JP·CN)"],
+        "databases": databases,
         "note": (
             "검색어는 목차 화면의 절별 입력값입니다. 국내는 비워 두면 절 제목에서 자동으로 "
             "뽑습니다. KIPRIS 자유검색은 단어를 AND로 묶으므로 핵심 기술 용어 1~2개가 "
             "좋습니다(예: '수소환원제철') - '동향·분석·방안' 같은 말을 넣으면 결과가 "
-            "0건이 됩니다. 해외 검색어(영문)도 목차에서 직접 넣으며, 비워 두면 국문에서 "
-            "번역해 쓰고 그 값이 자료의 방법론 절에 그대로 실립니다. "
-            "표의 수치는 전부 DB 집계값이며 AI가 만들지 않습니다."
+            "0건이 됩니다. 해외는 목차에서 고른 관청(미국·유럽·일본·중국)만 조회하며, "
+            "영문 검색식은 국문 검색어를 번역한 값입니다 - 여기 보이는 식이 그대로 "
+            "쓰이고 자료의 방법론 절에 실립니다. 다르게 찾고 싶으면 국문 검색어를 고쳐 "
+            "계획을 다시 계산하세요. 표의 수치는 전부 DB 집계값이며 AI가 만들지 않습니다."
         ),
     }
 
@@ -248,7 +260,7 @@ def build_design_brief(
             "builds_on": list(s.builds_on),
             # 특허 검색어 - 화면이 이 payload로 목차를 다시 편집할 때 빈 값으로 덮지 않게.
             "patent_keyword": s.patent_keyword,
-            "patent_keyword_en": s.patent_keyword_en,
+            "patent_countries": list(s.patent_countries),
             # 검색기가 실제로 쓰는 문자열. 화면과 실행이 같아야 이 게이트가 의미 있다.
             "search_query": section_search_query(s),
             "volume": _volume(s, catalog),

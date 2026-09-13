@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { DEFAULT_PATENT_COUNTRIES } from "@/api/types";
 import { type DraftChapter, type DraftSection, draftId } from "./OutlineEditor";
 
 // ─── 프리셋 편집 초안 보존 ───
@@ -47,7 +48,10 @@ function toSection(v: unknown): DraftSection {
     key_points: strArray(s.key_points),
     analysts: strArray(s.analysts),
     patent_keyword: typeof s.patent_keyword === "string" ? s.patent_keyword : "",
-    patent_keyword_en: typeof s.patent_keyword_en === "string" ? s.patent_keyword_en : "",
+    // 이 필드 이전에 저장된 초안(키 없음)은 기본 4개국 - 빈 배열은 '해외 안 함'이라 구분.
+    patent_countries: Array.isArray(s.patent_countries)
+      ? strArray(s.patent_countries)
+      : [...DEFAULT_PATENT_COUNTRIES],
   };
 }
 

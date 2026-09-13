@@ -49,6 +49,17 @@ class TestQueryDescribe:
     def test_foreign_axis_omitted_without_english_term(self):
         assert "해외" not in PatentQuery(keyword="수소환원제철").describe()
 
+    def test_foreign_axis_omitted_when_no_country_picked(self):
+        """관청을 하나도 안 고르면 영문 식이 있어도 해외는 안 돈다 - 방법론도 그렇게 적는다."""
+        q = PatentQuery(keyword="수소환원제철", keyword_en="hydrogen", countries=())
+        assert not q.foreign_enabled
+        assert "해외" not in q.describe()
+
+    def test_countries_are_named_in_korean(self):
+        """방법론의 관청 표기는 한글 - 'US·EP'는 독자에게 코드일 뿐이다."""
+        text = PatentQuery(keyword="a", keyword_en="b", countries=("US", "JP")).describe()
+        assert "미국·일본" in text
+
 
 class TestDomesticSections:
     def test_yearly_table_and_source_line(self):
@@ -89,9 +100,17 @@ class TestForeignSection:
         )
 
     def test_country_table_has_shares(self):
+        """관청은 한글 이름+코드로 찍는다 - 납품 문서 독자는 'EP'만 보고 유럽을 못 읽는다."""
         doc = _doc(foreign_stats=self._stats())
         assert "국가별 출원 비교" in doc
-        assert "| US | 305 |" in doc.replace(" 97.4% |", "").replace(" 2.6% |", "")
+        assert "| 미국(US) | 305 |" in doc.replace(" 97.4% |", "").replace(" 2.6% |", "")
+        assert "| 일본(JP) | 8 |" in doc.replace(" 97.4% |", "").replace(" 2.6% |", "")
+
+    def test_wo_note_only_when_wo_was_searched(self):
+        """WO(PCT)는 기본 축에서 뺐다 - 표에 없는 관청을 해설하면 독자가 찾게 된다."""
+        assert "PCT" not in _doc(foreign_stats=self._stats())
+        with_wo = ForeignStats(term="x", countries=[ForeignCountryStat("WO", total=3, sampled=3)])
+        assert "PCT" in _doc(foreign_stats=with_wo)
 
     def test_global_applicants_are_labelled_as_sample(self):
         """총 건수는 정확하고 출원인은 표본이다 - 근거가 다르므로 구분해 적는다."""

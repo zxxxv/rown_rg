@@ -146,6 +146,27 @@ class RetrievalResult(BaseModel):
 
 
 # 작성
+# 해외특허 조회 관청 — 목차 편집기의 체크박스·수집·방법론 절이 같은 표를 본다.
+# 순서가 곧 표시 순서다(US·EP·JP·CN). WO(PCT)는 국가가 아니라 국제출원이라 기본 축에서
+# 뺐다(2026-09-14 사용자가 지정한 네 관청만).
+PATENT_COUNTRY_LABELS: dict[str, str] = {"US": "미국", "EP": "유럽", "JP": "일본", "CN": "중국"}
+DEFAULT_PATENT_COUNTRIES: tuple[str, ...] = tuple(PATENT_COUNTRY_LABELS)
+
+
+def normalize_patent_countries(values: object) -> list[str] | None:
+    """관청 코드 목록 정규화 — 대소문자·중복·미지 코드를 걷어내고 표시 순서로 되돌린다.
+
+    None(키 없음)은 None으로 돌려 호출부가 기본값을 넣게 하고, 목록(빈 것 포함)은
+    그대로 정규화한다 — '빈 목록=해외 안 함'과 '키 없음=기본'을 구분해야 한다.
+    """
+    if values is None:
+        return None
+    if not isinstance(values, list | tuple):
+        return []
+    picked = {str(v).strip().upper() for v in values}
+    return [code for code in DEFAULT_PATENT_COUNTRIES if code in picked]
+
+
 class SectionPlan(BaseModel):
     """
     작성할 섹션 1개의 계획
@@ -189,13 +210,17 @@ class SectionPlan(BaseModel):
     # '동향 분석' 같은 어휘가 붙는 순간 0건이 된다(2026-09-06 실측: '수소환원제철'
     # 266건 vs '수소환원제철 기술개발 동향 분석' 0건).
     patent_keyword: str = ""
-    # 해외특허 검색어(영문). KIPRIS 해외 DB는 한글 질의에 0건을 준다(실측).
+    # 해외특허 조회 대상 관청(US·EP·JP·CN 중 고른 것). 비면 해외는 조회하지 않는다.
     #
-    # **국내와 마찬가지로 사람이 직접 넣는다**(2026-09-07 사용자 지시). 자동 번역에
-    # 맡기면 담당자가 의도한 기술 용어와 다른 말로 검색될 수 있고, 그 사실을 화면에서
-    # 고칠 방법이 없다 — 특허 검색어는 결과를 통째로 가르는 값이라 사람 손에 둔다.
-    # 비면 국문 검색어에서 한 번 번역해 쓰되, 그 값은 자료의 방법론 절에 인쇄된다.
-    patent_keyword_en: str = ""
+    # **검색어는 국문 하나뿐이다**(2026-09-14 사용자 결정 — 9/7의 '영문도 사람이
+    # 넣는다'를 뒤집었다). 해외 DB는 한글 질의에 0건을 주므로(9/14 재실측: '수소환원제철'
+    # US 0·EP 0·JP 3·CN 0, 영문은 307·145·8·153) 영문 검색식은 국문에서 **자동 번역**한다.
+    # 번역이 담당자 의도와 다를 위험은 두 곳에서 잡는다: 설계 브리프가 번역된 식을
+    # 수집 전에 보여 주고, 자료의 방법론 절에 그 식이 그대로 인쇄된다.
+    #
+    # None이 아니라 빈 목록이 '해외 안 함'이다 — 이 필드 이전 목차(키 없음)는 로더가
+    # 기본 4개국으로 채운다(section_plan.load_section_plan).
+    patent_countries: list[str] = Field(default_factory=lambda: list(DEFAULT_PATENT_COUNTRIES))
     # 이 절만의 분량 목표(자) — 없으면 에이전트 spec의 volume_target을 쓴다.
     # 절마다 요구 분량이 다른 자리가 있다: 시사점·제언은 본론과 같은 두께로 쓰면
     # 앞 내용을 되풀이하게 되므로 짧게 눌러야 한다(2026-08-24 사용자 지시:

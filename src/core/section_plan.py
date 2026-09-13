@@ -33,10 +33,16 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
-from src.core.types import SectionPlan
+from src.core.types import DEFAULT_PATENT_COUNTRIES, SectionPlan, normalize_patent_countries
 
 # config 안의 내부 키. 밑줄 접두는 "서버 소유, 사용자 옵션 아님" 표시다.
 SECTION_PLAN_KEY = "_section_plan"
+
+
+def _countries_or_default(value: Any) -> list[str]:
+    """해외 관청 목록 — 키가 없으면(구버전 계획) 기본 4개국, 있으면 그대로(빈 것 포함)."""
+    normalized = normalize_patent_countries(value)
+    return list(DEFAULT_PATENT_COUNTRIES) if normalized is None else normalized
 
 
 def _optional_int(value: Any) -> int | None:
@@ -62,7 +68,7 @@ def dump_section_plan(plan: Sequence[SectionPlan]) -> list[dict[str, Any]]:
             "search_queries": list(s.search_queries),
             "builds_on": list(s.builds_on),
             "patent_keyword": s.patent_keyword,
-            "patent_keyword_en": s.patent_keyword_en,
+            "patent_countries": list(s.patent_countries),
             # min/max_chars가 여기 없어 절별 분량 상한이 왕복에서 소실됐다
             # (2026-09-06 발견). 필드를 하나씩 열거하는 구조라 모델에 필드를 더해도
             # 조용히 버려진다 — 새 필드를 추가하면 여기와 load_section_plan 양쪽을
@@ -98,7 +104,8 @@ def load_section_plan(items: Any) -> list[SectionPlan]:
                     search_queries=[str(q) for q in (item.get("search_queries") or [])],
                     builds_on=[str(b) for b in (item.get("builds_on") or [])],
                     patent_keyword=str(item.get("patent_keyword") or ""),
-                    patent_keyword_en=str(item.get("patent_keyword_en") or ""),
+                    # 키 없음(이 필드 이전 계획)은 기본 4개국, 빈 목록은 '해외 안 함'.
+                    patent_countries=_countries_or_default(item.get("patent_countries")),
                     min_chars=_optional_int(item.get("min_chars")),
                     max_chars=_optional_int(item.get("max_chars")),
                 )

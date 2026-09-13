@@ -26,7 +26,7 @@ import {
 import { ApiError } from "@/api/client";
 import { progressKeys, useProgressSnapshot } from "@/api/progress";
 import { useProject } from "@/api/projects";
-import type { Outline } from "@/api/types";
+import { type Outline, patentCountryLabel } from "@/api/types";
 import { EmptyState } from "@/components/feedback/EmptyState";
 import { LoadingSkeleton } from "@/components/feedback/LoadingSkeleton";
 import { AppShell } from "@/components/layout/AppShell";
@@ -62,10 +62,10 @@ function toDraftChapters(sections: BriefSection[]): DraftChapter[] {
       direction: s.direction,
       key_points: s.key_points,
       analysts: s.analysts,
-      // 게이트 payload에도 검색어를 싣는다 - 옛 프로젝트(config.outline 없음)를 여기서
-      // 고쳐 보낼 때 빈 값으로 덮지 않게(2026-09-08).
+      // 게이트 payload에도 검색어·관청을 싣는다 - 옛 프로젝트(config.outline 없음)를
+      // 여기서 고쳐 보낼 때 빈 값으로 덮지 않게(2026-09-08).
       patent_keyword: s.patent_keyword,
-      patent_keyword_en: s.patent_keyword_en,
+      patent_countries: [...s.patent_countries],
     });
   }
   return [...byChapter.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
@@ -289,8 +289,9 @@ function PatentPlanCard({
         <div className="flex flex-col gap-1">
           <p className="text-sm font-medium text-fg">특허 데이터 수집 계획</p>
           <p className="text-xs text-fg-secondary">
-            아래 절은 특허 통계가 있어야 쓸 수 있습니다. 검색어는 목차 화면에서 절마다 정합니다 -
-            고치려면 목차를 수정한 뒤 계획을 다시 계산하세요.
+            아래 절은 특허 통계가 있어야 쓸 수 있습니다. 검색어(국문)와 해외 관청은 목차 화면에서
+            절마다 정합니다 - 고치려면 목차를 수정한 뒤 계획을 다시 계산하세요. 해외 검색식은 국문을
+            번역한 값이며, 여기 보이는 식이 그대로 쓰입니다.
           </p>
         </div>
       </div>
@@ -304,10 +305,22 @@ function PatentPlanCard({
               <span className="ml-1 text-[11px] text-fg-tertiary">(절 제목에서 자동)</span>
             )}
             <span className="text-fg-tertiary"> · 해외 </span>
-            {s.keyword_en ? (
-              <code className="font-mono text-fg-secondary">{s.keyword_en}</code>
+            {s.countries.length === 0 ? (
+              <span className="text-[11px] text-fg-tertiary">검색 안 함</span>
             ) : (
-              <span className="text-[11px] text-fg-tertiary">(국문에서 번역)</span>
+              <>
+                <span className="text-fg-secondary">
+                  {s.countries.map(patentCountryLabel).join("·")}
+                </span>
+                <span className="text-fg-tertiary"> 영문 </span>
+                {s.keyword_en ? (
+                  <code className="font-mono text-fg-secondary">{s.keyword_en}</code>
+                ) : (
+                  <span className="text-[11px] text-fg-warning">
+                    (번역 실패 - 자료를 모을 때 한 번 더 시도합니다)
+                  </span>
+                )}
+              </>
             )}
           </li>
         ))}

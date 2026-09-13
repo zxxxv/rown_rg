@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { apiClient } from "@/api/client";
+import { DEFAULT_PATENT_COUNTRIES } from "@/api/types";
 
 // 실계약: GET /presets → [{id, name, desc, n_chapters, n_sections, scope}]
 // 자유 주제(프리셋 없음)는 목록에 없으며 생성 시 preset=null 로 표현한다.
@@ -34,9 +35,10 @@ export const PresetSectionDetailSchema = z.object({
   key_points: z.array(z.string()).default([]),
   agents: z.array(z.string()).default([]),
   builds_on: z.array(z.string()).default([]),
-  // 특허 검색어 - 내 프리셋에 저장한 값이 다음 프로젝트로 살아 넘어와야 한다(2026-09-08).
+  // 특허 검색어·해외 관청 - 내 프리셋에 저장한 값이 다음 프로젝트로 살아 넘어와야
+  // 한다(2026-09-08). 관청 키가 없는 옛 프리셋은 기본 4개국.
   patent_keyword: z.string().catch(""),
-  patent_keyword_en: z.string().catch(""),
+  patent_countries: z.array(z.string()).catch([...DEFAULT_PATENT_COUNTRIES]),
 });
 export type PresetSectionDetail = z.infer<typeof PresetSectionDetailSchema>;
 

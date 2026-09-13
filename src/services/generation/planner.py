@@ -26,6 +26,7 @@ from src.clients.llm.base import CompletionRequest, LLMClient, Message
 from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core.config import settings
+from src.core.section_plan import _countries_or_default
 from src.core.types import SectionPlan
 from src.prompts import ReportPreset, load_preset, load_workflow_role
 
@@ -207,9 +208,9 @@ def plan_from_outline(outline: dict[str, Any]) -> list[SectionPlan]:
                     patent_keyword=(
                         kw.strip() if isinstance(kw := sec.get("patent_keyword"), str) else ""
                     ),
-                    patent_keyword_en=(
-                        en.strip() if isinstance(en := sec.get("patent_keyword_en"), str) else ""
-                    ),
+                    # 해외 관청 — 키 없음은 기본 4개국, 빈 목록은 '해외 안 함'
+                    # (section_plan.load_section_plan과 같은 규칙).
+                    patent_countries=_countries_or_default(sec.get("patent_countries")),
                     min_chars=_volume_field(sec, "min_chars"),
                     max_chars=_volume_field(sec, "max_chars"),
                 )
