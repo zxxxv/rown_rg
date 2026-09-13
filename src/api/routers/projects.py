@@ -89,6 +89,7 @@ from src.core.exceptions import AuthorizationError, NotFoundError, ValidationErr
 from src.core.outline import normalize_outline
 from src.core.section_plan import (
     SECTION_PLAN_KEY,
+    _countries_or_default,
     dump_section_plan,
     load_section_plan,
     plan_from_config,
@@ -528,7 +529,11 @@ async def get_preset_detail(
                         agents=list(s.agents),
                         builds_on=list(s.builds_on),
                         patent_keyword=getattr(s, "patent_keyword", "") or "",
-                        patent_keyword_en=getattr(s, "patent_keyword_en", "") or "",
+                        # 시스템 프리셋(prompts/loader.PresetSection)에는 이 필드가 없다 -
+                        # 기본 4개국. 빈 목록은 '해외 안 함'이라 or로 덮지 않는다.
+                        patent_countries=_countries_or_default(
+                            getattr(s, "patent_countries", None)
+                        ),
                     )
                     for s in ch.sections
                 ],

@@ -190,6 +190,83 @@ def _clean_expression(text: str) -> str:
     return normalize_keyword(expr)
 
 
+def _validate_expression(text: str) -> str:
+    """영문 검색식 검증 — 균형·길이만 본다. 단어 수 상한은 걸지 않는다.
+
+    국문 상한(MAX_KEYWORD_TOKENS)은 한국어가 조각으로 AND되는 사정 때문이다. 영문
+    자유검색은 `hydrogen reduction ironmaking` 세 단어로 US 307건이 나온다(9/14 실측)
+    — 두 단어로 자르면 다른 검색이 된다.
+    """
+    expr = " ".join((text or "").split())
+    if not expr:
+        return ""
+    if len(expr) > MAX_EXPRESSION_CHARS or not _is_balanced(expr):
+        logger.warning("patents.query.expression_rejected", expression=expr[:120])
+        return ""
+    return expr
+
+
+_TRANSLATE_SYSTEM = (
+    "너는 특허 검색식 번역기다. 입력은 한국 KIPRIS 자유검색 검색식(국문)이고, 출력은 같은 "
+    "기술을 미국·유럽·일본·중국 특허 DB(KIPRIS 해외특허, 영문 색인)에서 찾기 위한 "
+    "**영문 검색식**이다.\n"
+    "규칙:\n"
+    "- 연산자·괄호·필드 지정(`*` 그리고, `+` 또는, `!` 제외, `( )`, `말^2말`, `TL=[]` "
+    "`AB=[]` `CL=[]` `IPC=[]`)은 구조를 그대로 두고 그 안의 **용어만** 영문으로 바꿔라. "
+    "IPC 코드는 그대로 둔다.\n"
+    "- 두 단어 이상인 용어는 반드시 큰따옴표로 묶어라. 안 묶으면 단어가 문서 어디에 "
+    "흩어져 있어도 걸린다(예: `hydrogen reduction ironmaking` 115만건 vs "
+    '`("hydrogen reduction"+"direct reduction")*ironmaking` 218건).\n'
+    "- 특허 문헌에서 실제로 쓰이는 표현을 골라라. 같은 기술을 부르는 영문 표현이 여럿이면 "
+    "`+`로 묶어라. 절단(`단어*`)은 다른 연산자와 섞으면 0건이 되니 쓰지 마라.\n"
+    "- 보고서 어휘(trend, analysis, strategy, study)는 넣지 마라.\n"
+    "- 예: '수소환원제철' → '(\"hydrogen reduction\"+\"direct reduction\")*ironmaking', "
+    "'특수강' → '\"special steel\"+\"specialty steel\"', "
+    "'TL=[수소환원]*IPC=[C21B]' → 'TL=[\"hydrogen reduction\"]*IPC=[C21B]'\n"
+    'JSON 한 줄로만 답하라: {"keyword_en": "..."}'
+)
+
+
+async def translate_patent_keyword(
+    keyword: str, *, model: str = DEFAULT_MODEL, client: LLMClient | None = None
+) -> str:
+    """국문 검색식 → 해외 DB용 영문 검색식. 실패·깨진 식은 빈 문자열(해외 조회 생략).
+
+    사람은 국문만 적는다(2026-09-14 결정). 번역이 담당자 의도와 다를 위험은 설계
+    브리프가 이 값을 수집 전에 보여 주고 방법론 절에 인쇄하는 것으로 잡는다 — 그래서
+    이 함수의 결과는 **어디서 불리든 같은 문자열이어야** 한다(브리프에서 번역해 커밋한
+    값을 수집이 그대로 쓴다, workflows/runner._commit_patent_query).
+    """
+    source = " ".join((keyword or "").split())
+    if not source:
+        return ""
+    try:
+        response = await (client or get_llm_client()).complete(
+            CompletionRequest(
+                model=model,
+                system=_TRANSLATE_SYSTEM,
+                messages=[Message(role="user", content=source)],
+                max_tokens=300,
+            )
+        )
+    except Exception:
+        logger.warning("patents.query.translate_failed", keyword=source, exc_info=True)
+        return ""
+    keyword_en = ""
+    match = re.search(r"\{.*\}", response.content or "", re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            keyword_en = _validate_expression(str(data.get("keyword_en") or ""))
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            keyword_en = ""
+    if keyword_en:
+        logger.info("patents.query.translated", keyword=source, keyword_en=keyword_en)
+    else:
+        logger.warning("patents.query.translate_empty", keyword=source)
+    return keyword_en
+
+
 def keyword_from_topic(topic: str) -> str:
     """LLM 없이 주제에서 검색어를 뽑는 결정적 폴백.
 

@@ -36,7 +36,7 @@ from src.services.research.patents.kipris import (
     KiprisStats,
     KiprisYearCount,
 )
-from src.services.research.patents.query import PatentQuery
+from src.services.research.patents.query import PatentQuery, countries_phrase, country_label
 from src.services.research.web_research import CollectedSource
 
 logger = structlog.get_logger(__name__)
@@ -199,15 +199,25 @@ def _foreign_section(stats: ForeignStats, query: PatentQuery) -> str:
         return ""
     total = stats.total
     rows = [
-        [c.country, f"{c.total:,}", f"{c.total / total * 100:.1f}%" if total else "-"]
+        [
+            country_label(c.country),
+            f"{c.total:,}",
+            f"{c.total / total * 100:.1f}%" if total else "-",
+        ]
         for c in sorted(stats.countries, key=lambda x: -x.total)
     ]
+    # WO는 대상국에 들어 있을 때만 설명한다 — 표에 없는 축을 해설하면 독자가 찾게 된다.
+    wo_note = (
+        "WO는 국가가 아니라 PCT 국제출원이다. "
+        if any(c.country == "WO" for c in stats.countries)
+        else ""
+    )
     out = [
         "## 국가별 출원 비교(KIPRIS 해외특허)\n",
         "### 표. 관청별 출원 건수와 점유율\n\n"
         f"{_table(['관청', '출원 건수', '점유율'], rows)}\n\n"
-        f"{len(stats.countries)}개 관청 합계 {total:,}건. WO는 국가가 아니라 PCT "
-        "국제출원이다. 해외 검색에는 **기간 필터가 없어 전 기간이 집계**되므로, "
+        f"{len(stats.countries)}개 관청 합계 {total:,}건. {wo_note}"
+        "해외 검색에는 **기간 필터가 없어 전 기간이 집계**되므로, "
         "국내 연도별 표와 건수를 직접 견주면 안 된다.\n\n"
         f"출처: KIPRIS Plus 해외특허 검색, 검색어 `{stats.term}`\n",
     ]
@@ -257,7 +267,7 @@ def _methodology(
         databases.append("KIPRIS Plus 특허·실용(국내)")
     if foreign:
         # 관청은 조회 대상에서 읽는다 — 여기 박아 두면 대상이 바뀐 날 방법론이 거짓말한다.
-        databases.append(f"KIPRIS Plus 해외특허({'·'.join(query.countries)})")
+        databases.append(f"KIPRIS Plus 해외특허({countries_phrase(query.countries)})")
     lines = [
         "## 검색 방법론\n",
         f"- 수집 일시: {collected_at}",
@@ -354,9 +364,9 @@ async def build_patent_source(
     records = await kipris.sample_records(query.keyword)
     # 대표 특허의 청구항·국가R&D는 상세 조회에서만 나온다(건당 1콜).
     details = await kipris.details([r.application_number for r in records if r.application_number])
-    # 해외는 영문 검색어가 있을 때만 - 한글 질의는 0건이 온다(실측).
+    # 해외는 관청을 골랐고 영문 검색식이 있을 때만 - 한글 질의는 0건이 온다(실측).
     foreign_stats = ForeignStats()
-    if query.keyword_en:
+    if query.foreign_enabled:
         foreign_stats = await foreign_client.country_stats(query.keyword_en, query.countries)
 
     content = build_document(

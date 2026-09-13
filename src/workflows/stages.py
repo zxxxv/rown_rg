@@ -559,24 +559,57 @@ def _search_scope(state: ProjectState) -> str:
 _PATENT_YEARS_BACK = 10
 
 
-def _patent_brief(state: ProjectState) -> dict | None:
+async def _patent_brief(state: ProjectState) -> dict | None:
     """설계 브리프에 실을 특허 집계 계획(수집 전 공개용). 필요 절이 없으면 None.
 
-    LLM을 부르지 않는다 - 검색어의 정본은 목차(SectionPlan.patent_keyword)이고,
-    비면 절 제목에서 결정적으로 뽑는다. 화면이 예고한 것과 수집이 던지는 것이 같아야
-    이 게이트가 장식이 아니다(collection_topic의 교훈).
+    검색어의 정본은 목차(SectionPlan.patent_keyword)이고, 비면 절 제목에서 결정적으로
+    뽑는다. 화면이 예고한 것과 수집이 던지는 것이 같아야 이 게이트가 장식이 아니다
+    (collection_topic의 교훈).
+
+    **영문 검색식 번역이 이 브리프의 유일한 LLM 호출이다**(2026-09-14). 사람은 국문만
+    적으므로 해외 조회용 영문 식은 번역해야 하는데, 수집 때 번역하면 사람이 보기 전에
+    던져진다. 여기서 번역해 게이트에 보이고, 승인 시 config._patent_query.translations에
+    커밋돼 수집이 **같은 문자열**을 쓴다. 이미 커밋된 번역이 있으면 다시 부르지 않는다
+    (계획 다시 계산이 비용을 되풀이하지 않게).
     """
     if not settings.patent_connector_enabled or not state.section_plan:
         return None
     from src.services.generation.design_brief import PATENT_DEFAULT_YEARS_BACK, patent_plan
+    from src.services.research.patents.cpc import translate_patent_keyword
 
     saved = _patent_query_from_options(state.options) or {}
     year_to = int(saved.get("year_to") or now().year)
-    return patent_plan(
+    plan = patent_plan(
         state.section_plan,
         year_from=int(saved.get("year_from") or year_to - PATENT_DEFAULT_YEARS_BACK),
         year_to=year_to,
     )
+    if plan is None:
+        return None
+    translations = _patent_translations(state.options)
+    for entry in plan["sections"]:
+        if not entry.get("countries"):
+            continue  # 해외를 안 고른 절은 번역할 이유가 없다
+        keyword = entry["keyword"]
+        if keyword not in translations:
+            translations[keyword] = await translate_patent_keyword(keyword)
+        entry["keyword_en"] = translations[keyword]
+    return plan
+
+
+def _patent_translations(options: dict | None) -> dict[str, str]:
+    """커밋된 국문→영문 검색식 번역(config._patent_query.translations). 없으면 빈 dict.
+
+    검색어 정본은 목차다 - 여기 남는 것은 그 검색어의 **파생값**(번역)뿐이라 정본이
+    둘이 되지 않는다. 국문이 바뀌면 키가 안 맞아 자연히 다시 번역된다.
+    """
+    if not isinstance(options, dict):
+        return {}
+    saved = options.get("_patent_query")
+    raw = saved.get("translations") if isinstance(saved, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v.strip()}
 
 
 def _patent_query_from_options(options: dict | None) -> dict | None:
@@ -628,7 +661,7 @@ async def _collect_patent_sources(state: ProjectState) -> list[SourceRef]:
 
     from src.services.research.patents import ForeignPatentClient, KiprisClient, PatentQuery
     from src.services.research.patents.connector import build_patent_source
-    from src.services.research.patents.cpc import keyword_from_topic, suggest_patent_query
+    from src.services.research.patents.cpc import keyword_from_topic, translate_patent_keyword
 
     kipris = KiprisClient()
     foreign = ForeignPatentClient()
@@ -646,33 +679,39 @@ async def _collect_patent_sources(state: ProjectState) -> list[SourceRef]:
     year_from = int(saved.get("year_from") or year_to - _PATENT_YEARS_BACK)
     # 절별 검색어로 묶는다. 사람이 목차에서 적은 값이 1순위, 없으면 절 제목에서,
     # 그것도 비면 보고서 제목에서 결정적으로 뽑는다(전부 비는 일은 없다).
-    # 국문·영문을 쌍으로 묶는다 - 같은 국문이라도 영문이 다르면 해외 결과가 달라진다.
-    groups: dict[tuple[str, str], list[SectionPlan]] = {}
+    # 국문·관청 묶음을 키로 한다 - 같은 국문이라도 관청이 다르면 해외 표가 달라진다.
+    groups: dict[tuple[str, tuple[str, ...]], list[SectionPlan]] = {}
     for sec in targets:
         keyword = (sec.patent_keyword or "").strip()
         keyword = keyword or keyword_from_topic(sec.title) or keyword_from_topic(topic)
         if keyword:
-            groups.setdefault((keyword, (sec.patent_keyword_en or "").strip()), []).append(sec)
+            groups.setdefault((keyword, tuple(sec.patent_countries)), []).append(sec)
     if not groups:
         return []
 
+    translations = _patent_translations(state.options)
     indexer = await asyncio.to_thread(_web_indexer_factory)
     refs: list[SourceRef] = []
-    for (keyword, keyword_en), sections in groups.items():
+    for (keyword, countries), sections in groups.items():
         labels = [f"{s.chapter_number}.{s.section_number} {s.title}" for s in sections]
         step = f"특허 데이터 집계 · {keyword}"
         emit_step(state.project_id, "research", step, "started")
-        # **사람이 목차에 적은 영문 검색어가 1순위다**(2026-09-07 지시). 특허 검색어는
-        # 결과를 통째로 가르는 값이라 자동 번역에 맡기지 않는다. 비었을 때만 국문에서
-        # 한 번 번역하고, 그 값은 자료의 방법론 절에 인쇄돼 사람이 검증할 수 있다.
-        if not keyword_en:
-            try:
-                keyword_en = (await suggest_patent_query(keyword)).keyword_en
-            except Exception:
-                logger.warning("research.patent_en_term_failed", keyword=keyword)
+        # 영문 검색식은 **설계 브리프가 번역해 커밋한 값**이 1순위다 - 게이트가 보여준
+        # 식과 수집이 던지는 식이 같아야 한다. 없을 때(게이트 없이 돈 런, 국문이 그새
+        # 바뀐 절)만 여기서 번역하고, 그 값도 자료의 방법론 절에 인쇄된다.
+        keyword_en = ""
+        if countries:
+            keyword_en = translations.get(keyword) or await translate_patent_keyword(keyword)
+            if not keyword_en:
+                logger.warning(
+                    "research.patent_en_term_failed",
+                    project_id=str(state.project_id),
+                    keyword=keyword,
+                )
         query = PatentQuery(
             keyword=keyword,
             keyword_en=keyword_en,
+            countries=countries,
             year_from=year_from,
             year_to=year_to,
         )
@@ -1024,7 +1063,7 @@ async def plan_brief(state: ProjectState) -> ProjectState:
         catalog=catalog,
         model_mode=mode,
         domain_context=domain_context,
-        patent=_patent_brief(state),
+        patent=await _patent_brief(state),
     )
     # 근거팩 겹침 실측(리허설 산출) — 첫 게이트(색인 전)엔 빈 목록, 재개방·재열람부터
     # 실린다. 질의 문자열 중복 경고가 못 보는 '결과 수렴' 재탕의 전조를 사람과

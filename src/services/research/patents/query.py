@@ -7,9 +7,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# 국제 비교의 표준 축. WO(PCT)는 국가가 아니라 국제출원이지만 글로벌 진입 의사를
-# 보여 주는 지표라 함께 싣는다.
-DEFAULT_COUNTRIES = ("US", "EP", "WO", "JP", "CN")
+from src.core.types import DEFAULT_PATENT_COUNTRIES, PATENT_COUNTRY_LABELS
+
+# 해외 조회 관청의 정본은 core/types(목차 편집기·수집·방법론이 같은 표를 본다).
+# 여기 이름은 종전 호출부 호환용이다.
+DEFAULT_COUNTRIES = DEFAULT_PATENT_COUNTRIES
+COUNTRY_LABELS = PATENT_COUNTRY_LABELS
+
+
+def country_label(code: str) -> str:
+    """표·방법론에 찍는 관청 표기 — '미국(US)'. 모르는 코드는 코드 그대로."""
+    name = COUNTRY_LABELS.get(code)
+    return f"{name}({code})" if name else code
+
+
+def countries_phrase(codes: tuple[str, ...] | list[str]) -> str:
+    """'미국·유럽·일본·중국' — 데이터베이스 줄·브리프에 쓰는 짧은 나열."""
+    return "·".join(COUNTRY_LABELS.get(c, c) for c in codes)
 
 
 @dataclass(frozen=True)
@@ -17,7 +31,8 @@ class PatentQuery:
     """한 절(또는 한 검색어)의 특허 조회 조건.
 
     ``keyword``는 국내(KIPRIS 자유검색), ``keyword_en``은 해외 조회에 쓴다 — 해외
-    DB는 한글 질의에 0건을 준다(2026-09-06 실측). 영문이 비면 해외 조회를 건너뛴다.
+    DB는 한글 질의에 0건을 준다(2026-09-06 실측, 9/14 재확인). 영문이 비거나
+    ``countries``가 비면 해외 조회를 건너뛴다.
     """
 
     keyword: str
@@ -25,6 +40,10 @@ class PatentQuery:
     countries: tuple[str, ...] = DEFAULT_COUNTRIES
     year_from: int = 2015
     year_to: int = 2026
+
+    @property
+    def foreign_enabled(self) -> bool:
+        return bool(self.keyword_en.strip() and self.countries)
 
     def describe(self) -> str:
         """사람이 읽는 검색식 한 줄 — 방법론 절에 그대로 싣는다.
@@ -35,8 +54,9 @@ class PatentQuery:
         추이를 같은 기준으로 놓고 해석하게 된다.
         """
         parts = [f"국내 자유검색 `{self.keyword}` (출원연도 {self.year_from}~{self.year_to})"]
-        if self.keyword_en:
+        if self.foreign_enabled:
             parts.append(
-                f"해외 자유검색 `{self.keyword_en}` ({', '.join(self.countries)}, 기간 제한 없음)"
+                f"해외 자유검색 `{self.keyword_en}` "
+                f"({countries_phrase(self.countries)}, 기간 제한 없음)"
             )
         return " / ".join(parts)

@@ -13,8 +13,14 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type Analyst, useAnalysts } from "@/api/analysts";
 import type { PresetChapterDetail, PresetDetail } from "@/api/presets";
-import type { Outline } from "@/api/types";
+import {
+  DEFAULT_PATENT_COUNTRIES,
+  type Outline,
+  PATENT_COUNTRY_OPTIONS,
+  togglePatentCountry,
+} from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { HelpTip } from "@/components/ui/help-tip";
 import { Input } from "@/components/ui/input";
 import { PromptDialog } from "@/features/prompts/PromptDialog";
@@ -93,12 +99,11 @@ export interface DraftSection {
   direction: string;
   key_points: string[];
   analysts: string[];
-  /** 특허 검색어(KIPRIS 자유검색) - 특허 관점이 배정된 절에서만 쓴다.
-   *  비우면 절 제목에서 자동으로 뽑는다. */
+  /** 특허 검색어(KIPRIS 자유검색, 국문) - 특허 관점이 배정된 절에서만 쓴다.
+   *  비우면 절 제목에서 자동으로 뽑는다. 영문은 없다 - 서버가 번역한다(2026-09-14). */
   patent_keyword: string;
-  /** 해외특허 검색어(영문) - 해외 DB는 한글 질의에 0건을 준다.
-   *  비우면 수집이 국문에서 번역해 쓰고 그 값이 자료 방법론 절에 인쇄된다. */
-  patent_keyword_en: string;
+  /** 해외특허 조회 관청(US·EP·JP·CN 중 고른 것). 빈 배열이면 해외는 조회하지 않는다. */
+  patent_countries: string[];
 }
 
 export interface DraftChapter {
@@ -166,7 +171,7 @@ export function emptySection(): DraftSection {
     key_points: [""],
     analysts: [],
     patent_keyword: "",
-    patent_keyword_en: "",
+    patent_countries: [...DEFAULT_PATENT_COUNTRIES],
   };
 }
 
@@ -184,9 +189,9 @@ export function fromPreset(detail: PresetDetail): DraftChapter[] {
       direction: s.direction,
       key_points: [...s.key_points],
       analysts: [...s.agents],
-      // 내 프리셋에 저장한 검색어가 다음 프로젝트로 넘어온다(2026-09-08).
+      // 내 프리셋에 저장한 검색어·관청이 다음 프로젝트로 넘어온다(2026-09-08).
       patent_keyword: s.patent_keyword ?? "",
-      patent_keyword_en: s.patent_keyword_en ?? "",
+      patent_countries: [...s.patent_countries],
     })),
   }));
 }
@@ -206,7 +211,7 @@ export function fromOutline(outline: Outline): DraftChapter[] {
       key_points: [...s.key_points],
       analysts: [...s.analysts],
       patent_keyword: s.patent_keyword ?? "",
-      patent_keyword_en: s.patent_keyword_en ?? "",
+      patent_countries: [...s.patent_countries],
     })),
   }));
 }
@@ -229,7 +234,7 @@ export function toOutline(chapters: DraftChapter[]): Outline | undefined {
           // 편집기는 이어받기를 다루지 않는다 - 빈 값으로 보내면 서버가 AI 흐름으로 채운다.
           builds_on: [],
           patent_keyword: s.patent_keyword.trim(),
-          patent_keyword_en: s.patent_keyword_en.trim(),
+          patent_countries: [...s.patent_countries],
         })),
     }))
     .filter((ch) => ch.sections.length > 0);
@@ -250,7 +255,7 @@ export function toPresetChapters(chapters: DraftChapter[]): PresetChapterDetail[
           agents: s.analysts,
           builds_on: [],
           patent_keyword: s.patent_keyword.trim(),
-          patent_keyword_en: s.patent_keyword_en.trim(),
+          patent_countries: [...s.patent_countries],
         })),
     }))
     .filter((ch) => ch.sections.length > 0);
@@ -1281,39 +1286,64 @@ function SectionEditor({
           ) : null}
           {needsPatentData ? (
             <Field
-              hint="해외 특허 검색식(영문) - 미국·유럽·PCT·일본·중국 특허를 찾을 때 씁니다"
-              helpTitle="영문 검색식은 왜 따로 적나요?"
+              hint="해외 특허 검색 대상 - 고른 관청에서 같은 기술을 찾습니다(여러 개 가능)"
+              helpTitle="해외 특허는 어떻게 찾나요?"
               help={
                 <>
                   <p>
-                    해외 특허 데이터베이스는 한글로 검색하면 결과가 0건입니다. 그래서 같은 기술을
-                    가리키는 영문 용어가 따로 필요합니다.
+                    고른 관청마다 출원 건수와 주요 출원인을 따로 집계해 국가별 비교표로 만듭니다.
+                    하나도 고르지 않으면 국내 특허만 집계합니다.
                   </p>
                   <p>
-                    연산자와 필드 지정은 국내 칸과 똑같습니다(<b>*</b> <b>+</b> <b>!</b> <b>( )</b>{" "}
-                    <b>^2</b> <b>TL=[ ]</b> <b>AB=[ ]</b> <b>CL=[ ]</b> <b>IPC=[ ]</b>).
+                    해외 특허 데이터베이스는 한글로 검색하면 결과가 0건이라,{" "}
+                    <b>위에 적은 국문 검색식을 영문으로 번역해서</b> 던집니다. 연산자와 필드 지정은
+                    그대로 두고 용어만 바꿉니다.
                   </p>
                   <p>
-                    영문은 <b>두 단어 이상인 말을 반드시 큰따옴표로 묶으세요.</b> 안 묶으면 단어가
-                    따로 흩어져 있어도 걸립니다 - 미국 기준으로 (hydrogen+H2)*(ironmaking+"direct
-                    reduction")은 115만건이지만 ("hydrogen reduction"+"direct
-                    reduction")*ironmaking은 218건, AB=[hydrogen reduction]*IPC=[C21B]는
-                    121건입니다.
+                    번역된 영문 검색식은 자료를 모으기 전 <b>설계 검토 화면에 미리 보이고</b>,
+                    만들어진 자료의 검색 방법론에도 그대로 적힙니다. 다르게 찾고 싶으면 국문
+                    검색식을 고치세요.
                   </p>
                   <p>
-                    비워 두면 국문 검색어를 번역해서 씁니다. 그때 실제로 쓴 영문 검색식은 만들어진
-                    자료의 검색 방법론에 그대로 적히므로 나중에 확인할 수 있습니다.
+                    해외 검색에는 출원연도 필터가 없어 전 기간이 집계됩니다 - 국내 연도별 표와
+                    건수를 직접 견주면 안 됩니다.
                   </p>
                 </>
               }
             >
-              <Input
-                id={fieldId("patentKeywordEn")}
-                value={section.patent_keyword_en}
-                placeholder={'예: ("hydrogen reduction"+"direct reduction")*ironmaking'}
-                onChange={(e) => onChange({ ...section, patent_keyword_en: e.target.value })}
-                className="h-8 bg-bg text-sm"
-              />
+              <fieldset className="m-0 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-0 p-0 pl-1">
+                <legend className="sr-only">해외 특허 검색 대상</legend>
+                {PATENT_COUNTRY_OPTIONS.map((c) => {
+                  const id = `${fieldId("patentKeyword")}-${c.code}`;
+                  return (
+                    <label
+                      key={c.code}
+                      htmlFor={id}
+                      className="flex cursor-pointer items-center gap-1.5 text-xs text-fg"
+                    >
+                      <Checkbox
+                        id={id}
+                        checked={section.patent_countries.includes(c.code)}
+                        onCheckedChange={(v) =>
+                          onChange({
+                            ...section,
+                            patent_countries: togglePatentCountry(
+                              section.patent_countries,
+                              c.code,
+                              v === true,
+                            ),
+                          })
+                        }
+                      />
+                      {c.label}
+                      <span className="text-fg-tertiary">({c.code})</span>
+                    </label>
+                  );
+                })}
+                {section.patent_countries.length === 0 ? (
+                  <span className="text-[11px] text-fg-tertiary">해외는 검색하지 않습니다</span>
+                ) : null}
+              </fieldset>
             </Field>
           ) : null}
           {/* 이어받기(builds_on) 표시는 걷어냈다(2026-09-08) - 작성이 앞 절 전문을 순차로
