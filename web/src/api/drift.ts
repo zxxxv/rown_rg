@@ -78,8 +78,22 @@ export const RewriteBatchStatusSchema = z.object({
   failures: z.record(z.string(), z.string()).default({}),
   /** 멈춤 요청이 들어왔는가 - 돌던 절 하나는 마치고 다음으로 넘어가지 않는다 */
   cancelled: z.boolean().default(false),
+  /** 아직 처리 안 한 절 id(앞이 먼저) - 도는 중에 들어온 요청은 거절되지 않고 여기 붙는다 */
+  queue: z.array(z.string()).default([]),
+  /** 지금 처리 중인 절 id - 절 화면이 "이 절 쓰는 중"을 보이는 근거 */
+  current_id: z.string().default(""),
 });
 export type RewriteBatchStatus = z.infer<typeof RewriteBatchStatusSchema>;
+
+/** 시작 요청의 응답 - started=false여도 queued>0이면 거절이 아니라 대기열에 붙은 것이다. */
+export const RewriteBatchStartSchema = z.object({
+  started: z.boolean().default(false),
+  running: z.boolean().default(false),
+  queued: z.number().int().default(0),
+  total: z.number().int().default(0),
+  skipped_locked: z.array(z.string()).default([]),
+});
+export type RewriteBatchStart = z.infer<typeof RewriteBatchStartSchema>;
 
 export function useRewriteBatchStatus(projectId: string, enabled = true) {
   return useQuery({
@@ -97,19 +111,25 @@ export function useRewriteBatch(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: [...driftKeys.detail(projectId), "rewrite-batch", "start"],
-    mutationFn: (input: {
+    mutationFn: async (input: {
       sectionIds: string[];
       instruction?: string;
       /** 지시를 그 절의 작성 방향에 저장한다 - 다음 재작성에도 적용(2026-09-08 일원화) */
       saveInstruction?: boolean;
-    }) =>
-      apiClient.post<unknown>(`projects/${projectId}/rewrite-batch`, {
+      /** "outline" = 목차대로 갱신: 서버가 미반영 판정(본문 없음·설계 변경) 그대로를
+       *  문서 순서로 돌린다. sectionIds는 비워도 된다(주면 그 안에서만). */
+      mode?: "sections" | "outline";
+    }): Promise<RewriteBatchStart> => {
+      const data = await apiClient.post<unknown>(`projects/${projectId}/rewrite-batch`, {
         json: {
           section_ids: input.sectionIds,
           instruction: input.instruction ?? "",
           save_instruction: input.saveInstruction ?? false,
+          mode: input.mode ?? "sections",
         },
-      }),
+      });
+      return RewriteBatchStartSchema.parse(data);
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: driftKeys.detail(projectId) });
     },

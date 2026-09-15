@@ -41,6 +41,12 @@ class JobState:
     # 사람이 멈추라고 한 순간 True. 태스크를 죽이지 않고 **다음 대상으로 넘어가기 전에**
     # 본문이 스스로 확인하고 빠져나온다 — 도중에 끊으면 절이 반쪽 상태로 저장된다.
     cancelled: bool = False
+    # 아직 처리 안 한 대상(앞이 먼저). 도는 중에 들어온 요청은 거절하지 않고 여기 붙는다 —
+    # "다른 작업이 진행 중"으로 튕기면 사람은 안 쓴 것으로 읽는다(2026-09-15 실사용:
+    # 빈 절의 'AI로 이 절 작성'이 돌고 있던 묶음에 밀려 거절됐고, "안 써"로 보고됐다).
+    queue: list[Any] = field(default_factory=list)
+    # 지금 처리 중인 대상(id) — 대기열 중복 판정과 화면의 "이 절 쓰는 중" 표시용.
+    current_item: Any = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -51,7 +57,14 @@ class JobState:
             "current": self.current,
             "failures": self.failures,
             "cancelled": self.cancelled,
+            "queue": [str(x) for x in self.queue],
+            "current_id": str(self.current_item) if self.current_item is not None else "",
         }
+
+    def take(self) -> Any | None:
+        """다음 대상을 꺼내 current_item으로 올린다 — 없으면 None(본문 루프의 종료 조건)."""
+        self.current_item = self.queue.pop(0) if self.queue else None
+        return self.current_item
 
 
 _JOBS: dict[tuple[UUID, str], JobState] = {}
@@ -67,23 +80,45 @@ def is_running(project_id: UUID, kind: str) -> bool:
     return bool(job and job.running)
 
 
+def enqueue(project_id: UUID, kind: str, items: list[Any]) -> int:
+    """도는 작업의 대기열에 대상을 붙인다 — 이미 들어 있는 것은 빼고, 붙인 수를 돌려준다.
+
+    돌고 있지 않으면 0(호출부가 start_job으로 새로 띄운다). 대기열은 본문 루프가
+    take()로 비우므로 여기서 붙인 대상은 지금 절이 끝난 뒤 순서대로 처리된다.
+    """
+    job = _JOBS.get((project_id, kind))
+    if job is None or not job.running:
+        return 0
+    known = set(job.queue)
+    if job.current_item is not None:
+        known.add(job.current_item)
+    added = [x for x in items if x not in known]
+    job.queue.extend(added)
+    job.total += len(added)
+    if added:
+        logger.info("job.enqueued", project_id=str(project_id), kind=kind, n=len(added))
+    return len(added)
+
+
 def start_job(
     project_id: UUID,
     kind: str,
     body: Callable[[JobState], Awaitable[None]],
     *,
     total: int = 0,
+    queue: list[Any] | None = None,
 ) -> JobState | None:
     """작업을 백그라운드로 띄운다 — 이미 같은 종류가 돌고 있으면 None.
 
     body는 JobState를 받아 진행을 직접 갱신한다(done += 1 등). 예외는 여기서 잡아
     running=False로 마감한다 — 화면이 영원히 '도는 중'에 갇히지 않게.
+    queue를 주면 본문이 take()로 꺼내 쓰는 대상 목록이 된다(뒤에 enqueue로 늘어난다).
     """
     key = (project_id, kind)
     existing = _JOBS.get(key)
     if existing and existing.running:
         return None
-    job = JobState(kind=kind, total=total)
+    job = JobState(kind=kind, total=total, queue=list(queue or []))
     _JOBS[key] = job
 
     async def _run() -> None:
