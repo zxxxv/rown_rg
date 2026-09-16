@@ -5,13 +5,13 @@ import re
 from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 from zipfile import BadZipFile
 
 import sentry_sdk
 import structlog
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
@@ -1037,11 +1037,21 @@ async def get_drift(
     current_user: Annotated[User, Depends(get_current_active_user)],
 ) -> DriftRead:
     """목차 정본과 저장된 본문을 대조해 미반영 절을 돌려준다."""
-    from src.core.section_plan import plan_from_config
+    project = await _get_authorized_project(project_id, session, current_user)
+    return await _drift_for(session, project)
+
+
+async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
+    """미반영 판정 본체 — GET /drift와 '목차대로 갱신'(rewrite-batch mode=outline)이 공유한다.
+
+    계획은 **지금 목차**에서 파생한다(planner.effective_plan). 정본(_section_plan)만 보면
+    목차에 새로 넣은 절이 정본에 없을 때 '본문 없음'으로 뜨지 않아, 사람이 그 절을 쓸
+    방법이 없었다(2026-09-15 운영: 새 절 4개가 목록에 없어 기존 절만 세 번 다시 씀).
+    """
+    from src.services.generation.planner import effective_plan
     from src.services.sections.drift import SectionSnapshot, detect_drift
 
-    project = await _get_authorized_project(project_id, session, current_user)
-    plans = plan_from_config(project.config)
+    plans = effective_plan(project.config)
     if not plans:
         return DriftRead(sections=[], n_plan_changed=0, n_source_excluded=0, n_missing=0)
 
@@ -1456,12 +1466,17 @@ async def persist_instruction(
 
 
 class RewriteBatchRequest(BaseModel):
-    """미반영 절을 골라 다시 쓰기 — 대상은 사람이 고른다(자동 재작성은 안 한다)."""
+    """미반영 절을 골라 다시 쓰기 — 대상은 사람이 고른다(자동 재작성은 안 한다).
 
-    section_ids: list[UUID] = Field(min_length=1, max_length=40)
+    mode="outline"은 '목차대로 갱신' - 서버가 미반영 판정(본문 없음·설계 변경·자료 제외)
+    을 그대로 대상으로 삼아 문서 순서로 돌린다. section_ids는 비워도 된다(주면 그 안에서만).
+    """
+
+    section_ids: list[UUID] = Field(default_factory=list, max_length=60)
     instruction: str = Field(default="", max_length=500)
     # 켜면 지시를 그 절의 작성 방향에 병합해 저장한다(다음 재작성에도 적용).
     save_instruction: bool = False
+    mode: Literal["sections", "outline"] = "sections"
 
 
 REWRITE_JOB = "rewrite_batch"
@@ -1469,20 +1484,33 @@ REWRITE_JOB = "rewrite_batch"
 
 async def _rewrite_batch_body(
     project_id: UUID,
-    section_ids: list[UUID],
     instruction: str,
     job,
     *,
     created_by: UUID | None = None,
     save_instruction: bool = False,
+    refresh_plan_first: bool = False,
 ):
     """절을 하나씩 다시 쓴다 — 한 절이 실패해도 나머지는 계속 간다.
 
-    절당 실측 $0.67·수십 초라 요청 안에서 돌리면 프론트가 타임아웃으로 읽는다.
-    병렬로 돌리지 않는 것은 비용이 큰 작업이라 사람이 중간에 멈출 여지를 남기고,
+    대상은 job.queue에서 꺼낸다 - 도는 중에 들어온 요청(빈 절의 'AI로 이 절 작성',
+    미반영 카드의 추가 선택)이 뒤에 붙으므로 목록을 미리 고정하지 않는다.
+    절당 실측 4~8분(누적 문맥·분할 생성)이라 요청 안에서 돌리면 프론트가 타임아웃으로
+    읽는다. 병렬로 돌리지 않는 것은 비용이 큰 작업이라 사람이 중간에 멈출 여지를 남기고,
     같은 프로젝트 인덱스를 동시에 때리지 않기 위해서다.
     """
-    for sid in section_ids:
+    if refresh_plan_first:
+        # '목차대로 갱신'은 설계(계획 정본·소재 분담)부터 새 목차로 맞춘다 - 옛 분담이
+        # 남아 있으면 새 절의 소재를 기존 절이 삼킨다(2026-09-15 운영: 'SWOT 분석' 절이
+        # 옛 분담대로 GTM·인허가·로드맵까지 써서 비어 있던 뒤 절 내용을 흡수). LLM 1콜.
+        from src.workflows.runner import refresh_design_plan
+
+        job.current = "설계 다시 계산"
+        await refresh_design_plan(project_id)
+    while True:
+        sid = job.take()
+        if sid is None:
+            return
         # 멈춤은 대상 경계에서만 본다 — 재작성 도중에 끊으면 절이 반쪽으로 저장된다.
         if job.cancelled:
             logger.info(
@@ -1579,13 +1607,29 @@ async def rewrite_batch(
     session: Annotated[AsyncSession, Depends(get_async_session)],
     current_user: Annotated[User, Depends(require_writer)],
 ) -> dict[str, Any]:
-    """고른 절을 백그라운드로 다시 쓴다 — 미반영 목록에서 바로 거는 경로."""
+    """고른 절을 백그라운드로 다시 쓴다 — 미반영 목록에서 바로 거는 경로.
+
+    이미 돌고 있으면 **거절하지 않고 대기열에 붙인다**(started=false, queued=n). 종전엔
+    "다른 재작성이 진행 중"으로 튕겨, 빈 절을 열어 누른 사람에게는 안 쓰는 것으로 보였다.
+    """
     from src.clients.llm.quota_gate import check_user_quota
-    from src.services.jobs import start_job
+    from src.services.jobs import enqueue, start_job
 
     project = await _get_authorized_project(project_id, session, current_user)
     await check_user_quota(project.owner_id)
     ids = list(dict.fromkeys(data.section_ids))
+    if data.mode == "outline":
+        # 목차대로 갱신 - 미반영 판정 그대로. 고른 id가 있으면 그 안으로 좁힌다.
+        drift = await _drift_for(session, project)
+        drifted = [UUID(d.section_id) for d in drift.sections if not d.locked]
+        ids = [sid for sid in drifted if not ids or sid in set(ids)]
+        if not ids:
+            raise ValidationError(
+                message="목차와 어긋난 절이 없습니다 - 본문이 이미 목차를 담고 있습니다",
+                code="NOTHING_TO_SYNC",
+            )
+    if not ids:
+        raise ValidationError(message="다시 쓸 절을 고르세요", code="NO_SECTIONS")
     # 잠긴 절은 **요청 시점에** 덜어낸다 - 실행 중에 걸러 내면 진행률 분모가 부풀어
     # "40절 중 12절"처럼 끝나 사람이 실패로 읽는다. 무엇이 빠졌는지도 그 자리에서 준다.
     locked = set(
@@ -1609,10 +1653,11 @@ async def rewrite_batch(
         )
     # 의존 순서 정렬 — 클릭 순서대로 돌리면 이어받는 절이 상류보다 먼저 재작성돼
     # 옛 전제를 받은 채 끝난다(2026-08-28 흐름 추적). 배치 안 의존만 상류 먼저.
-    from src.core.section_plan import plan_from_config as _pfc
+    # 누적 문맥에서는 문서 순서가 곧 의존이라 effective_plan(지금 목차) 순서로 돈다.
+    from src.services.generation.planner import effective_plan
     from src.services.sections.drift import rewrite_order
 
-    ordered = rewrite_order(_pfc(project.config), set(targets))
+    ordered = rewrite_order(effective_plan(project.config), set(targets))
     if ordered != targets:
         logger.info(
             "rewrite_batch.reordered",
@@ -1620,30 +1665,48 @@ async def rewrite_batch(
             n=len(targets),
         )
         targets = ordered
+    queued = enqueue(project.id, REWRITE_JOB, targets)
+    if queued or job_running(project.id, REWRITE_JOB):
+        logger.info(
+            "rewrite_batch.queued",
+            project_id=str(project.id),
+            n_queued=queued,
+            n_requested=len(targets),
+        )
+        return {
+            "started": False,
+            "running": True,
+            "queued": queued,
+            "total": len(targets),
+            "skipped_locked": [str(sid) for sid in ids if sid in locked],
+        }
     job = start_job(
         project.id,
         REWRITE_JOB,
         lambda j: _rewrite_batch_body(
             project.id,
-            targets,
             data.instruction,
             j,
             created_by=current_user.id,
             save_instruction=data.save_instruction,
+            refresh_plan_first=data.mode == "outline",
         ),
         total=len(targets),
+        queue=targets,
     )
     if job is None:
-        return {"started": False, "running": True}
+        return {"started": False, "running": True, "queued": 0}
     logger.info(
         "rewrite_batch.started",
         project_id=str(project.id),
         n_sections=len(targets),
         n_locked=len(locked),
+        mode=data.mode,
     )
     return {
         "started": True,
         "running": True,
+        "queued": 0,
         "total": len(targets),
         "skipped_locked": [str(sid) for sid in ids if sid in locked],
     }
@@ -1775,6 +1838,7 @@ _CONFIG_FROZEN_STATUSES = (ProjectStage.ARCHIVED.value,)
 async def update_project_config(
     project_id: UUID,
     data: ConfigUpdateRequest,
+    background: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_async_session)],
     current_user: Annotated[User, Depends(require_writer)],
 ) -> Project:
@@ -1828,12 +1892,16 @@ async def update_project_config(
     await session.refresh(project)
     if outline_changed and not is_running(project.id):
         # 설계(브리프·소재 분담)를 새 목차로 다시 뽑는다 - 목차에서 파생되는 값이고
-        # LLM 1콜(≈$0.01)이라 사람에게 물을 이유가 없다. 저장 응답을 기다리게 하지
-        # 않으려고 백그라운드로 띄운다. **수집·작성은 따라 돌지 않는다**(절당 실측
-        # $0.4~1.3) - 그건 '미반영'으로 표시하고 사람이 고른다.
-        from src.workflows.runner import spawn_design_refresh
+        # LLM 1콜(≈$0.01)이라 사람에게 물을 이유가 없다. **수집·작성은 따라 돌지
+        # 않는다**(절당 실측 $0.4~1.3) - 그건 '미반영'으로 표시하고 사람이 고른다.
+        #
+        # 응답이 나간 **뒤**(BackgroundTasks)에 띄운다 - 요청 세션의 커밋은 응답 직전에
+        # 일어나므로, 여기서 바로 띄우면 재계산이 커밋 전의 옛 계획을 읽고 LLM 50초 뒤
+        # 그 옛 계획을 되써 방금 병합한 정본을 덮었다(2026-09-15 운영: 8절 목차에
+        # 4절짜리 8/12 계획이 굳어 새 절이 미반영 목록에 안 뜸).
+        from src.workflows.runner import spawn_design_refresh_async
 
-        spawn_design_refresh(project.id)
+        background.add_task(spawn_design_refresh_async, project.id)
     return project
 
 
@@ -4240,21 +4308,16 @@ def _plan_for_row(project: Project, row: Section) -> SectionPlan:
     이 계열이 소거됐다(2026-08-21). 정본이 없으면 outline(안정 id)에서 파생하고,
     그래도 못 찾으면 행이 가진 값만으로 쓴다(장 맥락은 검색 질의가 쓴다).
     """
-    for candidate in plan_from_config(project.config):
+    from src.services.generation.planner import effective_plan
+
+    # 지금 목차에서 파생한 계획 - 정본이 목차와 어긋난 보고서(옛 계획이 굳은 것)에서
+    # 정본을 먼저 보면 사람이 고친 제목·담당이 아니라 옛 계약으로 다시 쓴다
+    # (2026-09-15 운영: 'SWOT 분석'으로 고친 절이 '사업성 분석' 계약으로 쓰였다).
+    for candidate in effective_plan(project.config):
         if candidate.section_id == row.id:
             if not candidate.chapter_title and row.chapter_title:
                 return candidate.model_copy(update={"chapter_title": row.chapter_title})
             return candidate
-    outline = (project.config or {}).get("outline")
-    if isinstance(outline, dict):
-        from src.services.generation.planner import plan_from_outline
-
-        try:
-            for candidate in plan_from_outline(outline):
-                if candidate.section_id == row.id:
-                    return candidate
-        except ValueError:
-            pass
     return SectionPlan(
         section_id=row.id,
         chapter_number=row.chapter_number,

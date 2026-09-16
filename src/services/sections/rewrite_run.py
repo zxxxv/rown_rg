@@ -24,7 +24,6 @@ from uuid import UUID
 import structlog
 from sqlalchemy import select
 
-from src.core.section_plan import plan_from_config
 from src.core.state import ProjectState
 from src.core.types import ProjectStage, SectionDraft, SectionPlan
 from src.db.models.section import Section
@@ -80,6 +79,7 @@ async def rewrite_section_via_loop(
     """
     from functools import partial
 
+    from src.services.generation.planner import effective_plan
     from src.workflows.stages import (
         _analyst_catalog,
         _chunk_loader,
@@ -92,9 +92,11 @@ async def rewrite_section_via_loop(
     )
     from src.workflows.write_loop import run_write_loop
 
-    full_plan = plan_from_config(project.config)
+    # 문서 순서는 **지금 목차**에서 - 정본이 목차와 어긋난 보고서(옛 계획이 굳은 것)에서
+    # 정본을 쓰면 새 절이 순서에 없어 앞 절 전문을 못 받는다(2026-09-15).
+    full_plan = effective_plan(project.config)
     if not any(p.section_id == plan.section_id for p in full_plan):
-        # 계획 정본에 없는 절(옛 프로젝트·행 폴백) — 그 절 하나로 문서 순서를 삼는다.
+        # 목차에도 없는 절(행 폴백) — 그 절 하나로 문서 순서를 삼는다.
         full_plan = [plan]
     # 조립을 지난 프로젝트의 본문은 전역 번호다(renumber는 assemble에서 돈다).
     renumbered = project.status in (ProjectStage.COMPLETED.value, ProjectStage.ARCHIVED.value)

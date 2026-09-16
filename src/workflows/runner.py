@@ -1133,6 +1133,7 @@ async def refresh_design_plan(project_id: uuid.UUID) -> None:
     목차 한 줄에 자동으로 딸려 돌면 사고다 — 그건 '미반영'으로 표시하고 사람이 고른다.
     """
     from src.core.clock import now as clock_now
+    from src.services.generation.planner import effective_plan
     from src.workflows.pipeline import _design_brief_gate
     from src.workflows.stages import plan_brief
 
@@ -1141,12 +1142,22 @@ async def refresh_design_plan(project_id: uuid.UUID) -> None:
             project = await session.get(Project, project_id)
             if project is None:
                 return
-            state = _state_from_project(project)
+            # 계획은 **지금 목차**에서 파생한다. 정본(_section_plan)을 그대로 쓰면 목차
+            # 저장과 겹친 재계산이 옛 계획을 읽어 되쓰는 경쟁 조건이 생긴다(2026-09-15
+            # 운영: 8절 목차에 4절짜리 옛 계획이 굳음). 브리프의 검색 질의만 정본에서 잇는다.
+            outline_before = json.dumps((project.config or {}).get("outline"), sort_keys=True)
+            state = _state_from_project(project).with_section_plan(effective_plan(project.config))
         state = await plan_brief(state)
         review = _design_brief_gate(state)
         async with open_session() as session:
             project = await session.get(Project, project_id)
             if project is None:
+                return
+            outline_after = json.dumps((project.config or {}).get("outline"), sort_keys=True)
+            if outline_after != outline_before:
+                # LLM을 기다리는 사이 목차가 또 바뀌었다 - 이 계획은 낡았다. 되쓰면 방금
+                # 저장한 목차의 병합 계획을 덮는다. 그 저장이 띄운 재계산이 뒤따른다.
+                logger.info("design_plan.refresh_superseded", project_id=str(project_id))
                 return
             project.config = config_with_plan(project.config, state.section_plan)
             session.add(
@@ -1171,11 +1182,47 @@ async def refresh_design_plan(project_id: uuid.UUID) -> None:
         logger.exception("design_plan.refresh_failed", project_id=str(project_id))
 
 
+_REFRESH_TASKS: dict[uuid.UUID, asyncio.Task] = {}
+_REFRESH_AGAIN: set[uuid.UUID] = set()
+
+
 def spawn_design_refresh(project_id: uuid.UUID) -> bool:
-    """설계 재계산을 백그라운드로 — 저장 버튼이 LLM 콜을 기다리지 않게."""
-    return _spawn_limited(
-        project_id, lambda: refresh_design_plan(project_id), clear_cancel_on_exit=False
-    )
+    """설계 재계산을 백그라운드로 — 저장 버튼이 LLM 콜을 기다리지 않게.
+
+    파이프라인 슬롯(_spawn_limited)을 쓰지 않는다 - 재계산은 LLM 1콜에 config 두 키를
+    고치는 일이라 '실행 중' 표시나 대기열에 낄 이유가 없고, 종전엔 도는 작업이 있으면
+    조용히 건너뛰어 그 뒤 목차 편집이 영영 설계에 안 닿았다. 도는 중에 또 요청되면
+    **끝난 뒤 한 번 더** 돈다(합쳐서 최신 목차 기준으로 한 번).
+    """
+    task = _REFRESH_TASKS.get(project_id)
+    if task is not None and not task.done():
+        _REFRESH_AGAIN.add(project_id)
+        return True
+
+    async def _run() -> None:
+        try:
+            await refresh_design_plan(project_id)
+            while project_id in _REFRESH_AGAIN:
+                _REFRESH_AGAIN.discard(project_id)
+                await refresh_design_plan(project_id)
+        finally:
+            _REFRESH_TASKS.pop(project_id, None)
+
+    # 이벤트 루프 안에서만 예약할 수 있다. BackgroundTasks에는 반드시 아래의 비동기
+    # 진입점(spawn_design_refresh_async)을 넘긴다 - 동기 함수를 넘기면 스타렛이 스레드풀
+    # 에서 돌려 루프가 없다("no running event loop", 2026-09-15 테스트에서 발견).
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.warning("design_plan.refresh_no_loop", project_id=str(project_id))
+        return False
+    _REFRESH_TASKS[project_id] = loop.create_task(_run())
+    return True
+
+
+async def spawn_design_refresh_async(project_id: uuid.UUID) -> None:
+    """BackgroundTasks용 비동기 진입점 - 응답이 나간 뒤 요청 루프에서 예약된다."""
+    spawn_design_refresh(project_id)
 
 
 async def _collect_more(project_id: uuid.UUID, *, reopen_gate: bool = True) -> None:
