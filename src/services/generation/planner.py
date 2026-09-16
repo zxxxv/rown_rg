@@ -26,7 +26,7 @@ from src.clients.llm.base import CompletionRequest, LLMClient, Message
 from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core.config import settings
-from src.core.section_plan import _countries_or_default
+from src.core.section_plan import _countries_or_default, plan_from_config
 from src.core.types import SectionPlan
 from src.prompts import ReportPreset, load_preset, load_workflow_role
 
@@ -239,6 +239,42 @@ def merge_section_plan(old_plan: list[SectionPlan], outline: dict[str, Any]) -> 
             p = p.model_copy(update={"search_queries": list(prev.search_queries)})
         merged.append(p)
     return merged
+
+
+def plan_is_stale(config: dict[str, Any] | None) -> bool:
+    """정본(_section_plan)이 목차와 어긋났는가 — 절 집합·제목·방향·핵심 포인트·담당 기준."""
+    stored = plan_from_config(config)
+    fresh = effective_plan(config)
+    if len(stored) != len(fresh):
+        return True
+    keys = ("section_id", "chapter_number", "section_number", "title", "direction", "key_points")
+    for a, b in zip(stored, fresh, strict=True):
+        if any(getattr(a, k) != getattr(b, k) for k in keys) or list(a.analysts) != list(
+            b.analysts
+        ):
+            return True
+    return False
+
+
+def effective_plan(config: dict[str, Any] | None) -> list[SectionPlan]:
+    """**지금 목차**에서 파생한 계획 — 정본(_section_plan)이 목차와 어긋나면 목차가 이긴다.
+
+    정본은 설계 브리프 시점의 계약이지만, 목차 저장 뒤의 재계산이 저장 커밋 전의 옛
+    계획을 읽어 되쓰는 경쟁 조건 때문에 **옛 제목·옛 담당으로 굳은 정본**이 실존했다
+    (2026-09-15 운영: 8절 목차에 4절짜리 8/12 계획 — 재작성이 옛 계약으로 쓰고, 새 절은
+    미반영 목록에 아예 안 떴다). 정본이 없는 옛 보고서(5건)도 같은 함정이다.
+
+    수집·작성이 끝난 뒤의 경로(미반영 판정·절 재작성·설계 재계산)는 전부 이것을 쓴다 —
+    사람이 마지막으로 저장한 목차가 곧 계약이다. 브리프가 붙인 검색 질의만 정본에서 잇는다.
+    """
+    stored = plan_from_config(config)
+    outline = (config or {}).get("outline") if isinstance(config, dict) else None
+    if not isinstance(outline, dict) or not outline.get("chapters"):
+        return stored
+    try:
+        return merge_section_plan(stored, outline)
+    except ValueError:
+        return stored
 
 
 def _resolve_preset(report_type: str) -> ReportPreset | None:

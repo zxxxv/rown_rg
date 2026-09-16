@@ -10,7 +10,7 @@ import {
   Settings2,
   Trash2,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ApiError } from "@/api/client";
@@ -28,6 +28,7 @@ import {
   useRunProject,
   useUpdateProjectConfig,
 } from "@/api/projects";
+import { useProjectSections } from "@/api/sections";
 import type { Project, ProjectStatus } from "@/api/types";
 import { useFinalizeProject, useReportVersions } from "@/api/versions";
 import { EmptyState } from "@/components/feedback/EmptyState";
@@ -122,6 +123,53 @@ export default function OverviewPage() {
   const projectQuery = useProject(projectId);
   const updateConfig = useUpdateProjectConfig(projectId);
   const project = projectQuery.data;
+  // 목차 저장이 본문 있는 절을 지우기 전에 묻는다. 절을 빼고 새로 넣으면 옛 절의 본문이
+  // 말없이 사라졌다(2026-09-15 실사용: 63,700자 4개 절이 경고 없이 삭제 - 버전 기록에만
+  // 남음). 어떤 절이 몇 자 지워지는지 보이고 사람이 확인한다.
+  const sectionsQuery = useProjectSections(projectId);
+  const [pendingSave, setPendingSave] = useState<{
+    values: ProjectFormValues;
+    dropped: { label: string; title: string }[];
+  } | null>(null);
+  // 확인창의 답을 저장 요청(폼의 submit)이 기다린다 - 그래야 확인 뒤 저장이 폼의 '저장됨'
+  // 처리(reset)까지 같은 호출로 이어지고, 취소하면 '저장하지 않은 변경'이 그대로 남는다.
+  const confirmRef = useRef<{ resolve: () => void; reject: (e: Error) => void } | null>(null);
+  const settleConfirm = (ok: boolean) => {
+    const pending = confirmRef.current;
+    confirmRef.current = null;
+    setPendingSave(null);
+    if (!pending) return;
+    if (ok) pending.resolve();
+    else pending.reject(new Error("저장을 취소했습니다"));
+  };
+  const droppedByOutline = (values: ProjectFormValues) => {
+    const nextIds = new Set(
+      (values.config.outline?.chapters ?? []).flatMap((ch) => ch.sections.map((s) => s.id)),
+    );
+    return (sectionsQuery.data?.tree ?? []).flatMap((ch, ci) =>
+      ch.children
+        .map((s, si) => ({
+          id: s.id,
+          status: s.status,
+          label: `${ci + 1}.${si + 1}`,
+          title: s.title,
+        }))
+        .filter((s) => s.status === "completed" && !nextIds.has(s.id))
+        .map(({ label, title }) => ({ label, title })),
+    );
+  };
+  const saveConfig = async (values: ProjectFormValues) => {
+    try {
+      await updateConfig.mutateAsync(values.config);
+      toast.success("프로젝트 옵션이 저장됐습니다.");
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "저장에 실패했습니다.";
+      toast.error("저장 실패", { description: msg });
+      // 폼이 알아야 '저장하지 않은 변경' 표시를 유지한다 - 삼키면 실패한 수정이
+      // 저장된 것처럼 보인다.
+      throw err;
+    }
+  };
 
   return (
     <AppShell
@@ -156,19 +204,47 @@ export default function OverviewPage() {
             project={project}
             isUpdating={updateConfig.isPending}
             onSaveConfig={async (values) => {
-              try {
-                await updateConfig.mutateAsync(values.config);
-                toast.success("프로젝트 옵션이 저장됐습니다.");
-              } catch (err) {
-                const msg = err instanceof ApiError ? err.message : "저장에 실패했습니다.";
-                toast.error("저장 실패", { description: msg });
-                // 폼이 알아야 '저장하지 않은 변경' 표시를 유지한다 - 삼키면 실패한 수정이
-                // 저장된 것처럼 보인다.
-                throw err;
+              const dropped = droppedByOutline(values);
+              if (dropped.length > 0) {
+                // 확인창의 답을 기다린다 - 취소면 여기서 던져 폼이 '저장 안 됨'을 유지한다.
+                await new Promise<void>((resolve, reject) => {
+                  confirmRef.current = { resolve, reject };
+                  setPendingSave({ values, dropped });
+                });
               }
+              await saveConfig(values);
             }}
           />
         )}
+        <Dialog open={pendingSave !== null} onOpenChange={(o) => (o ? null : settleConfirm(false))}>
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle>
+                본문이 있는 절 {pendingSave?.dropped.length ?? 0}개가 삭제됩니다
+              </DialogTitle>
+              <DialogDescription>
+                아래 절은 목차에서 빠졌습니다. 저장하면 그 절의 본문이 함께 지워집니다(버전 기록에는
+                남습니다). 제목만 바꾸려던 것이면 취소하고 기존 절의 제목을 고치세요.
+              </DialogDescription>
+            </DialogHeader>
+            <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto text-xs">
+              {pendingSave?.dropped.map((s) => (
+                <li key={`${s.label}-${s.title}`} className="flex gap-2">
+                  <span className="font-mono text-fg-tertiary">{s.label}</span>
+                  <span className="text-fg">{s.title}</span>
+                </li>
+              ))}
+            </ul>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => settleConfirm(false)}>
+                취소
+              </Button>
+              <Button variant="destructive" onClick={() => settleConfirm(true)}>
+                삭제하고 저장
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
     </AppShell>
   );

@@ -234,3 +234,180 @@ class TestDriftApi:
         )
         assert resp.status_code == 422
         assert resp.json()["error"]["code"] == "PROJECT_CONFIG_FROZEN"
+
+
+class TestOutlineSyncOnStalePlan:
+    """정본이 목차와 어긋난 보고서 - 새 절이 미반영에 뜨고, '목차대로 갱신'이 그것을 쓴다.
+
+    2026-09-15 운영 사고의 재현: 목차 저장 뒤 설계 재계산이 저장 전의 옛 계획을 읽어
+    되써서(경쟁 조건) 정본이 옛 상태로 굳었다. 그 상태에서 새 절은 미반영 목록에 없었고
+    기존 절만 옛 계약으로 다시 쓰였다. 판정·재작성이 지금 목차에서 계획을 파생하면 정본이
+    낡아도 사람이 본 목차대로 돈다.
+    """
+
+    async def _stale_project(
+        self, test_client: AsyncClient, token: str, session: AsyncSession, owner_id: uuid.UUID
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+        from src.core.section_plan import SECTION_PLAN_KEY
+
+        old_sid, new_sid = uuid.uuid4(), uuid.uuid4()
+        pid = await _completed_project(session, owner_id, old_sid, "원래 방향")
+        outline = _outline("원래 방향", old_sid)
+        outline["chapters"][0]["sections"].append(
+            {
+                "id": str(new_sid),
+                "title": "수익 모델",
+                "direction": "새로 넣은 절",
+                "key_points": [],
+                "agents": [],
+            }
+        )
+        patch = await test_client.patch(
+            f"/api/v1/projects/{pid}/config",
+            headers=_auth(token),
+            json={"config": {"outline": outline}},
+        )
+        assert patch.status_code == 200, patch.text
+        # 재계산이 옛 계획을 되쓴 상태를 재현 - 정본을 옛 1절짜리로 되돌린다.
+        proj = await session.get(Project, pid)
+        await session.refresh(proj)
+        stale_plan = [
+            item for item in proj.config[SECTION_PLAN_KEY] if item["section_id"] == str(old_sid)
+        ]
+        stale_plan[0]["title"] = "옛 제목"
+        proj.config = {**proj.config, SECTION_PLAN_KEY: stale_plan}
+        await session.commit()
+        return pid, old_sid, new_sid
+
+    async def test_new_section_shows_as_missing_despite_stale_plan(
+        self,
+        test_client: AsyncClient,
+        worker_token: str,
+        worker_user: User,
+        test_session: AsyncSession,
+    ):
+        pid, old_sid, new_sid = await self._stale_project(
+            test_client, worker_token, test_session, worker_user.id
+        )
+        resp = await test_client.get(f"/api/v1/projects/{pid}/drift", headers=_auth(worker_token))
+        body = resp.json()
+        by_id = {s["section_id"]: s for s in body["sections"]}
+        assert str(new_sid) in by_id and by_id[str(new_sid)]["reasons"] == ["missing"]
+        assert by_id[str(new_sid)]["label"] == "1.2 수익 모델"
+        # 기존 절은 목차 기준 계약이 그대로라(방향 동일) 미반영이 아니다 - 옛 정본의 '옛 제목'
+        # 으로 판정했다면 여기 plan_changed가 떴을 것이다.
+        assert str(old_sid) not in by_id
+
+    async def test_outline_mode_writes_missing_with_current_contract(
+        self,
+        test_client: AsyncClient,
+        worker_token: str,
+        worker_user: User,
+        test_session: AsyncSession,
+        monkeypatch,
+    ):
+        import src.workflows.runner as runner
+        from src.api.routers import projects as projects_router
+        from src.core.types import SectionDraft
+        from src.services.jobs import clear_job
+
+        pid, _old_sid, new_sid = await self._stale_project(
+            test_client, worker_token, test_session, worker_user.id
+        )
+        seen_titles: list[str] = []
+        refreshed: list[uuid.UUID] = []
+
+        async def _fake_rewriter(_proj, plan, _instruction) -> SectionDraft:
+            seen_titles.append(plan.title)
+            return SectionDraft(
+                section_id=plan.section_id, content="새 절 본문", cited_chunk_ids=[]
+            )
+
+        async def _fake_refresh(project_id: uuid.UUID) -> None:
+            refreshed.append(project_id)
+
+        monkeypatch.setattr(projects_router, "_section_rewriter", _fake_rewriter)
+        monkeypatch.setattr(runner, "refresh_design_plan", _fake_refresh)
+
+        resp = await test_client.post(
+            f"/api/v1/projects/{pid}/rewrite-batch",
+            headers=_auth(worker_token),
+            json={"mode": "outline"},
+        )
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["started"] is True and resp.json()["total"] == 1
+        job = await wait_job_done(pid, projects_router.REWRITE_JOB, tries=80)
+        assert job is not None and job.failures == {}, f"실패: {job and job.failures}"
+        clear_job(pid, projects_router.REWRITE_JOB)
+
+        # 설계를 먼저 새 목차로 맞췄고, 새 절은 **목차의 제목**으로 쓰였다(옛 정본이 아니라).
+        assert refreshed == [pid]
+        assert seen_titles == ["수익 모델"]
+        row = await test_session.get(Section, new_sid)
+        await test_session.refresh(row)
+        assert row.content == "새 절 본문" and row.status == "completed"
+        after = await test_client.get(f"/api/v1/projects/{pid}/drift", headers=_auth(worker_token))
+        assert after.json()["sections"] == []
+
+    async def test_request_while_running_is_queued_not_refused(
+        self,
+        test_client: AsyncClient,
+        worker_token: str,
+        worker_user: User,
+        test_session: AsyncSession,
+        monkeypatch,
+    ):
+        """도는 중의 요청은 대기열에 붙어 순서대로 처리된다 - 종전엔 started=false로 튕겼다."""
+        import asyncio
+
+        from src.api.routers import projects as projects_router
+        from src.core.types import SectionDraft
+        from src.services.jobs import clear_job
+
+        pid, old_sid, new_sid = await self._stale_project(
+            test_client, worker_token, test_session, worker_user.id
+        )
+        gate = asyncio.Event()
+        order: list[uuid.UUID] = []
+
+        async def _slow_rewriter(_proj, plan, _instruction) -> SectionDraft:
+            order.append(plan.section_id)
+            if plan.section_id == old_sid:
+                await gate.wait()
+            return SectionDraft(
+                section_id=plan.section_id, content="다시 쓴 본문", cited_chunk_ids=[]
+            )
+
+        monkeypatch.setattr(projects_router, "_section_rewriter", _slow_rewriter)
+
+        first = await test_client.post(
+            f"/api/v1/projects/{pid}/rewrite-batch",
+            headers=_auth(worker_token),
+            json={"section_ids": [str(old_sid)]},
+        )
+        assert first.json()["started"] is True
+        await asyncio.sleep(0.05)
+        second = await test_client.post(
+            f"/api/v1/projects/{pid}/rewrite-batch",
+            headers=_auth(worker_token),
+            json={"section_ids": [str(new_sid)]},
+        )
+        assert second.status_code == 202, second.text
+        assert second.json() == {
+            **second.json(),
+            "started": False,
+            "running": True,
+            "queued": 1,
+        }
+        status = await test_client.get(
+            f"/api/v1/projects/{pid}/rewrite-batch", headers=_auth(worker_token)
+        )
+        assert status.json()["queue"] == [str(new_sid)] and status.json()["total"] == 2
+        gate.set()
+        job = await wait_job_done(pid, projects_router.REWRITE_JOB, tries=80)
+        assert job is not None and job.failures == {}
+        clear_job(pid, projects_router.REWRITE_JOB)
+        assert order == [old_sid, new_sid]
+        row = await test_session.get(Section, new_sid)
+        await test_session.refresh(row)
+        assert row.content == "다시 쓴 본문"

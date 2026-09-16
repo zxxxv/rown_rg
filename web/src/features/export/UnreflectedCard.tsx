@@ -51,6 +51,9 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
   const chosenDrifted = chosen.filter((id) => drifted.has(id));
   const running = status.data?.running ?? false;
   const failures = Object.entries(status.data?.failures ?? {});
+  const queueLen = status.data?.queue.length ?? 0;
+  const nMissing = data?.n_missing ?? 0;
+  const nChanged = sections.length - nMissing;
 
   // 묶음이 끝나는 순간 목록을 다시 읽는다 - 재작성이 지문을 다시 찍으므로
   // 성공한 절은 여기서 사라진다(루프가 닫히는 자리).
@@ -61,6 +64,22 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
       setPicked(new Set());
     }
   }, [running, done, qc, projectId]);
+
+  // 본문 없는 절은 처음부터 골라 둔다 - 목차에 새로 넣은 절은 "쓸지 말지"가 아니라
+  // "언제 쓸지"의 문제다. 설계만 바뀐 절은 본문이 이미 그 내용을 담고 있을 수 있어
+  // 사람이 고른다(2026-09-15 실사용: 새 절 4개가 목록에 없어 한 번도 안 쓰였다).
+  const missingIds = sections
+    .filter((s) => s.reasons.includes("missing") && !s.locked)
+    .map((s) => s.section_id);
+  const missingKey = missingIds.join(",");
+  useEffect(() => {
+    if (!missingKey) return;
+    setPicked((prev) => {
+      const next = new Set(prev);
+      for (const id of missingKey.split(",")) next.add(id);
+      return next;
+    });
+  }, [missingKey]);
 
   if (sections.length === 0 && !running) return null;
 
@@ -94,21 +113,40 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
     });
   };
 
+  const onStarted = (res: { started: boolean; queued: number; total: number }, n: number) => {
+    if (res.started) {
+      toast.success(`${n}개 절을 다시 쓰고 있습니다`, {
+        description: "절당 약 5분 걸립니다(앞 절 전문을 받아 씁니다) - 끝나면 목록에서 사라집니다.",
+      });
+    } else if (res.queued > 0) {
+      toast.success(`${res.queued}개 절을 대기열에 붙였습니다`, {
+        description: "지금 도는 절이 끝나면 차례로 이어서 씁니다.",
+      });
+    } else {
+      toast.info("이미 같은 절을 쓰고 있습니다", { description: "진행 상황을 지켜보세요." });
+    }
+    void status.refetch();
+  };
+  const onStartError = (err: unknown) => {
+    const msg = err instanceof ApiError ? err.message : "재작성을 시작하지 못했습니다.";
+    toast.error("재작성 실패", { description: msg });
+  };
+
   const start = () => {
     rewrite.mutate(
       { sectionIds: chosen },
-      {
-        onSuccess: () => {
-          toast.success(`${chosen.length}개 절을 다시 쓰고 있습니다`, {
-            description: "절당 수십 초 걸립니다 - 끝나면 목록에서 사라집니다.",
-          });
-          void status.refetch();
-        },
-        onError: (err: unknown) => {
-          const msg = err instanceof ApiError ? err.message : "재작성을 시작하지 못했습니다.";
-          toast.error("재작성 실패", { description: msg });
-        },
-      },
+      { onSuccess: (res) => onStarted(res, chosen.length), onError: onStartError },
+    );
+  };
+
+  // 목차대로 갱신 - 빈 절은 새로 쓰고 설계가 바뀐 절은 다시 쓴다. 대상은 서버의 미반영
+  // 판정 그대로이고, 문서 순서로 한 작업에 묶여 앞 절 전문을 받아 가며 돈다. 설계
+  // (소재 분담)도 새 목차로 먼저 맞춘다 - 옛 분담이 남으면 새 절의 소재를 기존 절이
+  // 삼킨다(2026-09-15). "목차를 고쳤으니 그대로 다시 써" 한 동작의 자리.
+  const syncOutline = () => {
+    rewrite.mutate(
+      { sectionIds: [], mode: "outline" },
+      { onSuccess: (res) => onStarted(res, res.total), onError: onStartError },
     );
   };
 
@@ -120,17 +158,33 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
           미반영 절 {sections.length}개
         </h2>
         <div className="flex flex-wrap items-center gap-2">
+          {sections.length > 0 ? (
+            <Button size="sm" disabled={running || rewrite.isPending} onClick={syncOutline}>
+              {running || rewrite.isPending ? (
+                <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="mr-1 h-4 w-4" />
+              )}
+              목차대로 갱신
+              <span className="ml-1 font-normal opacity-80">
+                (
+                {[
+                  nMissing > 0 ? `새 절 ${nMissing}` : "",
+                  nChanged > 0 ? `바뀐 절 ${nChanged}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                )
+              </span>
+            </Button>
+          ) : null}
           <Button
             size="sm"
+            variant="outline"
             disabled={chosen.length === 0 || running || rewrite.isPending}
             onClick={start}
           >
-            {running || rewrite.isPending ? (
-              <Loader2 className="mr-1 h-4 w-4 animate-spin" />
-            ) : (
-              <Sparkles className="mr-1 h-4 w-4" />
-            )}
-            {chosen.length > 0 ? `선택 ${chosen.length}개 다시 쓰기` : "다시 쓸 절 선택"}
+            {chosen.length > 0 ? `선택 ${chosen.length}개만 다시 쓰기` : "다시 쓸 절 선택"}
           </Button>
           {/* 다시 쓰지 않고 넘기는 길. 미반영은 "다시 써야 한다"가 아니라 "계약이
               바뀌었다"는 사실이라, 본문이 이미 그 내용을 담고 있으면 $0.67을 태울
@@ -168,6 +222,8 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
           <span>
             다시 쓰는 중 {done}/{status.data?.total ?? 0}
             {status.data?.current ? ` · ${status.data.current}` : ""}
+            {queueLen > 0 ? ` · 대기 ${queueLen}개` : ""}
+            {" · 절당 약 5분"}
           </span>
           {status.data?.cancelled ? (
             <span className="text-fg-tertiary">멈추는 중 - 지금 절만 마칩니다</span>
@@ -186,8 +242,10 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
         </p>
       ) : (
         <p className="text-xs text-fg-secondary">
-          설계를 고친 뒤 본문이 아직 그 내용을 담지 않았습니다. 본문이 틀린 것은 아니며, 다시 쓸지는
-          고르시면 됩니다. 절당 수십 초가 걸립니다.
+          목차를 고친 뒤 본문이 아직 그 내용을 담지 않았습니다. '목차대로 갱신'은 본문 없는 절을
+          새로 쓰고 설계가 바뀐 절을 다시 씁니다 - 문서 순서대로 앞 절 내용을 받아 가며 씁니다.
+          설계만 바뀐 절은 본문이 이미 그 내용을 담고 있을 수 있으니, 골라서 일부만 다시 쓰거나
+          '이대로 두기'로 넘겨도 됩니다. 절당 약 5분이 걸립니다.
         </p>
       )}
 
@@ -199,9 +257,7 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
             id="drift-select-all"
             checked={[...pickable].every((id) => picked.has(id))}
             onCheckedChange={() =>
-              setPicked(
-                [...pickable].every((id) => picked.has(id)) ? new Set() : new Set(pickable),
-              )
+              setPicked([...pickable].every((id) => picked.has(id)) ? new Set() : new Set(pickable))
             }
             aria-label="전체 선택"
           />

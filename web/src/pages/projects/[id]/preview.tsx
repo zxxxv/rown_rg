@@ -1146,7 +1146,27 @@ function SectionView({
   const sectionQc = useQueryClient();
   const rewriteBatch = useRewriteBatch(projectId);
   const [rewriteWatching, setRewriteWatching] = useState(false);
-  const rewriteStatus = useRewriteBatchStatus(projectId, rewriteWatching);
+  // 빈 절은 다른 화면(개요의 '목차대로 갱신')이 띄운 작업이 이 절을 쓰고 있을 수 있다 -
+  // 그걸 모르면 빈 화면과 '작성' 버튼만 보여 안 쓰는 것으로 읽힌다(2026-09-15 실사용).
+  const sectionEmpty = Boolean(data) && !(data?.content ?? "").trim();
+  const rewriteStatus = useRewriteBatchStatus(projectId, rewriteWatching || sectionEmpty);
+  const batchCurrent =
+    rewriteStatus.data?.running === true && rewriteStatus.data.current_id === sectionId;
+  const batchQueuePos = rewriteStatus.data?.running
+    ? (rewriteStatus.data.queue.indexOf(sectionId) ?? -1)
+    : -1;
+  const wasBatchCurrent = useRef(false);
+  useEffect(() => {
+    if (batchCurrent) {
+      wasBatchCurrent.current = true;
+      return;
+    }
+    if (!wasBatchCurrent.current) return;
+    // 이 절 차례가 끝났다(작업은 다른 절로 넘어갔을 수 있다) - 본문을 다시 받는다.
+    wasBatchCurrent.current = false;
+    void invalidateSection(sectionQc, projectId, sectionId);
+    toast.success("AI가 이 절을 썼습니다.");
+  }, [batchCurrent, sectionQc, projectId, sectionId]);
   // 폴링 첫 응답이 옛 작업의 잔상(running=false)일 수 있어, 도는 것을 한 번 본 뒤의
   // 멈춤만 완료로 읽는다.
   const sawRewriteRunning = useRef(false);
@@ -1538,22 +1558,25 @@ function SectionView({
   const onRewriteSection = async () => {
     try {
       propagatingRef.current = false;
-      const res = (await rewriteBatch.mutateAsync({
+      const res = await rewriteBatch.mutateAsync({
         sectionIds: [sectionId],
         instruction: instruction.trim(),
         saveInstruction: saveInstruction && instruction.trim().length > 0,
-      })) as { started?: boolean };
-      if (!res.started) {
-        toast.info("다른 재작성이 아직 진행 중입니다", {
-          description: "끝난 뒤 다시 시도하세요.",
-        });
-        return;
-      }
+      });
       sawRewriteRunning.current = false;
       setRewriteWatching(true);
-      toast.info("AI가 이 절을 다시 쓰고 있습니다", {
-        description: "보통 2~5분 걸립니다. 화면을 떠나도 계속되고, 끝나면 본문이 갱신됩니다.",
-      });
+      if (res.started) {
+        toast.info("AI가 이 절을 다시 쓰고 있습니다", {
+          description: "보통 4~8분 걸립니다. 화면을 떠나도 계속되고, 끝나면 본문이 갱신됩니다.",
+        });
+      } else if (res.queued > 0) {
+        // 거절이 아니라 대기열 - 종전엔 "다른 재작성이 진행 중"으로 튕겨 안 쓰는 것으로 보였다.
+        toast.info("대기열에 붙였습니다", {
+          description: "지금 도는 절이 끝나면 이 절을 이어서 씁니다. 화면을 떠나도 계속됩니다.",
+        });
+      } else {
+        toast.info("이미 이 절을 쓰고 있습니다", { description: "진행 상황을 지켜보세요." });
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : "재작성에 실패했습니다.";
       toast.error("재작성 실패", { description: msg });
@@ -1567,10 +1590,10 @@ function SectionView({
     if (ids.length === 0) return;
     try {
       propagatingRef.current = true;
-      const res = (await rewriteBatch.mutateAsync({ sectionIds: ids })) as { started?: boolean };
-      if (!res.started) {
+      const res = await rewriteBatch.mutateAsync({ sectionIds: ids });
+      if (!res.started && res.queued === 0) {
         propagatingRef.current = false;
-        toast.info("다른 재작성이 아직 진행 중입니다", { description: "끝난 뒤 다시 시도하세요." });
+        toast.info("이미 같은 절을 쓰고 있습니다", { description: "진행 상황을 지켜보세요." });
         return;
       }
       sawRewriteRunning.current = false;
@@ -1785,7 +1808,17 @@ function SectionView({
                 {rewriteWatching ? " 보통 2~5분 걸리고, 화면을 떠나도 계속됩니다." : null}
               </div>
             )}
-            {blocks.length === 0 && !rewriteWatching ? (
+            {blocks.length === 0 && (batchCurrent || batchQueuePos >= 0) ? (
+              // 다른 화면이 띄운 작업이 이 절을 쓰는 중이거나 대기열에 있다 - 빈 화면 대신
+              // 그 사실을 보인다. 끝나면 위 effect가 본문을 다시 받는다.
+              <div className="mb-3 flex items-center gap-2 rounded border border-border-info bg-bg-info px-3 py-2 text-xs text-fg-info">
+                <Sparkles className="h-4 w-4 animate-pulse" />
+                {batchCurrent
+                  ? `AI가 이 절을 쓰고 있습니다 (${(rewriteStatus.data?.done ?? 0) + 1}/${rewriteStatus.data?.total ?? 0}) - 절당 약 5분, 화면을 떠나도 계속됩니다.`
+                  : `이 절은 대기 중입니다 - 앞에 ${batchQueuePos}개 절이 끝나면 씁니다 (${rewriteStatus.data?.done ?? 0}/${rewriteStatus.data?.total ?? 0}).`}
+              </div>
+            ) : null}
+            {blocks.length === 0 && !rewriteWatching && !batchCurrent && batchQueuePos < 0 ? (
               // 작성 실패로 빈 절 - 본문이 없으니 블록 편집 대신 재작성 진입점을 바로 준다
               // (2026-08-14 지적: 빈 절에서 재작성 버튼이 없어 복구 경로가 막혔다).
               <EmptyState

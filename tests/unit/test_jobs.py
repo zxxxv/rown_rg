@@ -147,5 +147,8 @@ class TestStartJob:
             "current": "",
             "failures": {"2.3 인구": "재작성 결과가 완결되지 않음"},
             "cancelled": False,
+            # 대기열(2026-09-15) - 도는 중에 붙은 대상과 지금 처리 중인 대상 id.
+            "queue": [],
+            "current_id": "",
         }
         clear_job(pid, "demo")
