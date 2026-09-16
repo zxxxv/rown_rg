@@ -28,7 +28,10 @@ from src.core.types import SectionPlan
 #   plan_changed    목차 수정 미반영 (방향·핵심 포인트·에이전트·분량 등이 바뀜)
 #   source_excluded 자료 제외 미반영 (본문이 인용한 자료가 채택에서 빠짐)
 #   missing         본문 없음 (목차에 새로 넣었거나 작성이 실패한 절)
-DriftReason = Literal["plan_changed", "source_excluded", "missing"]
+#   sources_added   새 자료 미반영 (본문을 쓴 뒤 채택 자료에 청크가 새로 생김 — 추가 검색·
+#                   업로드·다시 색인. 2026-09-16 실측: 알츠하이머 프로젝트에 자료 10건·
+#                   청크 660개를 넣었는데 미반영 사유가 없어 어느 화면도 다시 쓰라고 안 했다)
+DriftReason = Literal["plan_changed", "source_excluded", "missing", "sources_added"]
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,9 @@ class SectionSnapshot:
     plan_hash: str
     # 본문이 인용한 자료 중 지금 채택에서 빠진 것(호출부가 청크→자료 조인으로 채운다).
     excluded_source_ids: tuple[UUID, ...] = field(default=())
+    # 본문을 쓴(또는 마지막으로 '이대로 두기'한) 뒤 채택 자료에 청크가 새로 생겼는가 —
+    # 호출부가 청크 생성 시각과 행의 갱신 시각을 대조해 채운다.
+    sources_added: bool = False
 
 
 def detect_drift(
@@ -112,6 +118,8 @@ def detect_drift(
             if snap.excluded_source_ids:
                 reasons.append("source_excluded")
                 excluded = snap.excluded_source_ids
+            if snap.sources_added:
+                reasons.append("sources_added")
         if reasons:
             out.append(
                 SectionDrift(

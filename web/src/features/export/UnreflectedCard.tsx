@@ -64,7 +64,11 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
   const failures = Object.entries(status.data?.failures ?? {});
   const queueLen = status.data?.queue.length ?? 0;
   const nMissing = data?.n_missing ?? 0;
-  const nChanged = sections.length - nMissing;
+  const nSourcesAdded = data?.n_sources_added ?? 0;
+  // '바뀐 절'은 목차·자료 제외로 바뀐 절 - 새 자료만 이유인 절은 따로 센다.
+  const nChanged = sections.filter(
+    (s) => !s.reasons.includes("missing") && s.reasons.some((r) => r !== "sources_added"),
+  ).length;
   // 근거가 없거나 모자란 절 - 목차 저장 직후 설계 재계산이 낡은 절만 다시 재어 채운다.
   // 그대로 쓰면 본문에 "확보된 자료에 없음"이 남으니, 쓰기 전에 자료를 더 찾는 길을 둔다.
   const gapSections = sections.filter((s) => s.evidence?.gap);
@@ -217,6 +221,7 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
                 {[
                   nMissing > 0 ? `새 절 ${nMissing}` : "",
                   nChanged > 0 ? `바뀐 절 ${nChanged}` : "",
+                  nSourcesAdded > 0 ? `새 자료 ${nSourcesAdded}` : "",
                 ]
                   .filter(Boolean)
                   .join(" · ")}

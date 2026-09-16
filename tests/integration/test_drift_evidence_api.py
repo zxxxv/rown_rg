@@ -86,6 +86,43 @@ class TestDriftEvidence:
         assert ev["gap"] is True and ev["missing_types"]  # 종류 부족은 사람이 읽는 라벨로
         assert body["n_evidence_gap"] == 1
 
+    async def test_new_chunks_after_write_mark_sources_added(
+        self,
+        test_client: AsyncClient,
+        worker_token: str,
+        worker_user: User,
+        test_session: AsyncSession,
+    ) -> None:
+        """본문을 쓴 뒤 채택 자료에 청크가 생기면 '새 자료 미반영' — '이대로 두기'로 닫힌다."""
+        from src.db.models.chunk import Chunk
+        from src.db.models.project_source import ProjectSource
+
+        sid = uuid.uuid4()
+        pid = await _completed_project(test_session, worker_user.id, sid, "원래 방향")
+        src = ProjectSource(
+            project_id=pid, source_type="web_search", title="새 자료", url="https://x.test/a"
+        )
+        test_session.add(src)
+        await test_session.flush()
+        test_session.add(
+            Chunk(project_id=pid, source_id=src.id, track="content", content="새로 색인된 본문")
+        )
+        await test_session.commit()
+
+        resp = await test_client.get(f"/api/v1/projects/{pid}/drift", headers=_auth(worker_token))
+        body = resp.json()
+        assert body["n_sources_added"] == 1
+        assert body["sections"][0]["reasons"] == ["sources_added"]
+
+        done = await test_client.post(
+            f"/api/v1/projects/{pid}/drift/dismiss",
+            headers=_auth(worker_token),
+            json={"section_ids": [str(sid)]},
+        )
+        assert done.status_code == 200, done.text
+        after = await test_client.get(f"/api/v1/projects/{pid}/drift", headers=_auth(worker_token))
+        assert after.json()["n_sources_added"] == 0 and after.json()["sections"] == []
+
     async def test_stale_judgement_is_not_exposed(
         self,
         test_client: AsyncClient,

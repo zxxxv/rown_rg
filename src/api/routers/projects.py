@@ -1030,6 +1030,8 @@ class DriftRead(BaseModel):
     n_plan_changed: int
     n_source_excluded: int
     n_missing: int
+    # 본문을 쓴 뒤 채택 자료에 청크가 새로 생긴 절 수(새 자료 미반영).
+    n_sources_added: int = 0
     # 근거가 없거나 모자란(또는 요구 종류가 빠진) 미반영 절 수 — 카드의 '자료 더 찾기' 근거.
     n_evidence_gap: int = 0
 
@@ -1072,9 +1074,31 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                 # 번호도 함께 — 절 안정 id 이전 보고서의 위치 폴백에 쓴다.
                 Section.chapter_number,
                 Section.section_number,
+                # 마지막 저장 시각 — 그 뒤 생긴 청크가 있으면 '새 자료 미반영'.
+                Section.updated_at,
             ).where(Section.project_id == project.id)
         )
     ).all()
+    # 채택 자료의 가장 최근 청크 생성 시각 — 추가 검색·업로드·다시 색인이 전부 여기 잡힌다.
+    # 본문을 쓴 뒤에 생긴 청크는 그 절이 본 적 없는 근거다(2026-09-16: 자료 10건·청크
+    # 660개를 넣었는데 미반영 사유가 없어 어느 화면도 다시 쓰라고 안 했다).
+    from sqlalchemy import func as _func
+
+    latest_chunk_at = (
+        await session.execute(
+            select(_func.max(Chunk.created_at))
+            .join(ProjectSource, ProjectSource.id == Chunk.source_id)
+            .where(Chunk.project_id == project.id, ProjectSource.is_included.is_(True))
+        )
+    ).scalar_one_or_none()
+
+    def _seen_chunks_at(meta: dict | None) -> datetime | None:
+        raw = (meta or {}).get("drift_seen_chunks_at")
+        try:
+            return datetime.fromisoformat(raw) if raw else None
+        except (TypeError, ValueError):
+            return None
+
     # sections.source_ids는 이름과 달리 **청크 id**다 — 자료 채택 여부를 보려면
     # 청크→자료로 한 번 접어야 한다. 제외된 자료만 실어 오면 되므로 조인 한 번.
     dropped = {
@@ -1095,9 +1119,13 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
         # "이 제외는 괜찮다"고 사람이 넘긴 자료는 다시 묻지 않는다(무시). 뒤에 **다른**
         # 자료가 빠지면 그건 새 사실이라 다시 뜬다 - 무시가 영구 침묵이 되지 않게.
         seen = {str(x) for x in (row.meta or {}).get("drift_dismissed_sources", [])}
+        # 새 자료 판정의 기준 시각 = 마지막 저장과 마지막 '이대로 두기' 중 늦은 쪽.
+        marks = [t for t in (row.updated_at, _seen_chunks_at(row.meta)) if t is not None]
+        baseline = max(marks) if marks else None
+        has_content = bool((row.content or "").strip())
         return SectionSnapshot(
             section_id=section_id,
-            has_content=bool((row.content or "").strip()),
+            has_content=has_content,
             plan_hash=plan_hash,
             excluded_source_ids=tuple(
                 dict.fromkeys(
@@ -1105,6 +1133,12 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                     for cid in (row.source_ids or [])
                     if cid in dropped and str(dropped[cid][0]) not in seen
                 )
+            ),
+            sources_added=bool(
+                has_content
+                and latest_chunk_at is not None
+                and baseline is not None
+                and latest_chunk_at > baseline
             ),
         )
 
@@ -1159,6 +1193,7 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
         n_plan_changed=sum(1 for d in items if "plan_changed" in d.reasons),
         n_source_excluded=sum(1 for d in items if "source_excluded" in d.reasons),
         n_missing=sum(1 for d in items if "missing" in d.reasons),
+        n_sources_added=sum(1 for d in items if "sources_added" in d.reasons),
     )
 
 
@@ -1362,7 +1397,12 @@ async def dismiss_drift(
         # 지금 빠져 있는 자료만 기억한다 - 나중에 다른 자료가 빠지면 그건 새 사실이다.
         seen = {str(x) for x in (row.meta or {}).get("drift_dismissed_sources", [])}
         seen |= {str(excluded[cid]) for cid in (row.source_ids or []) if cid in excluded}
-        row.meta = {**(row.meta or {}), "drift_dismissed_sources": sorted(seen)}
+        row.meta = {
+            **(row.meta or {}),
+            "drift_dismissed_sources": sorted(seen),
+            # 지금까지 생긴 새 자료는 봤다 - 이 뒤에 또 생기면 그건 새 사실이라 다시 뜬다.
+            "drift_seen_chunks_at": clock_now().isoformat(),
+        }
         dismissed.append(label)
     await session.commit()
     logger.info(

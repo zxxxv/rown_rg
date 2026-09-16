@@ -14,6 +14,8 @@ export const DRIFT_REASON_LABEL: Record<string, string> = {
   plan_changed: "목차 수정 미반영",
   source_excluded: "자료 제외 미반영",
   missing: "본문 없음",
+  /** 본문을 쓴 뒤 자료가 추가·색인됐다 - 그 절은 새 근거를 본 적이 없다 */
+  sources_added: "새 자료 미반영",
 };
 
 export const DriftSectionSchema = z.object({
@@ -65,6 +67,8 @@ export const DriftSchema = z.object({
   n_plan_changed: z.number().int().default(0),
   n_source_excluded: z.number().int().default(0),
   n_missing: z.number().int().default(0),
+  /** 본문을 쓴 뒤 채택 자료에 청크가 새로 생긴 절 수 */
+  n_sources_added: z.number().int().default(0),
   /** 근거가 없거나 모자란 미반영 절 수 - '자료 더 찾기'의 근거 */
   n_evidence_gap: z.number().int().default(0),
 });
