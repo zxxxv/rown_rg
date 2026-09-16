@@ -205,11 +205,20 @@ export function useAttachLibrarySource(projectId: string) {
 // 통해 나가서, 게이트가 없으면 버튼이 사라지고 누르면 검토 상태가 함께 소비됐다
 // (2026-08-26 행동·게이트 분리).
 
+export interface CollectMoreInput {
+  /** 겨냥할 절 id - 미반영 카드의 '자료 더 찾기'가 근거 부족 절을 넘긴다. 비우면 자동. */
+  sectionIds?: string[];
+}
+
 export function useCollectMore(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: [...sourceKeys.list(projectId), "collect-more"],
-    mutationFn: () => apiClient.post<unknown>(`projects/${projectId}/collect-more`, { json: {} }),
+    mutationFn: (input?: CollectMoreInput) =>
+      apiClient.post<{ started: boolean; running: boolean; n_focus?: number }>(
+        `projects/${projectId}/collect-more`,
+        { json: { section_ids: input?.sectionIds ?? [] } },
+      ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: sourceKeys.list(projectId) });
     },

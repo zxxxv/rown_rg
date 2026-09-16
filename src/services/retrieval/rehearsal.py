@@ -257,6 +257,9 @@ async def load_rehearsal_bands(project_id: UUID, index_version: int) -> dict[UUI
             "needed": r.needed,
             "hyde_used": r.hyde_used,
             "warnings": dict(r.warnings or {}),
+            # 저장 시점의 계획 지문 — 목차를 고친 뒤 낡은 판정을 가려내는 열쇠
+            # (미반영 카드의 근거 배지·낡은 절만 다시 재는 리허설, 2026-09-16).
+            "plan_hash": r.plan_hash or "",
         }
         for r in rows
     }

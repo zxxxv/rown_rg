@@ -992,11 +992,20 @@ def _source_ref_from_row(row: ProjectSource) -> SourceRef:
     )
 
 
-def _spawn_collect_more(project_id: uuid.UUID, *, reopen_gate: bool = True) -> bool:
-    """보충 수집 라운드를 중복 가드 + 전역 슬롯 하에 spawn."""
+def _spawn_collect_more(
+    project_id: uuid.UUID,
+    *,
+    reopen_gate: bool = True,
+    focus_titles: list[str] | None = None,
+) -> bool:
+    """보충 수집 라운드를 중복 가드 + 전역 슬롯 하에 spawn.
+
+    focus_titles: 이 절들만 겨냥한다(미반영 카드의 '자료 더 찾기' — 근거 부족 절).
+    없으면 자료가 한 건도 안 붙은 절을 자동으로 겨냥한다(종전 동작).
+    """
     return _spawn_limited(
         project_id,
-        lambda: _collect_more(project_id, reopen_gate=reopen_gate),
+        lambda: _collect_more(project_id, reopen_gate=reopen_gate, focus_titles=focus_titles),
         clear_cancel_on_exit=False,
     )
 
@@ -1122,8 +1131,29 @@ async def refresh_design_plan(project_id: uuid.UUID) -> None:
             await _commit_design_plan(session, project_id, review.payload)
             await session.commit()
         logger.info("design_plan.refreshed", project_id=str(project_id))
+        # 목차가 바뀐 절의 근거 충분성을 바로 재어 둔다 — 미반영 카드가 "근거 부족"을
+        # 같이 보여줘야 사람이 쓰기 전에 자료를 더 찾을 수 있다(2026-09-16 지시).
+        await _rehearse_after_refresh(project_id)
     except Exception:
         logger.exception("design_plan.refresh_failed", project_id=str(project_id))
+
+
+async def _rehearse_after_refresh(project_id: uuid.UUID) -> None:
+    """설계 재계산 뒤 낡은 절만 검색 리허설 — 실패해도 재계산 결과는 그대로 남는다."""
+    from src.services.generation.planner import effective_plan
+    from src.workflows.stages import rehearse_stale_sections
+
+    try:
+        async with open_session() as session:
+            project = await session.get(Project, project_id)
+            if project is None:
+                return
+            state = _state_from_project(project).with_section_plan(effective_plan(project.config))
+        rehearsed = await rehearse_stale_sections(state)
+        if rehearsed:
+            logger.info("design_plan.rehearsed", project_id=str(project_id), sections=rehearsed)
+    except Exception:
+        logger.warning("design_plan.rehearse_failed", project_id=str(project_id), exc_info=True)
 
 
 _REFRESH_TASKS: dict[uuid.UUID, asyncio.Task] = {}
@@ -1169,7 +1199,12 @@ async def spawn_design_refresh_async(project_id: uuid.UUID) -> None:
     spawn_design_refresh(project_id)
 
 
-async def _collect_more(project_id: uuid.UUID, *, reopen_gate: bool = True) -> None:
+async def _collect_more(
+    project_id: uuid.UUID,
+    *,
+    reopen_gate: bool = True,
+    focus_titles: list[str] | None = None,
+) -> None:
     """자료 보충 — 기존 풀 유지 + research_more_batch건 추가(URL 중복 제거).
 
     write로 전진하지 않는다. 사람이 누를 때마다 한 라운드씩이라 무한성 캡은 사람
@@ -1215,6 +1250,10 @@ async def _collect_more(project_id: uuid.UUID, *, reopen_gate: bool = True) -> N
         # 다시 긁어와 dedup으로 버려지고, 빈 절은 끝까지 빈 채 남던 문제(2026-08-09).
         covered = {sec for r in existing_refs if r.has_content for sec in r.matched_sections}
         uncovered = {s.title for s in state.section_plan if s.title not in covered}
+        if focus_titles:
+            # 사람이 겨냥한 절(근거 부족 절)이 있으면 그것이 우선이다 — 자동 판정은
+            # '자료 0건 절'만 보는데, 목차를 고친 뒤의 부족은 대개 0건이 아니라 모자람이다.
+            uncovered = {t for t in focus_titles if t}
         if uncovered:
             logger.info(
                 "source_pool.collect_more_focus",

@@ -1548,8 +1548,48 @@ def _summary_probe(state: ProjectState):
     return probe
 
 
-async def _rehearse(state: ProjectState) -> ProjectState:
+async def rehearse_stale_sections(state: ProjectState) -> list[str]:
+    """목차가 바뀐 절만 다시 리허설한다 — 설계 재계산 뒤(목차 저장 직후) 부른다.
+
+    리허설은 첫 실행의 색인 직후에만 돌아, 완주 뒤 목차를 고치면 새 절·바뀐 절의 근거
+    충분성을 아무도 재지 않았다(2026-09-16 실측: 알츠하이머 프로젝트 section_rehearsals
+    0행 — 리허설 도입 전 프로젝트라 첫 실행에도 없었다). 미반영 카드가 "근거 부족"을
+    같이 보여줘야 사람이 쓰기 전에 자료를 더 찾을 수 있다.
+
+    낡음 판정 = 현재 index_version에 이 절의 행이 없거나 plan_hash가 지금 계획과 다름.
+    청크가 하나도 없는 프로젝트(첫 실행 전)는 건너뛴다 — 전부 공백으로 떠 소음이다.
+    진행 이벤트는 내지 않는다(실행 중인 런이 아니다). 돌린 절 라벨을 돌려준다.
+    """
+    from src.services.retrieval.rehearsal import (
+        current_index_version,
+        load_rehearsal_bands,
+        plan_fingerprint,
+    )
+
+    if not state.section_plan or not await _chunked_source_ids(state.project_id):
+        return []
+    version = await current_index_version(state.project_id)
+    rows = await load_rehearsal_bands(state.project_id, version)
+    stale = [
+        s
+        for s in state.section_plan
+        if (row := rows.get(s.section_id)) is None or row.get("plan_hash") != plan_fingerprint(s)
+    ]
+    if not stale:
+        return []
+    await _rehearse(state.with_section_plan(stale), quiet=True)
+    return [f"{s.chapter_number}.{s.section_number}" for s in stale]
+
+
+def _no_emit(*_args: object, **_kwargs: object) -> None:
+    return None
+
+
+async def _rehearse(state: ProjectState, *, quiet: bool = False) -> ProjectState:
     """검색 리허설 + 계획 점검 — 색인 직후 자동 단계(게이트 아님).
+
+    quiet=True면 진행 이벤트를 내지 않는다(목차 저장 뒤 낡은 절만 다시 재는 경로 —
+    실행 중인 런이 아니라 스테퍼에 단계가 떠서는 안 된다).
 
     절마다 **작성과 같은 검색**을 한 번 돌려 근거 충분성을 3밴드로 판정한다
     (경계는 절 목표 분량에서 유도 — services/retrieval/rehearsal 참조):
@@ -1591,6 +1631,7 @@ async def _rehearse(state: ProjectState) -> ProjectState:
     pid = state.project_id
     if not state.section_plan:
         return state
+    _emit = _no_emit if quiet else emit_step
     version = await current_index_version(pid)
     catalog = await _analyst_catalog(state.user_id, state.options)
     retrieve = _retriever_factory(state)
@@ -1605,7 +1646,7 @@ async def _rehearse(state: ProjectState) -> ProjectState:
     n_hyde = 0
     for i, section in enumerate(state.section_plan, start=1):
         label = f"{section.chapter_number}.{section.section_number} {section.title}"
-        emit_step(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "started")
+        _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "started")
         chunks = await retrieve(section)
         citable = [c for c in chunks if not c.is_summary]
         # 분량 목표가 없어 기본 창(200~4,000자)으로 떨어진 절은 '목표 없음'으로 본다 —
@@ -1671,7 +1712,7 @@ async def _rehearse(state: ProjectState) -> ProjectState:
         packs[f"{section.chapter_number}.{section.section_number}"] = {
             str(c.chunk_id) for c in citable if not c.is_summary
         }
-        emit_step(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "completed")
+        _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "completed")
         sections_report.append(
             {
                 "section_id": str(section.section_id),

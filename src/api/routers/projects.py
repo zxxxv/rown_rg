@@ -1000,6 +1000,11 @@ class DriftSectionRead(BaseModel):
     excluded_sources: list[dict[str, str]] = []
     # 잠긴 절은 미반영이어도 다시 쓸 수 없다 - 화면이 고르지 못하게 막고 이유를 보인다.
     locked: bool = False
+    # 근거 충분성(검색 리허설) — {band, found, needed, floor, missing_types, gap}. 지금
+    # 계획 기준의 판정이 있을 때만 싣는다(없거나 낡았으면 None). 목차를 고친 직후
+    # 설계 재계산이 낡은 절만 다시 재어 채운다 — 사람이 쓰기 전에 "자료가 모자란
+    # 절"을 알아야 '자료 더 찾기'로 갈 수 있다(2026-09-16).
+    evidence: dict[str, Any] | None = None
 
 
 class DriftRelatedRead(BaseModel):
@@ -1025,6 +1030,8 @@ class DriftRead(BaseModel):
     n_plan_changed: int
     n_source_excluded: int
     n_missing: int
+    # 근거가 없거나 모자란(또는 요구 종류가 빠진) 미반영 절 수 — 카드의 '자료 더 찾기' 근거.
+    n_evidence_gap: int = 0
 
 
 @router.get("/{project_id}/drift", response_model=DriftRead)
@@ -1123,6 +1130,7 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
     from src.services.sections.drift import related_sections
 
     related = related_sections(plans, items)
+    evidence = await _drift_evidence(project, plans, [d.section_id for d in items])
     return DriftRead(
         sections=[
             DriftSectionRead(
@@ -1134,9 +1142,11 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                     for sid in d.excluded_source_ids
                 ],
                 locked=locked_by_id.get(d.section_id, False),
+                evidence=evidence.get(d.section_id),
             )
             for d in items
         ],
+        n_evidence_gap=sum(1 for d in items if (evidence.get(d.section_id) or {}).get("gap")),
         related=[
             DriftRelatedRead(
                 section_id=str(r.section_id),
@@ -1150,6 +1160,52 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
         n_source_excluded=sum(1 for d in items if "source_excluded" in d.reasons),
         n_missing=sum(1 for d in items if "missing" in d.reasons),
     )
+
+
+async def _drift_evidence(
+    project: Project, plans: list[SectionPlan], section_ids: list[UUID]
+) -> dict[UUID, dict[str, Any]]:
+    """미반영 절의 근거 충분성 — 지금 계획 지문과 맞는 리허설 행만 믿는다.
+
+    낡은 행(목차 고치기 전 판정)을 실으면 "근거 충분"이 거짓 안심이 된다. 지문이 다르면
+    판정 없음(None)으로 두고, 설계 재계산이 곧 채운다(runner._rehearse_after_refresh).
+    """
+    from src.services.retrieval.rehearsal import (
+        BAND_EMPTY,
+        BAND_HYDE,
+        current_index_version,
+        empty_floor,
+        load_rehearsal_bands,
+        plan_fingerprint,
+    )
+    from src.services.retrieval.requirements import describe
+
+    if not section_ids:
+        return {}
+    try:
+        rows = await load_rehearsal_bands(project.id, await current_index_version(project.id))
+    except Exception:
+        logger.warning("drift.evidence_failed", project_id=str(project.id), exc_info=True)
+        return {}
+    plan_by_id = {p.section_id: p for p in plans}
+    out: dict[UUID, dict[str, Any]] = {}
+    for sid in section_ids:
+        row, plan = rows.get(sid), plan_by_id.get(sid)
+        if row is None or plan is None or row.get("plan_hash") != plan_fingerprint(plan):
+            continue
+        warnings = row.get("warnings") or {}
+        missing = [str(t) for t in (warnings.get("missing_types") or [])]
+        band = str(row.get("band") or "")
+        needed = int(row.get("needed") or 0)
+        out[sid] = {
+            "band": band,
+            "found": int(row.get("floor_passed") or 0),
+            "needed": needed,
+            "floor": empty_floor(needed) if needed else 0,
+            "missing_types": [describe([t]) for t in missing],
+            "gap": band in (BAND_EMPTY, BAND_HYDE) or bool(missing),
+        }
+    return out
 
 
 class CostBasisRead(BaseModel):
@@ -1462,6 +1518,15 @@ async def persist_instruction(
     return True
 
 
+class CollectMoreRequest(BaseModel):
+    """추가 검색의 겨냥 — 비우면 종전대로(자료 0건 절 자동), 주면 그 절 제목만 겨냥한다.
+
+    미반영 카드의 '자료 더 찾기'가 근거 부족 절을 넘긴다(2026-09-16).
+    """
+
+    section_ids: list[UUID] = Field(default_factory=list, max_length=60)
+
+
 class RewriteBatchRequest(BaseModel):
     """미반영 절을 골라 다시 쓰기 — 대상은 사람이 고른다(자동 재작성은 안 한다).
 
@@ -1584,6 +1649,7 @@ async def collect_more(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_async_session)],
     current_user: Annotated[User, Depends(require_writer)],
+    data: CollectMoreRequest | None = None,
 ) -> dict[str, Any]:
     """자료를 더 모은다 — 게이트와 무관하게 **언제든**.
 
@@ -1596,6 +1662,7 @@ async def collect_more(
     보충만 한다 — 완주한 보고서가 난데없이 '검토 대기'로 바뀌지 않게.
     """
     from src.clients.llm.quota_gate import check_user_quota
+    from src.services.generation.planner import effective_plan
     from src.services.jobs import start_job
     from src.workflows.runner import _spawn_collect_more
 
@@ -1603,15 +1670,28 @@ async def collect_more(
     await check_user_quota(project.owner_id)
     pending = await get_pending_gate(session, project.id)
     reopen_gate = bool(pending and pending["gate"] == ReviewGate.SOURCE_POOL.value)
+    # 겨냥 절 — 지금 목차에서 제목을 찾는다(수집은 절 제목으로 절을 가리킨다).
+    wanted = {sid for sid in (data.section_ids if data else [])}
+    focus_titles = [p.title for p in effective_plan(project.config) if p.section_id in wanted]
 
     async def _body(_job) -> None:
-        _spawn_collect_more(project.id, reopen_gate=reopen_gate)
+        _spawn_collect_more(project.id, reopen_gate=reopen_gate, focus_titles=focus_titles or None)
 
     started = start_job(project.id, COLLECT_MORE_JOB, _body)
     if started is None:
         return {"started": False, "running": True}
-    logger.info("collect_more.started", project_id=str(project.id), reopen_gate=reopen_gate)
-    return {"started": True, "running": True, "reopen_gate": reopen_gate}
+    logger.info(
+        "collect_more.started",
+        project_id=str(project.id),
+        reopen_gate=reopen_gate,
+        n_focus=len(focus_titles),
+    )
+    return {
+        "started": True,
+        "running": True,
+        "reopen_gate": reopen_gate,
+        "n_focus": len(focus_titles),
+    }
 
 
 REINDEX_JOB = "reindex"
