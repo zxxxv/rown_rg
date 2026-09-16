@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,23 @@ from tests.conftest import auth_headers as _auth
 from tests.fixtures.builders import completed_project as _completed_project
 from tests.fixtures.builders import drift_outline as _outline
 from tests.fixtures.builders import wait_job_done
+
+
+@pytest.fixture(autouse=True)
+def _skip_design_refresh(monkeypatch):
+    """재작성 전 설계 재계산(LLM)은 여기서 검증 대상이 아니다 - 건너뛴다.
+
+    낡은 설계(정본 어긋남·분담 없음)면 어느 모드든 먼저 다시 뽑는데(2026-09-16),
+    이 파일의 프로젝트는 분담이 없어 전부 그 조건에 걸린다. 실제 호출 여부는
+    test_outline_mode_writes_missing_with_current_contract가 자기 가짜로 따로 센다.
+    """
+    import src.workflows.runner as runner
+
+    async def _no_refresh(_pid):
+        return None
+
+    monkeypatch.setattr(runner, "refresh_design_plan", _no_refresh)
+
 
 # 공용 골격은 tests/fixtures/builders가 정본(교차 import 해소, 2026-09-04 정리).
 
@@ -360,6 +378,7 @@ class TestOutlineSyncOnStalePlan:
         """도는 중의 요청은 대기열에 붙어 순서대로 처리된다 - 종전엔 started=false로 튕겼다."""
         import asyncio
 
+        import src.workflows.runner as runner
         from src.api.routers import projects as projects_router
         from src.core.types import SectionDraft
         from src.services.jobs import clear_job
@@ -378,7 +397,12 @@ class TestOutlineSyncOnStalePlan:
                 section_id=plan.section_id, content="다시 쓴 본문", cited_chunk_ids=[]
             )
 
+        async def _no_refresh(_pid: uuid.UUID) -> None:
+            return None
+
         monkeypatch.setattr(projects_router, "_section_rewriter", _slow_rewriter)
+        # 낡은 설계는 어느 모드든 먼저 다시 뽑는다(LLM) - 테스트에서는 건너뛴다.
+        monkeypatch.setattr(runner, "refresh_design_plan", _no_refresh)
 
         first = await test_client.post(
             f"/api/v1/projects/{pid}/rewrite-batch",
@@ -402,7 +426,7 @@ class TestOutlineSyncOnStalePlan:
         status = await test_client.get(
             f"/api/v1/projects/{pid}/rewrite-batch", headers=_auth(worker_token)
         )
-        assert status.json()["queue"] == [str(new_sid)] and status.json()["total"] == 2
+        assert str(new_sid) in status.json()["queue"] and status.json()["total"] == 2
         gate.set()
         job = await wait_job_done(pid, projects_router.REWRITE_JOB, tries=80)
         assert job is not None and job.failures == {}

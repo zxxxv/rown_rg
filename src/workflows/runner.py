@@ -1098,7 +1098,12 @@ async def refresh_design_plan(project_id: uuid.UUID) -> None:
                 # 저장한 목차의 병합 계획을 덮는다. 그 저장이 띄운 재계산이 뒤따른다.
                 logger.info("design_plan.refresh_superseded", project_id=str(project_id))
                 return
-            project.config = config_with_plan(project.config, state.section_plan)
+            # 옛 소재 분담은 여기서 **먼저 버린다**. 아래 _commit_design_plan은 AI 계획이
+            # 비면 아무것도 안 쓰므로, 안 버리면 옛 목차 기준 분담(예: 'SWOT 절이
+            # GTM·인허가·로드맵까지')이 새 목차에 그대로 남아 주입된다(2026-09-16 운영:
+            # AI 계획 0절로 돌아온 재계산 뒤에도 4절짜리 옛 분담이 살아 있었다).
+            refreshed = {k: v for k, v in (project.config or {}).items() if k != "_design_plan"}
+            project.config = config_with_plan(refreshed, state.section_plan)
             session.add(
                 ReviewPoint(
                     id=review.id,

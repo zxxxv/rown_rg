@@ -1479,6 +1479,23 @@ class RewriteBatchRequest(BaseModel):
 REWRITE_JOB = "rewrite_batch"
 
 
+def _design_is_stale(config: dict | None, targets: list[UUID]) -> bool:
+    """재작성 전에 설계를 다시 뽑아야 하는가 - 정본이 목차와 어긋났거나 대상 절 분담이 없을 때.
+
+    2026-09-16 운영: 정본을 목차에서 파생해 재작성 계약은 바로잡혔는데, 소재 분담
+    (_design_plan)은 옛 것(4.1이 SWOT+GTM+BM+로드맵)이 그대로 주입될 수 있었다. 분담은
+    작성기의 '이 절이 정본으로 쓸 토픽'이라 낡으면 새 절의 소재를 기존 절이 삼킨다.
+    """
+    from src.services.generation.planner import plan_is_stale
+
+    if plan_is_stale(config):
+        return True
+    notes = (config or {}).get("_design_plan") if isinstance(config, dict) else None
+    if not isinstance(notes, dict):
+        return True
+    return any(str(sid) not in notes for sid in targets)
+
+
 async def _rewrite_batch_body(
     project_id: UUID,
     instruction: str,
@@ -1686,7 +1703,9 @@ async def rewrite_batch(
             j,
             created_by=current_user.id,
             save_instruction=data.save_instruction,
-            refresh_plan_first=data.mode == "outline",
+            # 설계(계획 정본·소재 분담)가 목차와 어긋났거나 대상 절의 분담이 없으면 어느
+            # 모드든 먼저 다시 뽑는다 - 옛 분담이 주입되면 절이 남의 소재를 삼킨다.
+            refresh_plan_first=data.mode == "outline" or _design_is_stale(project.config, targets),
         ),
         total=len(targets),
         queue=targets,
