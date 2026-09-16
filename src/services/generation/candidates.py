@@ -196,6 +196,7 @@ async def generate_section_candidates(
     user_id: UUID | None = None,
     project_id: UUID | None = None,
     prior_stack: Sequence[Message] = (),
+    repair_extra: Sequence[RetrievedChunk] = (),
 ) -> list[SectionDraft]:
     """한 섹션에 대해 후보 초안 N개를 생성한다. N은 상수(무한성 캡).
 
@@ -203,6 +204,9 @@ async def generate_section_candidates(
     프리셋 경로면 분석 에이전트 페르소나·작성 방향·핵심 포인트·volume_target이
     반영된다. 후보마다 temperature를 조금씩 올려 다양성을 확보하고, 토큰
     사용량은 token_context로 (user_id, project_id, operation)에 귀속된다.
+
+    repair_extra: 프롬프트엔 싣지 않고 결정층 교정 후보로만 쓰는 청크(앞 절이 인용한
+    청크). 번호는 근거팩 뒤에 이어 붙는다 — 호출자가 pool_chunk_ids를 같은 순서로 늘린다.
     """
     if n < 1:
         raise ValueError("n은 1 이상이어야 합니다")
@@ -234,10 +238,14 @@ async def generate_section_candidates(
                 for t in temps
             )
         )
-    return [_repaired(d, citable) for d in drafts]
+    return [_repaired(d, citable, repair_extra) for d in drafts]
 
 
-def _repaired(draft: SectionDraft, citable: list[RetrievedChunk]) -> SectionDraft:
+def _repaired(
+    draft: SectionDraft,
+    citable: list[RetrievedChunk],
+    repair_extra: Sequence[RetrievedChunk] = (),
+) -> SectionDraft:
     """저장 직전 결정층(2026-09-01) — 마커 3상태 교정 + 절 내 중복 소거.
 
     content와 cited_chunk_ids가 함께 갱신된다(재규약) — 따로 바꾸면 조립 재번호에서
@@ -253,7 +261,10 @@ def _repaired(draft: SectionDraft, citable: list[RetrievedChunk]) -> SectionDraf
         audit: dict = {}
         if settings.write_citation_repair:
             pool = {c.chunk_id: c.content for c in citable}
-            r = repair_citations(content, cited, pool)
+            # 순서 그대로 — 번호가 목록 위치라 여기서 거르면 호출자의 pool_chunk_ids와 어긋난다.
+            extra = {c.chunk_id: c.content for c in repair_extra}
+            source_of = {c.chunk_id: c.source_id for c in (*citable, *repair_extra)}
+            r = repair_citations(content, cited, pool, extra_pool=extra, source_of=source_of)
             content, cited = r.content, r.cited_chunk_ids
             audit.update(r.audit())
         if settings.write_intra_dedup:

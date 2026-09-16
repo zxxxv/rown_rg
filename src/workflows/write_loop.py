@@ -95,6 +95,8 @@ DraftStore = Callable[[ProjectState, SectionPlan, SectionDraft | None], Awaitabl
 # renumber를 거쳐 원 근거로 해소된다(인용 사슬 무결). None이면 주입은 값만 싣고
 # 인용 번호 없이 나간다(테스트·미리보기 경로).
 ChunkLoader = Callable[[list[UUID]], Awaitable[list[RetrievedChunk]]]
+# 결정층 교정 후보로 싣는 앞 절 인용 청크 상한 — 가까운 절부터(받아 쓴 수치는 대개 바로 앞 절).
+_PRIOR_POOL_CAP = 120
 
 
 def design_writing_plan(state: ProjectState, section: SectionPlan) -> str:
@@ -234,6 +236,46 @@ async def run_write_loop(
 
     def _prev_meta(section_id: UUID) -> dict:
         return section_meta.get(section_id) or kept_section_meta.get(section_id) or {}
+
+    async def _prior_cited_chunks(
+        section: SectionPlan, chunks: Sequence[RetrievedChunk]
+    ) -> list[RetrievedChunk]:
+        """앞 절이 인용한 청크(이 절 근거팩 밖) — 결정층 교정 후보로만 쓴다(프롬프트엔 안 싣는다).
+
+        누적 전문에서 받아 쓴 수치의 정답은 이 절 팩이 아니라 앞 절 청크에 있어, 팩만 보는
+        교정은 보류로 끝났다('정답 풀 부재' 오귀속 — 2026-09-16 알츠하이머 정독: 320유로
+        4건). 번호는 팩 뒤에 이어 붙는다 — 교정이 여기 청크를 가리키면 pool_chunk_ids를
+        같은 순서로 늘린다(번호 = 풀 위치 규약). 가까운 절 우선으로 상한을 둔다.
+        """
+        if chunk_loader is None:
+            return []
+        have = {c.chunk_id for c in chunks}
+        want: list[UUID] = []
+        for prev in plan_order:
+            if prev.section_id == section.section_id:
+                break
+            text = completed_full.get(label_by_id.get(prev.section_id, ""))
+            pool = _prev_meta(prev.section_id).get("pool_chunk_ids") or []
+            if not text or not pool:
+                continue
+            for n in numbers_in_order(text):
+                if not 1 <= n <= len(pool):
+                    continue
+                try:
+                    cid = UUID(str(pool[n - 1]))
+                except (ValueError, TypeError):
+                    continue
+                if cid not in have and cid not in want:
+                    want.append(cid)
+        want = want[-_PRIOR_POOL_CAP:]
+        if not want:
+            return []
+        try:
+            loaded = await chunk_loader(want)
+        except Exception:
+            logger.warning("write_loop.prior_pool_failed", project_id=str(pid))
+            return []
+        return [c for c in loaded if not c.is_summary]
 
     # 순차 승계(실험 S) — 전문 노출 없이 순차 + 승계 지시만(E팔 정독의 분해 실험,
     # generation/cumulative.handoff_note). 누적(E)이 켜져 있으면 그쪽 인트로가 같은
@@ -622,6 +664,9 @@ async def run_write_loop(
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))
                 section_meta[section.section_id]["handoff_note"] = len(prior_titles)
 
+        # 앞 절 인용 청크 — 결정층 교정 후보(누적 전문이 켜져 앞 절 본문이 흘러들 때만).
+        repair_extra = await _prior_cited_chunks(section, chunks) if cumulative_on else []
+
         async def _generate(base_temperature: float = 0.7) -> list[SectionDraft]:
             # volume_target이 단일 호출 출력 한계(4~8천자 실측)를 넘으면 분할 생성.
             # 분할 실패(계획·배정 무너짐, 풀 빈약)는 비치명 — 단일 호출로 폴백한다.
@@ -643,6 +688,7 @@ async def run_write_loop(
                     # 근거 미리보기만 보고 따로 정해 검토 화면과 결과가 어긋난다.
                     plan_hint=design_writing_plan(state, section),
                     prior_stack=prior_msgs,
+                    repair_extra=repair_extra,
                 )
                 if split_draft is not None:
                     return [split_draft]
@@ -661,10 +707,21 @@ async def run_write_loop(
                 user_id=state.user_id,
                 project_id=state.project_id,
                 prior_stack=prior_msgs,
+                repair_extra=repair_extra,
             )
             return [d.model_copy(update={"split_fallback": fell_back}) for d in drafts]
 
         drafts = await _generate()
+        if repair_extra:
+            extra_ids = {c.chunk_id for c in repair_extra}
+            if any(cid in extra_ids for d in drafts for cid in d.cited_chunk_ids):
+                # 교정이 앞 절 청크를 가리켰다 — 번호 = 풀 위치 규약이라 풀을 같은 순서로
+                # 늘린다(마커 상속·소거 후 재규약·인용 해석 게이트가 전부 이 목록으로 읽는다).
+                chunks = [*chunks, *repair_extra]
+                section_meta[section.section_id]["pool_chunk_ids"] = [
+                    str(c.chunk_id) for c in chunks if not c.is_summary
+                ]
+                section_meta[section.section_id]["pool_extended"] = len(repair_extra)
 
         # 생성 직후 결정적 정규화 사슬(v5c-2 정독 결함 계급 소거):
         # 제목 재출력 걷어내기(19/20절 실측) → 하위 헤딩 결번·고아 자동 수리(본문 참조

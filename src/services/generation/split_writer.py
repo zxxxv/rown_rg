@@ -381,8 +381,12 @@ async def generate_section_split(
     embedder: EmbeddingClient | None = None,
     plan_hint: str = "",
     prior_stack: Sequence[Message] = (),
+    repair_extra: Sequence[RetrievedChunk] = (),
 ) -> SectionDraft | None:
     """절 1개를 파트로 분할 생성해 결합한 SectionDraft를 돌려준다. 실패 시 None(폴백 신호).
+
+    repair_extra: 결정층 교정 후보로만 쓰는 앞 절 인용 청크(candidates.generate_section_candidates
+    와 같은 계약 — 프롬프트엔 안 싣는다).
 
     plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 소주제 계획이 이를 따른다.
 
@@ -559,4 +563,5 @@ async def generate_section_split(
             pool_chunk_ids=[c.chunk_id for c in citable],
         ),
         citable,
+        repair_extra,
     )

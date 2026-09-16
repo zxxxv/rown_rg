@@ -5,9 +5,22 @@
 
 ① 3상태 — 교정 / 유지 / 보류. "부재하면 아무 청크나 붙이는" 이진 판정 금지.
    - 교정: 인용 청크에 없는 수치가 팩의 **한 청크에 전부** 실재할 때만 그 청크로.
-   - 유지: 실재·양쪽 실재·파생값(합산 등)·외국어 인용 근거(어휘로 '없다' 선언 불가).
+     후보가 여럿이면 변별력 있는 수치(앵커)가 있을 때만 — 이미 인용한 청크·어휘
+     겹침 순으로 고른다. 앵커 없이 짧은 수치뿐이면 둘 이상이 한 청크에 같이 있고
+     그 청크가 팩(자료 기준)에서 유일할 때만(2026-09-16 알츠하이머 정독: 보류 28건
+     중 후보 유일이 다수 — 작성 직후 되돌려도 안전한 계급).
+   - 유지: 실재·양쪽 실재·파생값(합산 등)·같은 자료의 다른 청크에 실재(자료 번호로
+     렌더되므로 독자에겐 맞는 출처). 외국어 인용 근거도 판정한다 — 수치는 언어 중립이고
+     자릿수 환산(72억↔$7.2B)은 number_in_text가 본다(옛 '외국어면 판정 불가'는 환산
+     이전의 규칙, 2026-09-16 실측 326건이 이 규칙에 막혀 있었다).
    - 보류: 팩 어디에도 없음 — 파생 아니면 환각 후보다. 마커를 손대지 않고 목록으로
      넘긴다(무근거 검출기·사람 몫). 억지 교정은 경고만 하던 종전보다 나쁘다.
+   - 앞 절이 인용한 청크(extra_pool)도 후보다 — 누적 전문에서 받아 쓴 수치의 정답은
+     이 절 근거팩이 아니라 앞 절 청크에 있다('정답 풀 부재' 오귀속, 320유로 4건).
+④ 로컬 번호는 근거팩 위치다(작성기 프롬프트 n = 팩 n번째). 새 청크에 번호를 줄 때
+   다음 빈 번호가 아니라 그 청크의 팩 위치를 준다 — 풀 위치로 읽는 소비자(마커 상속
+   inherit_markers·소거 후 재규약)가 딴 청크로 읽지 않게. 앞 절 청크는 팩 뒤에 이어
+   붙은 위치(len(pool)+i)를 받고, 호출자가 pool_chunk_ids를 같은 순서로 늘린다.
 ② 치환은 주장 단위(문장·불릿) 안의 마커 문자열만 — 줄 단위 치환은 표 이웃 셀의
    출처까지 덮는다(2026-08-31 실사고).
 ③ 마커를 바꾸거나 문단을 지우면 cited_chunk_ids를 **반드시 재규약**한다
@@ -21,6 +34,7 @@ derived_numbers)를 쓴다 — 교정과 검출이 다른 눈금이면 서로를
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -54,7 +68,6 @@ _INTRA_DUP_THRESHOLD = DUPLICATE_THRESHOLD
 # 조용히 얇게 만든다는 검토 지적 반영). 남는 건 검출기 경고 몫.
 _MAX_REMOVAL_RATIO = 0.15
 _MIN_UNIT_CHARS = MIN_UNIT_CHARS
-_HANGUL_RE = re.compile(r"[가-힣]")  # gate._HANGUL_RE와 같은 판정(비공개라 로컬 정의)
 # 출처형 마커 하나 — 교정 치환용(직접 인용 [n]은 원문 전사라 교정 대상이 아니다).
 _ONE_SOURCE_MARK_RE = re.compile(r"\(출처\s*\d+(?:\s*,\s*\d+)*\s*\)")
 # 술어가 '…절 참조'인 위임 문장 — 중복 소거 대상이 아니다(cross_section과 같은 판정
@@ -169,13 +182,39 @@ def _repair_eligible(tok: str, bare: str) -> bool:
 
 
 def _bounded_in_text(tok: str, haystack_norm: str) -> bool:
-    """대상 청크 판정용 — 숫자 경계까지 본다("14건"이 "114건"의 부분문자열로 맞는 것 차단)."""
+    """대상 청크 판정용 — 숫자 경계까지 본다("14건"이 "114건"의 부분문자열로 맞는 것 차단).
+
+    자리 단위가 붙은 수("20억 7,000만")는 환산 표기("USD 2.07 billion")로 맞을 수 있어
+    맨 숫자열 경계 검사를 걸면 영영 못 만난다(2026-09-16 실측: 5.1절 2건 보류) —
+    그 경우는 number_in_text의 경계 패턴(_variant_patterns)에 맡긴다.
+    """
     if not number_in_text(tok, haystack_norm):
         return False
+    if korean_magnitude(tok) is not None:
+        return True
     core = re.escape(re.sub(r"[^\d.]", "", tok).rstrip("."))
     if not core:
         return True
     return re.search(rf"(?<![\d.]){core}(?![\d])", haystack_norm) is not None
+
+
+def _pick_target(
+    candidates: list[UUID],
+    unit: str,
+    cited_locally: Mapping[UUID, int],
+    texts: Mapping[UUID, str],
+) -> UUID:
+    """후보가 여럿일 때 — 이 절이 이미 인용한 청크, 그다음 문장과 어휘가 가장 겹치는 청크."""
+    if len(candidates) == 1:
+        return candidates[0]
+    unit_tokens = _weighted_tokens(MARK_RE.sub(" ", unit))
+    return max(
+        candidates,
+        key=lambda cid: (
+            cid in cited_locally,
+            token_similarity(unit_tokens, _weighted_tokens(texts.get(cid, ""))),
+        ),
+    )
 
 
 def _has_ghost_numbers(content: str, chunk_of: dict[int, UUID]) -> bool:
@@ -188,16 +227,51 @@ def repair_citations(
     content: str,
     cited_chunk_ids: list[UUID],
     pool: dict[UUID, str],
+    *,
+    extra_pool: Mapping[UUID, str] | None = None,
+    source_of: Mapping[UUID, UUID] | None = None,
 ) -> RepairOutcome:
-    """수치 문장의 마커를 인용 청크 실재 여부로 대조해 3상태로 처리한다."""
+    """수치 문장의 마커를 인용 청크 실재 여부로 대조해 3상태로 처리한다.
+
+    pool은 이 절의 근거팩(작성기 프롬프트 순서 = 로컬 번호), extra_pool은 앞 절이
+    인용한 청크(팩 뒤에 이어 붙은 번호를 받는다), source_of는 청크→자료 매핑(후보의
+    '유일'과 '같은 자료' 판정에 쓴다 — 없으면 청크 단위로 본다).
+    """
     chunk_of = _local_chunk_map(content, cited_chunk_ids)
     if not chunk_of or not pool or _has_ghost_numbers(content, chunk_of):
         return RepairOutcome(content, list(cited_chunk_ids))
+    extra = {cid: text for cid, text in (extra_pool or {}).items() if cid not in pool}
     norm_pool = {cid: normalize_haystack(text or "") for cid, text in pool.items()}
+    norm_extra = {cid: normalize_haystack(text or "") for cid, text in extra.items()}
+    # 로컬 번호 규약 = 팩 위치(④). 본문의 기존 번호가 이 규약과 맞을 때만 위치 번호를
+    # 주고(앞 절 청크 후보도 그때만), 어긋난 옛 초안·수동 편집본은 다음 빈 번호로 간다.
+    # 앞 절 청크의 위치는 호출자가 넘긴 목록 순서 그대로다(걸러서 당기면 호출자가 늘린
+    # pool_chunk_ids와 어긋난다).
+    position: dict[UUID, int] = {cid: i + 1 for i, cid in enumerate(pool)}
+    for i, cid in enumerate(extra_pool or {}):
+        position.setdefault(cid, len(pool) + i + 1)
+    positional = all(position.get(cid) == n for n, cid in chunk_of.items())
+    search = {**norm_pool, **(norm_extra if positional else {})}
+    group_of = source_of or {}
     local_of_chunk: dict[UUID, int] = {}
     for n, cid in chunk_of.items():
         local_of_chunk.setdefault(cid, n)
     next_no = max(chunk_of) + 1
+
+    def _local_for(target: UUID) -> int:
+        nonlocal next_no
+        local = local_of_chunk.get(target)
+        if local is not None:
+            return local
+        pos = position.get(target)
+        if positional and pos is not None and pos not in chunk_of:
+            local = pos
+        else:
+            local = next_no
+            next_no += 1
+        local_of_chunk[target] = local
+        chunk_of[local] = target
+        return local
 
     out = content
     fixed: list[dict[str, object]] = []
@@ -214,10 +288,7 @@ def repair_citations(
         cited_id = chunk_of.get(marks[0])
         if cited_id is None:
             continue
-        cited_text = norm_pool.get(cited_id, "")
-        # 외국어 인용 근거엔 어휘로 '없다'를 선언할 수 없다 — 오귀속 검출기와 같은 원칙.
-        if cited_text.strip() and not _HANGUL_RE.search(cited_text):
-            continue
+        cited_text = search.get(cited_id, "")
         bare = MARK_RE.sub(" ", unit)
         derived = derived_numbers(bare)
         missing = []
@@ -229,32 +300,43 @@ def repair_citations(
                 missing.append(tok)
         if not missing:
             continue  # 유지 — 인용 청크에 실재
-        # 옮길 자격: 빠진 수치 전부가 교정 근거로 쓸 만해야 한다(서수·순위·절번호·
-        # 짧은 맨 숫자 제외). 자격 미달이면 보류 — 검출기 경고 몫.
-        if not all(_repair_eligible(tok, bare) for tok in missing):
+        # 옮길 자격(앵커): 서수·순위·절번호·짧은 맨 숫자는 우연 일치가 흔해 혼자서는
+        # 근거가 못 된다. 앵커가 없으면 짧은 수치 둘 이상의 조합만 인정한다.
+        anchors = [tok for tok in missing if _repair_eligible(tok, bare)]
+        if not anchors and len(missing) < 2:
             held.extend(missing)
             continue
-        # 교정 대상 탐색: 빠진 수치 **전부**를 숫자 경계까지 맞춰 가진 단일 청크만 인정.
-        target: UUID | None = None
-        for cid, text in norm_pool.items():
-            if cid == cited_id:
-                continue
-            if all(_bounded_in_text(tok, text) for tok in missing):
-                target = cid
-                break
-        if target is None:
+        # 교정 대상 탐색: 빠진 수치 **전부**를 숫자 경계까지 맞춰 가진 청크만 인정.
+        candidates = [
+            cid
+            for cid, text in search.items()
+            if cid != cited_id and all(_bounded_in_text(tok, text) for tok in missing)
+        ]
+        if not candidates:
             held.extend(missing)  # 보류 — 팩 어디에도 없음(파생 확장형이거나 환각 후보)
             continue
-        local = local_of_chunk.get(target)
-        if local is None:
-            local = next_no
-            next_no += 1
-            local_of_chunk[target] = local
-            chunk_of[local] = target
+        cited_group = group_of.get(cited_id, cited_id)
+        if any(group_of.get(cid, cid) == cited_group for cid in candidates):
+            continue  # 유지 — 같은 자료의 다른 청크에 실재(렌더는 자료 번호)
+        groups = {group_of.get(cid, cid) for cid in candidates}
+        if not anchors and len(groups) > 1:
+            held.extend(missing)  # 보류 — 짧은 수치 조합이 여러 자료에 있어 결정 불가
+            continue
+        target = _pick_target(candidates, unit, local_of_chunk, search)
+        local = _local_for(target)
         new_unit = _ONE_SOURCE_MARK_RE.sub(f"(출처 {local})", unit, count=1)
         if new_unit != unit and unit in out:
             out = out.replace(unit, new_unit, 1)
-            fixed.append({"unit": unit[:80], "from": source_marks[0], "to": f"(출처 {local})"})
+            fixed.append(
+                {
+                    "unit": unit[:80],
+                    "from": source_marks[0],
+                    "to": f"(출처 {local})",
+                    "numbers": missing,  # 무엇을 근거로 옮겼나 - 검증 카드가 보여준다
+                    "candidates": len(groups),
+                    **({"prior_chunk": True} if target in extra else {}),
+                }
+            )
 
     rebuilt = _rebuild_cited(out, chunk_of) if fixed else list(cited_chunk_ids)
     if fixed or held:
@@ -395,12 +477,19 @@ def _remove_unit_line(content: str, unit: str) -> str | None:
 
 
 def post_process_draft(
-    content: str, cited_chunk_ids: list[UUID], pool: dict[UUID, str]
+    content: str,
+    cited_chunk_ids: list[UUID],
+    pool: dict[UUID, str],
+    *,
+    extra_pool: Mapping[UUID, str] | None = None,
+    source_of: Mapping[UUID, UUID] | None = None,
 ) -> RepairOutcome:
     """저장 직전 결정층 한 묶음 — 마커 교정 → 절 내 소거 순서(교정이 먼저라야
     소거로 지워질 문장에 헛교정을 안 한다는 보장은 없지만, 소거 후 재규약이 교정의
     번호 배정을 무효화하지 않도록 한 방향으로 고정한다)."""
-    repaired = repair_citations(content, cited_chunk_ids, pool)
+    repaired = repair_citations(
+        content, cited_chunk_ids, pool, extra_pool=extra_pool, source_of=source_of
+    )
     deduped = dedup_intra_section(repaired.content, repaired.cited_chunk_ids)
     return RepairOutcome(
         deduped.content,

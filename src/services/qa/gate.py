@@ -38,7 +38,9 @@ DEFAULT_MAX_CHARS = 4000
 _PLACEHOLDER_TOKENS: tuple[str, ...] = ("{{", "}}", "[[", "]]", "TODO", "TBD", "XXX", "<채워넣기>")
 
 # 숫자·비율 토큰: 앞자리 숫자 + 선택적 천단위 콤마 + 선택적 소수부 + 선택적 %.
-_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
+# 콤마는 숫자 사이에서만 — 나열의 꼬리 콤마("Aβ42/40, PET")가 토큰에 붙으면 "40,"이
+# 보류 목록에 그대로 올라온다(2026-09-16 실측).
+_NUMBER_RE = re.compile(r"\d(?:[\d,]*\d)?(?:\.\d+)?%?")
 
 # 비표준 인용 마커 — 대괄호 표기 중 정상 [n]이 아닌 것(2026-08-05 실측:
 # '[배경자료 제공됨]', '[배경 맥락]', '[근거 없음 - …]' 등 모델이 발명한 표기).
@@ -476,6 +478,19 @@ def claim_years(text: str) -> tuple[str, ...]:
 _YEAR_MONTH_RE = re.compile(r"^(?:19|20)\d{2}\.(?:1[0-2]|0?[1-9])$")
 # 축약 연도 표기의 접두 문자 — "’25"·"’25.10"의 25는 수치가 아니라 2025년이다.
 _DATE_PREFIXES = "’'‘′`"
+# ── 이름 속 번호(2026-09-16 알츠하이머 정독: 검출 38건 중 오탐 4건이 전부 이 계급).
+# 510(k) — 괄호 속 라틴 한두 글자가 바로 붙은 번호는 조항·허가 경로 이름이다.
+_LETTER_PAREN_RE = re.compile(r"\([A-Za-z]{1,2}\)")
+# 42/40 — 맨 정수 둘을 빗금으로 이은 표기는 비율 이름(Aβ42/40)·날짜(9/16)다.
+# 어느 쪽이든 %가 붙으면 수치("40/60%"의 60%) — 뒤쪽 %는 lookahead가, 앞쪽은 토큰이 거른다.
+_SLASH_PAIR_RE = re.compile(r"(?<![\d.])(\d+)/(\d+)(?![\d.%])")
+# 타우 181·베타 42 — 단백질 아형 번호는 이름의 일부다("인산화 타우 217(p-tau217)").
+# 붙여 쓴 꼴(pTau181·Aβ42)은 문자 접두 규칙이 거르고, 띄어 쓴 꼴만 여기서 거른다.
+_NAMED_NUMBER_HEAD_RE = re.compile(r"(?:tau|타우|beta|베타)[\s\-]*$", re.IGNORECASE)
+
+
+def _is_hangul(ch: str) -> bool:
+    return "가" <= ch <= "힣"
 
 
 def _significant_numbers(text: str) -> list[str]:
@@ -492,6 +507,9 @@ def _significant_numbers(text: str) -> list[str]:
     """
     out: list[str] = []
     excluded: list[tuple[str, str]] = []
+    slash_pair_starts = {
+        pos for m in _SLASH_PAIR_RE.finditer(text) for pos in (m.start(1), m.start(2))
+    }
     for m in _NUMBER_RE.finditer(text):
         token = m.group()
         digits = _normalize_number(token).replace(".", "")
@@ -511,11 +529,23 @@ def _significant_numbers(text: str) -> list[str]:
             excluded.append((token, "apostrophe_date"))
             continue
         # 라틴 문자에 붙은 숫자는 식별자 조각(RE100·B2B·S2)이지 수치 주장이 아니다
-        # (2026-08-14 실측: 캡션 미포착 37건 중 36건이 'RE100'의 100).
+        # (2026-08-14 실측: 캡션 미포착 37건 중 36건이 'RE100'의 100). 그리스 문자 등
+        # 비한글 문자도 같다 — "Aβ42"의 42는 단백질 이름이다(2026-09-16 실측). 한글은
+        # "약42%"처럼 수치 앞에 붙으므로 뺀다.
         prev = text[m.start() - 1] if m.start() > 0 else ""
-        if prev.isascii() and prev.isalpha():
+        if prev.isalpha() and not _is_hangul(prev):
             excluded.append((token, "term_digit"))
             continue
+        if not token.endswith("%"):
+            if _LETTER_PAREN_RE.match(text, m.end()):
+                excluded.append((token, "letter_paren"))  # 510(k)
+                continue
+            if m.start() in slash_pair_starts:
+                excluded.append((token, "slash_pair"))  # Aβ42/40·9/16
+                continue
+            if _NAMED_NUMBER_HEAD_RE.search(text, max(0, m.start() - 12), m.start()):
+                excluded.append((token, "named_isoform"))  # 타우 181·베타 42
+                continue
         # '년'이 바로 붙는 숫자는 기간·연차 표기(10년차·30년간) — 연도류와 같은 이유.
         nxt = text[m.end()] if m.end() < len(text) else ""
         if nxt in ("년", "월", "일") and not token.endswith("%"):

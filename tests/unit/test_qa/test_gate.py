@@ -735,6 +735,36 @@ class TestBibliographicIdentifiers:
         assert "512" in got and "20%" in got and "16" not in got
 
 
+class TestNamedNumbers:
+    """이름 속 번호(2026-09-16 알츠하이머 정독: 검출 38건 중 오탐 4건 전부) - 허가 경로
+    510(k)·단백질 아형 p-tau 181·비율 이름 Aβ42/40. 이 오탐이 보류 목록을 채우면 진짜가 묻힌다."""
+
+    def test_510k_is_a_pathway_name(self):
+        assert significant_numbers("FDA 510(k) 허가를 획득함") == []
+        assert significant_numbers("510(k) 경로는 기존 기기와의 동등성을 입증함") == []
+
+    def test_greek_prefixed_digits_are_identifiers(self):
+        assert significant_numbers("혈장 Aβ42/40 비율과 p-tau217 분석법") == []
+
+    def test_slash_pair_is_a_ratio_name(self):
+        assert significant_numbers("아밀로이드-베타 42/40(Aβ42/40) 비율") == []
+        assert significant_numbers("Lumipulse G β-Amyloid Ratio(1-42/1-40) 검사") == []
+        # %가 붙은 쪽은 수치다.
+        assert "60%" in significant_numbers("배분은 40/60% 구조임")
+
+    def test_isoform_number_after_head_word(self):
+        assert significant_numbers("인산화 타우 181(phosphorylated tau 181, pTau181)") == []
+        assert significant_numbers("p-tau 217 혈액 검사") == []
+
+    def test_trailing_comma_not_in_token(self):
+        assert significant_numbers("경쟁기술(p-tau217, Aβ42/40, PET) 대비 비교표") == []
+        assert significant_numbers("매출 1,200, 이익 340, 비용 860") == ["1,200", "340", "860"]
+
+    def test_real_numbers_next_to_names_survive(self):
+        got = significant_numbers("p-tau217 검사 점유율 40%, 검사당 320유로, 환자 42명")
+        assert got == ["40%", "320", "42"]
+
+
 class TestMisattributedNumbers:
     """마커 오귀속 - 프로브가 공짜로 실증한 구멍(합성 오귀속 5건을 판정 축 전원 통과,
     0/5)의 결정적 마감. 유령 출처 검사는 '존재하는 번호로 잘못 가리키기'를 못 본다."""
