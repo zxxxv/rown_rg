@@ -12,6 +12,8 @@ import {
   useDeleteSource,
   usePatchSource,
   useProjectSources,
+  useReindexSources,
+  useReindexStatus,
   useUploadProjectSource,
 } from "@/api/sources";
 import type { Source } from "@/api/types";
@@ -94,6 +96,41 @@ export default function SourcesPage() {
     return parseSourcePoolPayload(snapshot.data?.pending_gate?.payload)?.reopened ?? false;
   }, [reviewOpen, snapshot.data]);
 
+  // 색인 안 된 자료 다시 색인 - 회수는 됐는데 청크가 0인 자료는 작성기가 본 적이 없다
+  // (2026-09-16 운영 전수 조사: 세 프로젝트 35건, 화면엔 정상으로 보였다). 리허설·작성은
+  // 돌지 않고 색인만 채운다 - 끝나면 목록을 다시 읽어 배지가 사라지는 것으로 확인한다.
+  const reindex = useReindexSources(projectId);
+  const [reindexing, setReindexing] = useState(false);
+  const reindexStatus = useReindexStatus(projectId, reindexing, POLL_PAGE_MS);
+  const refetchSources = sourcesQuery.refetch;
+  useEffect(() => {
+    if (!reindexing || !reindexStatus.data || reindexStatus.data.running) return;
+    setReindexing(false);
+    void refetchSources();
+    const { done, failures } = reindexStatus.data;
+    const left = failures.remaining;
+    toast.success(`다시 색인 완료 - ${done}건`, {
+      description:
+        left ?? "새 근거는 미반영 카드에 잡힙니다 - 목차대로 갱신으로 본문에 반영하세요.",
+    });
+  }, [reindexing, reindexStatus.data, refetchSources]);
+
+  const handleReindex = () => {
+    if (reindex.isPending || reindexing) return;
+    reindex.mutate(undefined, {
+      onSuccess: (res) => {
+        setReindexing(true);
+        toast.success(res.started ? "다시 색인을 시작했습니다" : "이미 색인이 돌고 있습니다", {
+          description: "리허설·작성은 돌지 않습니다 - 자료마다 수십 초 걸립니다.",
+        });
+      },
+      onError: (err: unknown) => {
+        const msg = err instanceof ApiError ? err.message : "다시 색인 요청에 실패했습니다.";
+        toast.error("다시 색인 실패", { description: msg });
+      },
+    });
+  };
+
   const handleCollectMore = () => {
     if (collectMore.isPending || collecting) return;
     const baseline = sourcesQuery.data?.items.length ?? 0;
@@ -148,19 +185,24 @@ export default function SourcesPage() {
     let files = 0;
     // 본문(조각)이 없는 파일 자료 - 올라갔는데 못 읽은 것. 총계에는 잡히지만 근거로는 못 쓴다.
     let emptyFiles = 0;
+    // 회수는 됐는데 청크가 0인 채택 웹·특허 자료 - 작성기가 본 적 없는 자료다. n_chunks가
+    // 없으면(옛 응답) 미상으로 두고 세지 않는다.
+    let unindexed = 0;
     for (const s of items) {
       if (s.is_included === false) excluded++;
       else included++;
       // 특허 집계를 else로 흘리면 '업로드'로 세어지고, 색인 전에는 조각이 0이라
       // '본문 없음'(파일이 안 읽힌 상태)으로까지 잘못 표시된다(2026-09-07 실측).
-      if (s.source_kind === "web_search") web++;
-      else if (s.source_kind === "patent") patent++;
-      else {
+      if (s.source_kind === "web_search" || s.source_kind === "patent") {
+        if (s.source_kind === "web_search") web++;
+        else patent++;
+        if (s.is_included !== false && s.has_content && s.n_chunks === 0) unindexed++;
+      } else {
         files++;
         if (!s.indexing && !s.index_deferred && s.n_chunks === 0) emptyFiles++;
       }
     }
-    return { included, excluded, web, patent, files, emptyFiles };
+    return { included, excluded, web, patent, files, emptyFiles, unindexed };
   }, [items]);
 
   // 업로드는 두 단계다: ①전송(브라우저→서버, 진행률 실측) ②색인(서버, 파싱·임베딩).
@@ -317,6 +359,23 @@ export default function SourcesPage() {
                 <Badge className="border-fg-danger/30 bg-bg-danger px-2.5 py-1 font-mono text-sm text-fg-danger">
                   본문 없음 {counts.emptyFiles}
                 </Badge>
+              ) : null}
+              {counts.unindexed > 0 ? (
+                <Badge className="border-fg-danger/30 bg-bg-danger px-2.5 py-1 font-mono text-sm text-fg-danger">
+                  색인 안 됨 {counts.unindexed}
+                </Badge>
+              ) : null}
+              {counts.unindexed + counts.emptyFiles > 0 ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleReindex}
+                  disabled={reindex.isPending || reindexing}
+                  title="회수는 됐는데 색인이 안 된 자료만 다시 색인합니다 - 리허설·작성은 돌지 않습니다"
+                >
+                  {reindexing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
+                  {reindexing ? "다시 색인 중" : "다시 색인"}
+                </Button>
               ) : null}
               <Badge className="border-fg-success/30 bg-bg-success px-2.5 py-1 font-mono text-sm text-fg-success">
                 채택 {counts.included}

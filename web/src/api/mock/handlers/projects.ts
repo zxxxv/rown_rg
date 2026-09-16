@@ -297,6 +297,16 @@ export const projectsHandlers = [
     );
   }),
 
+  // POST/GET /projects/{id}/sources/reindex - 색인 안 된 자료 다시 색인(데모는 즉시 완료)
+  http.post(url("projects/:id/sources/reindex"), () => {
+    return HttpResponse.json({ data: { started: true, running: true } }, { status: 202 });
+  }),
+  http.get(url("projects/:id/sources/reindex"), () => {
+    return HttpResponse.json({
+      data: { kind: "reindex", running: false, total: 0, done: 0, current: "", failures: {} },
+    });
+  }),
+
   // GET /projects/{id}/rewrite-batch - 묶음 재작성 진행(데모는 항상 idle)
   http.get(url("projects/:id/rewrite-batch"), () => {
     return HttpResponse.json(

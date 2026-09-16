@@ -32,7 +32,11 @@ from src.core.state import ProjectState
 from src.core.types import SectionPlan, SourceRef, SourceType
 from src.services.generation.planner import plan_from_outline, plan_sections
 from src.services.indexing.raptor import RaptorBuilder, build_raptor_builder
-from src.services.indexing.web import WebSourceIndexer, build_web_source_indexer
+from src.services.indexing.web import (
+    StagedWebSource,
+    WebSourceIndexer,
+    build_web_source_indexer,
+)
 from src.services.research import (
     ResearchResult,
     ResearchSpec,
@@ -1196,37 +1200,7 @@ async def index(state: ProjectState) -> ProjectState:
     await _index_pending_file_sources(state.project_id)
     # 모델 첫 로드를 루프 밖으로 — _collect_sources와 같은 이유(단일 워커 API 생존).
     indexer = await asyncio.to_thread(_web_indexer_factory)
-    staged = await indexer.load_included(state.project_id)
-    # 증분 색인 — 이미 청크가 있는 자료는 건너뛴다. index_existing은 무조건 INSERT라
-    # 재실행(크래시 재개·리허설 공백의 자료 게이트 재개방 후 재색인)이 같은 자료를
-    # 두 번 색인하면 청크가 중복돼 검색 결과까지 오염된다. 재수집으로 본문이 바뀐
-    # 자료는 잡지 못하는 한계가 있지만, 중복 오염보다 낫다(본문 교체는 드문 경로).
-    already = await _chunked_source_ids(state.project_id)
-    # 색인·RAPTOR는 수 분짜리 단계다 — 자료별/클러스터별 진행을 세부 단계로 발행해
-    # 스테퍼가 "멈춘 것처럼" 보이지 않게 한다(2026-08-07 실사용 보고).
-    usable = [s for s in staged if has_usable_content(s.content_md)]
-    todo = [s for s in usable if s.source_id not in already]
-    if len(todo) < len(usable):
-        logger.info(
-            "indexing.incremental_skip",
-            project_id=str(pid),
-            skipped=len(usable) - len(todo),
-            total=len(usable),
-        )
-    indexed: list[UUID] = [s.source_id for s in usable if s.source_id in already]
-    for i, src in enumerate(todo, start=1):
-        cancel.raise_if_cancelled(pid)  # 자료 단위 취소 지점(파일 색인 루프와 같은 이유)
-        title = f" · {src.title[:24]}" if src.title else ""
-        emit_step(pid, "indexing", f"청킹·임베딩 {i}/{len(todo)}{title}", "started")
-        result = await indexer.index_existing(
-            project_id=state.project_id,
-            source_id=src.source_id,
-            # 색인 직전에도 보일러플레이트 정리 — 필터 도입 전에 저장된 행(구데이터)도
-            # 임베딩 시점엔 깨끗한 본문을 쓰게 한다.
-            content_md=clean_web_markdown(src.content_md),
-        )
-        if result.chunks_created:
-            indexed.append(src.source_id)
+    staged, usable, already, indexed = await _index_missing_web_sources(state.project_id, indexer)
     # 0청크로 끝난 출처(빈 본문·회수 실패 잔재)는 인용될 수 없다 — 채택으로 남기면
     # 전역 인용 번호 자리를 차지해 출처장에 유령 항목이 실린다. 재수집이 본문을
     # 채우면 stage()가 자동 제외를 되돌린다.
@@ -1267,6 +1241,79 @@ async def index(state: ProjectState) -> ProjectState:
     state = await _rehearser(state)
     emit_phase(pid, "indexing", "completed")
     return state.mark_indexed(indexed)
+
+
+async def _index_missing_web_sources(
+    project_id: UUID, indexer: WebSourceIndexer
+) -> tuple[list[StagedWebSource], list[StagedWebSource], set[UUID], list[UUID]]:
+    """채택된 웹·특허 자료 중 청크 없는 것만 색인한다 — (staged, usable, already, indexed).
+
+    증분 색인 — 이미 청크가 있는 자료는 건너뛴다. index_existing은 무조건 INSERT라
+    재실행(크래시 재개·리허설 공백의 자료 게이트 재개방 후 재색인)이 같은 자료를
+    두 번 색인하면 청크가 중복돼 검색 결과까지 오염된다. 재수집으로 본문이 바뀐
+    자료는 잡지 못하는 한계가 있지만, 중복 오염보다 낫다(본문 교체는 드문 경로).
+    """
+    staged = await indexer.load_included(project_id)
+    already = await _chunked_source_ids(project_id)
+    # 색인·RAPTOR는 수 분짜리 단계다 — 자료별/클러스터별 진행을 세부 단계로 발행해
+    # 스테퍼가 "멈춘 것처럼" 보이지 않게 한다(2026-08-07 실사용 보고).
+    usable = [s for s in staged if has_usable_content(s.content_md)]
+    todo = [s for s in usable if s.source_id not in already]
+    if len(todo) < len(usable):
+        logger.info(
+            "indexing.incremental_skip",
+            project_id=str(project_id),
+            skipped=len(usable) - len(todo),
+            total=len(usable),
+        )
+    indexed: list[UUID] = [s.source_id for s in usable if s.source_id in already]
+    for i, src in enumerate(todo, start=1):
+        cancel.raise_if_cancelled(project_id)  # 자료 단위 취소 지점(파일 색인 루프와 같은 이유)
+        title = f" · {src.title[:24]}" if src.title else ""
+        emit_step(project_id, "indexing", f"청킹·임베딩 {i}/{len(todo)}{title}", "started")
+        result = await indexer.index_existing(
+            project_id=project_id,
+            source_id=src.source_id,
+            # 색인 직전에도 보일러플레이트 정리 — 필터 도입 전에 저장된 행(구데이터)도
+            # 임베딩 시점엔 깨끗한 본문을 쓰게 한다.
+            content_md=clean_web_markdown(src.content_md),
+        )
+        if result.chunks_created:
+            indexed.append(src.source_id)
+    return staged, usable, already, indexed
+
+
+async def index_missing_sources(project_id: UUID) -> dict[str, int]:
+    """본문은 있는데 청크가 없는 채택 자료만 색인한다 — 완료된 보고서에도 쓰는 증분 색인.
+
+    2026-09-16 운영 전수 조사: 8/10~8/12 프로젝트 셋에서 회수된 웹 자료 33건·업로드 2건이
+    0청크로 남아 작성기가 본 적이 없었다(당시 색인 크래시 사고의 잔재 — 실패 자료를 다시
+    색인하는 경로도, 0청크를 알리는 표시도 없어 그대로 묻혔다). '다시 열기'로도 되지만
+    게이트·리허설·재조립까지 다 거치므로, 색인만 채우는 문을 따로 둔다. RAPTOR 트리는
+    다시 만들지 않는다(수백 콜) — 새 청크는 리프 검색으로 바로 근거가 된다.
+    앱 프로세스 안에서 돌아야 한다(임베딩 모델·설정이 그 안에 있다).
+
+    반환: indexed=새로 청크가 생긴 자료 수, remaining=본문은 있는데 여전히 0청크인 웹 자료 수.
+    """
+    before = await _chunked_source_ids(project_id)
+    await _index_pending_file_sources(project_id)
+    indexer = await asyncio.to_thread(_web_indexer_factory)
+    _staged, usable, _already, _indexed = await _index_missing_web_sources(project_id, indexer)
+    after = await _chunked_source_ids(project_id)
+    new_ids = after - before
+    remaining = [s.source_id for s in usable if s.source_id not in after]
+    if new_ids:
+        # 청크 구성이 변했다 — 리허설 캐시 무효(런 색인 단계와 같은 규칙).
+        from src.services.retrieval.rehearsal import bump_index_version
+
+        await bump_index_version(project_id)
+    logger.info(
+        "reindex.done",
+        project_id=str(project_id),
+        n_indexed=len(new_ids),
+        n_remaining=len(remaining),
+    )
+    return {"indexed": len(new_ids), "remaining": len(remaining)}
 
 
 async def _index_pending_file_sources(project_id: UUID) -> None:

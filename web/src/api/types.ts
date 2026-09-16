@@ -249,6 +249,9 @@ export const SourceSchema = z.object({
   size_bytes: z.number().int().optional(),
   page_count: z.number().int().optional(),
   n_chunks: z.number().int().optional(),
+  /** 본문이 회수됐는가(웹은 정리 후 분량, 파일은 조각 유무). 본문은 있는데 n_chunks가 0이면
+   * '색인 안 됨' - 작성기가 본 적 없는 자료다(2026-09-16 전수 조사 35건). */
+  has_content: z.boolean().optional(),
 });
 export type Source = z.infer<typeof SourceSchema>;
 

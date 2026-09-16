@@ -1614,6 +1614,59 @@ async def collect_more(
     return {"started": True, "running": True, "reopen_gate": reopen_gate}
 
 
+REINDEX_JOB = "reindex"
+
+
+@router.post("/{project_id}/sources/reindex", status_code=status.HTTP_202_ACCEPTED)
+async def reindex_sources(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    current_user: Annotated[User, Depends(require_writer)],
+) -> dict[str, Any]:
+    """본문은 있는데 색인이 안 된 채택 자료를 다시 색인한다 — 완료된 보고서에도.
+
+    2026-09-16 운영 전수 조사: 8/10~8/12 프로젝트 셋에서 회수된 웹 자료 33건·업로드 2건이
+    0청크로 남아 작성기가 본 적이 없었다(당시 색인 크래시 사고 잔재). '다시 열기' 없이
+    색인만 채운다 — 리허설·작성·재조립은 안 돈다. 새 근거는 미반영 카드가 잡아
+    '목차대로 갱신'으로 이어진다. 같은 프로젝트에 이미 돌고 있으면 거절(started=false).
+    """
+    from src.services.jobs import start_job
+    from src.workflows.stages import index_missing_sources
+
+    project = await _get_authorized_project(project_id, session, current_user)
+
+    async def _body(job) -> None:
+        job.current = "색인 안 된 자료 확인 중"
+        result = await index_missing_sources(project.id)
+        job.done = int(result.get("indexed", 0))
+        job.total = job.done + int(result.get("remaining", 0))
+        job.current = f"색인 {job.done}건 완료"
+        if result.get("remaining"):
+            job.failures["remaining"] = f"본문은 있는데 여전히 0청크인 자료 {result['remaining']}건"
+
+    started = start_job(project.id, REINDEX_JOB, _body)
+    if started is None:
+        return {"started": False, "running": True}
+    logger.info("reindex.started", project_id=str(project.id))
+    return {"started": True, "running": True}
+
+
+@router.get("/{project_id}/sources/reindex")
+async def reindex_status(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    current_user: Annotated[User, Depends(get_current_active_user)],
+) -> dict[str, Any]:
+    """다시 색인 작업의 진행 — 화면이 돌고 있는 동안 폴링한다."""
+    from src.services.jobs import get_job
+
+    project = await _get_authorized_project(project_id, session, current_user)
+    job = get_job(project.id, REINDEX_JOB)
+    if job is None:
+        return {"kind": REINDEX_JOB, "running": False, "total": 0, "done": 0, "current": ""}
+    return job.as_dict()
+
+
 @router.post("/{project_id}/rewrite-batch", status_code=status.HTTP_202_ACCEPTED)
 async def rewrite_batch(
     project_id: UUID,
@@ -1966,12 +2019,16 @@ MAX_SOURCE_UPLOAD_BYTES = settings.max_upload_bytes  # 단일 진실 = config(20
 _FILE_SOURCE_LABEL = {"upload": "업로드 파일", "library": "라이브러리 자료"}
 
 
-def _to_source_item(row: ProjectSource) -> SourceItemRead:
+def _to_source_item(row: ProjectSource, *, n_chunks: int | None = None) -> SourceItemRead:
     """project_sources 행 → 자료 검토 페이지용 항목.
 
     web_search는 수집 원문(metadata.content_md) 발췌를 미리보기로, 파일 소스(upload·library)는
     색인된 조각 수를 근거(has_content)로 삼는다 — 파일은 파싱·청킹돼 chunks에만 저장되고
     metadata엔 원문을 두지 않는다.
+
+    n_chunks: 웹·특허 자료의 실제 청크 수(목록 조회가 chunks를 세어 넘긴다). None이면
+    미상 — 본문이 있는데 0이면 '색인 안 됨'이라 화면이 다시 색인을 권한다(2026-09-16
+    전수 조사: 회수는 됐는데 색인이 안 된 자료가 세 프로젝트에 35건, 화면엔 정상으로 보였다).
     """
     from src.workflows.stages import _source_preview, has_usable_content, relevance_excerpt
 
@@ -2026,6 +2083,7 @@ def _to_source_item(row: ProjectSource) -> SourceItemRead:
         if usable
         else None,
         has_content=usable,
+        n_chunks=n_chunks,
         created_at=row.created_at,
         # 웹은 색인 전에도 수집이 준 page_age에서 연도를 파생해 보여준다(2026-08-17)
         published_year=meta.get("published_year") or year_from_page_age(meta.get("page_age")),
@@ -2043,6 +2101,10 @@ async def list_project_sources(
     수집(collect)이 스테이징한 전 출처 + 사용자가 추가한 파일 소스를 돌려준다
     (제외분 포함 — is_included로 구분).
     """
+    from sqlalchemy import func
+
+    from src.db.models.chunk import Chunk
+
     project = await _get_authorized_project(project_id, session, current_user)
     rows = (
         (
@@ -2055,7 +2117,18 @@ async def list_project_sources(
         .scalars()
         .all()
     )
-    return [_to_source_item(row) for row in rows]
+    # 자료별 실제 청크 수 — 웹·특허는 metadata에 조각 수가 없어 '회수됐는데 색인 안 됨'을
+    # 화면이 가를 수 없었다. 한 번의 group by로 센다.
+    counted = dict(
+        (
+            await session.execute(
+                select(Chunk.source_id, func.count())
+                .where(Chunk.project_id == project.id, Chunk.track == "content")
+                .group_by(Chunk.source_id)
+            )
+        ).all()
+    )
+    return [_to_source_item(row, n_chunks=int(counted.get(row.id, 0))) for row in rows]
 
 
 @router.patch("/{project_id}/sources/{source_id}", response_model=SourceItemRead)

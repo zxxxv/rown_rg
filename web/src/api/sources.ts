@@ -79,6 +79,7 @@ function toLegacySource(projectId: string, s: SourceItem): Source {
     size_bytes: s.size_bytes ?? undefined,
     page_count: s.page_count ?? undefined,
     n_chunks: s.n_chunks ?? undefined,
+    has_content: s.has_content,
   };
 }
 
@@ -212,6 +213,48 @@ export function useCollectMore(projectId: string) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: sourceKeys.list(projectId) });
     },
+  });
+}
+
+// ─── 색인 안 된 자료 다시 색인 ───
+// 회수는 됐는데 청크가 0인 자료는 작성기가 본 적이 없다(2026-09-16 운영 전수 조사: 세
+// 프로젝트 35건). '다시 열기' 없이 색인만 채운다 - 리허설·작성·재조립은 안 돈다.
+
+export const ReindexStatusSchema = z.object({
+  running: z.boolean(),
+  total: z.number().int().default(0),
+  done: z.number().int().default(0),
+  current: z.string().default(""),
+  failures: z.record(z.string(), z.string()).default({}),
+});
+export type ReindexStatus = z.infer<typeof ReindexStatusSchema>;
+
+export function useReindexSources(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: [...sourceKeys.list(projectId), "reindex"],
+    mutationFn: () =>
+      apiClient.post<{ started: boolean; running: boolean }>(
+        `projects/${projectId}/sources/reindex`,
+        {
+          json: {},
+        },
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...sourceKeys.list(projectId), "reindex-status"] });
+    },
+  });
+}
+
+export function useReindexStatus(projectId: string, enabled: boolean, pollMs: number) {
+  return useQuery({
+    queryKey: [...sourceKeys.list(projectId), "reindex-status"],
+    queryFn: async () =>
+      ReindexStatusSchema.parse(
+        await apiClient.get<unknown>(`projects/${projectId}/sources/reindex`),
+      ),
+    enabled: enabled && Boolean(projectId),
+    refetchInterval: (query) => (query.state.data?.running ? pollMs : false),
   });
 }
 
