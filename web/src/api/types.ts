@@ -308,6 +308,8 @@ export const EvidenceInfoSchema = z.object({
   scarce: z.boolean().default(false),
   /** 분할 계획이 무너져 단일 호출로 쓴 절 - 짧고 인용이 얇다(재작성 권장 신호) */
   plan_failed: z.boolean().default(false),
+  /** 배정 에이전트의 필수 산출물 중 보강 뒤에도 본문에 없는 것 - 핵심 포인트 명시·재작성 근거 */
+  outputs_missing: z.array(z.string()).default([]),
 });
 
 /** 작성 뒤 결정층이 이 절에 한 일 - 지운 것은 실물까지 보여 준다(조용한 삭제 금지) */
@@ -353,7 +355,12 @@ export const SectionContentResponseSchema = z.object({
   level: z.number().int().min(1).max(4),
   citations: z.array(SectionCitationSchema).default([]),
   /** 근거 부족으로 분량 목표를 내린 절인지 - 본문에는 쓰지 않고 화면에서만 표시 */
-  evidence: EvidenceInfoSchema.default({ count: null, scarce: false, plan_failed: false }),
+  evidence: EvidenceInfoSchema.default({
+    count: null,
+    scarce: false,
+    plan_failed: false,
+    outputs_missing: [],
+  }),
   /** 작성 뒤 결정층 처리 내역 - 옛 절은 기록이 없어 전부 빈 값 */
   processing: ProcessingInfoSchema.default({
     cumulative: false,

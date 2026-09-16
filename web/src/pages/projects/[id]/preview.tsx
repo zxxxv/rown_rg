@@ -1757,6 +1757,19 @@ function SectionView({
         </div>
       ) : null}
 
+      {data.evidence.outputs_missing.length > 0 ? (
+        // 담당 에이전트의 필수 산출물(TOWS 표·소결 등)이 보강 재생성 뒤에도 없다 - 이 절은
+        // 계약을 다 채우지 못한 채 실렸다(2026-09-16 SWOT 절 실측). 사람이 알아야 고른다.
+        <div className="flex items-center gap-1.5 border-b border-fg-warning/30 bg-bg-warning px-6 py-2.5">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-fg-warning" aria-hidden />
+          <p className="text-xs text-fg">
+            필수 산출물 누락 - {data.evidence.outputs_missing.join(", ")}. 담당 에이전트가 요구하는
+            산출물인데 본문에 없습니다. 핵심 포인트에 적어 다시 쓰거나, 필요 없으면 에이전트의
+            산출물 목록을 줄이세요.
+          </p>
+        </div>
+      ) : null}
+
       <ProcessingNotes processing={data.processing} />
 
       {qaWarnings.length > 0 ? (

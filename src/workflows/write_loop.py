@@ -50,6 +50,7 @@ from src.services.generation.cumulative import (
 )
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
+from src.services.generation.outputs import missing_outputs, outputs_for_section, outputs_note
 from src.services.generation.split_writer import (
     _entities_introduced,
     _numbers_used,
@@ -372,6 +373,9 @@ async def run_write_loop(
         label = _step_label(section)
         emit_step(pid, "writing", label, "started")
         ctx = build_writer_context(section, analyst_catalog, rules)
+        # 배정 에이전트의 필수 산출물 계약 — 파트 계획이 소주제를 두고, 작성 뒤 게이트가
+        # 있는지 본다(2026-09-16: 페르소나의 "TOWS 표 (필수)"를 어느 단계도 확인하지 않았다).
+        required_outputs = outputs_for_section(section, analyst_catalog)
         note = design_plan_note(state, section)
         if note:
             # 설계 검토에서 승인된 실행 계획 — 게이트가 보여준 계획대로 쓰게 하는 계약.
@@ -689,6 +693,7 @@ async def run_write_loop(
                     plan_hint=design_writing_plan(state, section),
                     prior_stack=prior_msgs,
                     repair_extra=repair_extra,
+                    required_outputs=required_outputs,
                 )
                 if split_draft is not None:
                     return [split_draft]
@@ -817,6 +822,45 @@ async def run_write_loop(
                 )
                 if better:
                     cset = kp_set
+        if cset.survivors and required_outputs and settings.write_outputs_retry:
+            # 필수 산출물 게이트(결정적, 1회) — 페르소나가 요구한 표·구조도·소결이 본문에
+            # 없으면 그 이름을 지시로 얹어 다시 쓴다. 덜 빠진 쪽만 채택하고, 그래도 남으면
+            # 절 meta에 남겨 화면이 알린다(2026-09-16 SWOT 절: TOWS·이슈 트리·소결 전부 누락).
+            missed_out = missing_outputs(cset.survivors[0].draft.content, required_outputs)
+            if missed_out:
+                emit_step(pid, "writing", f"{label} (필수 산출물 보강)", "started")
+                ctx = replace(
+                    ctx,
+                    guidance="\n\n".join(x for x in (ctx.guidance, outputs_note(missed_out)) if x),
+                )
+                out_drafts = [
+                    d.model_copy(update={"content": _normalize(d.content)})
+                    for d in await _generate(base_temperature=RETRY_TEMPERATURE)
+                ]
+                out_set = gate_candidates(
+                    section.section_id, out_drafts, chunks, min_chars=min_chars, max_chars=max_chars
+                )
+                better = bool(out_set.survivors) and len(
+                    missing_outputs(out_set.survivors[0].draft.content, required_outputs)
+                ) < len(missed_out)
+                emit_step(
+                    pid,
+                    "writing",
+                    f"{label} (필수 산출물 보강)",
+                    "completed" if better else "failed",
+                )
+                if better:
+                    cset = out_set
+                still = missing_outputs(cset.survivors[0].draft.content, required_outputs)
+                section_meta[section.section_id]["outputs_retried"] = [o.name for o in missed_out]
+                if still:
+                    section_meta[section.section_id]["outputs_missing"] = [o.name for o in still]
+                    logger.warning(
+                        "write_loop.outputs_missing",
+                        project_id=str(pid),
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        missing=[o.name for o in still],
+                    )
         if not cset.survivors:
             # 재시도까지 전멸 — 침묵하면 빈 절이 '완성' 뒤에 숨는다(2026-08-13 실사고:
             # 6.1 빈 절·7.1 토막이 completed로 마감). 실패 사실·사유를 절 meta에 남겨

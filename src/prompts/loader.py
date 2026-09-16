@@ -15,6 +15,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from src.prompts.outputs import RequiredOutput, derive_required_outputs
+
 _ROOT = Path(__file__).parent
 _ANALYSTS_DIR = _ROOT / "agentic" / "analysts"
 _PRESETS_DIR = _ROOT / "presets"
@@ -47,6 +49,17 @@ class AnalystSpec(BaseModel):
     # 선택 화면이 "누구 것인지"를 보여줘야 같은 이름 둘을 구분할 수 있다.
     shared: bool = False
     owner_name: str | None = None
+    # 필수 산출물 계약(prompts/outputs.py). JSON이 명시하면 정본, 비어 있으면 프롬프트의
+    # '## 핵심 산출물' 목록에서 파생한다 — 설계 브리프·파트 계획·작성 후 게이트가 읽는다.
+    required_outputs: list[RequiredOutput] = []
+
+
+def with_required_outputs(spec: AnalystSpec) -> AnalystSpec:
+    """명시된 계약이 없으면 프롬프트에서 파생해 채운다(없으면 빈 목록 그대로)."""
+    if spec.required_outputs:
+        return spec
+    derived = derive_required_outputs(spec.prompt)
+    return spec.model_copy(update={"required_outputs": derived}) if derived else spec
 
 
 class PresetSection(BaseModel):
@@ -135,7 +148,7 @@ def catalog_file_stat(kind: str, ref: str) -> tuple[int, float] | None:
 def list_analysts() -> list[AnalystSpec]:
     """분석 에이전트 전체(21종)를 _index.json 순서대로 읽는다."""
     return [
-        AnalystSpec.model_validate_json(path.read_text(encoding="utf-8"))
+        with_required_outputs(AnalystSpec.model_validate_json(path.read_text(encoding="utf-8")))
         for path in _indexed_files(_ANALYSTS_DIR)
     ]
 

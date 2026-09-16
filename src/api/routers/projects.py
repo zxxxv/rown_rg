@@ -3949,6 +3949,7 @@ def _evidence_info(row: Section) -> EvidenceInfo:
         count=count if isinstance(count, int) else None,
         scarce=_is_evidence_scarce(meta),
         plan_failed=bool(meta.get("plan_failed")),
+        outputs_missing=_str_list(meta.get("outputs_missing"), limit=12),
     )
 
 

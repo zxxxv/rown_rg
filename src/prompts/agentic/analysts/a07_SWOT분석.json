@@ -12,5 +12,52 @@
     "max_chars": 30000,
     "pages": "15~20"
   },
-  "builtIn": true
+  "builtIn": true,
+  "required_outputs": [
+    {
+      "name": "SWOT 요인 도출(강점·약점·기회·위협 항목별 근거)",
+      "kind": "table",
+      "keywords": [
+        "SWOT",
+        "강점",
+        "약점",
+        "기회",
+        "위협"
+      ]
+    },
+    {
+      "name": "Cross-SWOT(TOWS) 전략 도출 표(SO·ST·WO·WT)",
+      "kind": "table",
+      "keywords": [
+        "TOWS",
+        "Cross-SWOT",
+        "교차 전략",
+        "SO 전략",
+        "ST 전략",
+        "WO 전략",
+        "WT 전략",
+        "교차전략"
+      ]
+    },
+    {
+      "name": "핵심 이슈 → 해결 방향 이슈 트리",
+      "kind": "chart",
+      "keywords": [
+        "이슈 트리",
+        "Issue Tree",
+        "핵심 이슈",
+        "핵심 과제"
+      ]
+    },
+    {
+      "name": "소결(핵심 이슈 통합 해결 대안)",
+      "kind": "heading",
+      "keywords": [
+        "소결",
+        "종합 시사점",
+        "시사점 및 제언",
+        "결론"
+      ]
+    }
+  ]
 }

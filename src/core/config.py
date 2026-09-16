@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     # n=1에서 정적 게이트 HARD 전멸 시 절 단위 1회 재생성. 없으면 그 절이 비고
     # 조립의 structure_complete가 렌더를 통째로 스킵한다.
     write_retry_on_empty: bool = True
+    # 배정 에이전트의 필수 산출물(TOWS 표·소결 등)이 본문에 없으면 절 단위 1회 보강 재생성.
+    # 재생성본이 덜 빠질 때만 교체하고, 그래도 없으면 절 meta(outputs_missing)로 화면에 남긴다.
+    write_outputs_retry: bool = True
     # 절 단위 병렬 작성 동시성 상한(세마포어). 절끼리는 의존성이 없어 병렬이 안전하고,
     # 상한은 LLM 레이트리밋 보호다 — 429가 잦으면 낮춘다(.env WRITE_SECTION_CONCURRENCY).
     # 절 내부의 분할 파트는 문맥 연결 때문에 여전히 직렬이다.
