@@ -28,6 +28,7 @@ from src.core import app_settings
 from src.core.clock import now
 from src.core.config import settings
 from src.core.exceptions import IncompleteReportError
+from src.core.source_roles import cap_prior_draft, partition_review_memos
 from src.core.state import ProjectState
 from src.core.types import SectionPlan, SourceRef, SourceType
 from src.services.generation.planner import plan_from_outline, plan_sections
@@ -1648,6 +1649,10 @@ async def _rehearse(state: ProjectState, *, quiet: bool = False) -> ProjectState
         label = f"{section.chapter_number}.{section.section_number} {section.title}"
         _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "started")
         chunks = await retrieve(section)
+        # 작성과 같은 자료 역할 처리 — 의견서는 근거가 아니고 이전 판은 캡한다. 리허설이
+        # 이걸 안 하면 "근거 충분"이 이전 판·의견서로 채워진 거짓 안심이 된다.
+        chunks, _memos = partition_review_memos(chunks)
+        chunks = cap_prior_draft(chunks)
         citable = [c for c in chunks if not c.is_summary]
         # 분량 목표가 없어 기본 창(200~4,000자)으로 떨어진 절은 '목표 없음'으로 본다 —
         # 200자를 목표로 읽으면 근거 1건에도 ok 밴드가 나와 근거 공백 감지가 꺼진다.

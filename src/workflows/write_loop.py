@@ -23,6 +23,7 @@ from src.core.builds_on import parse_ref
 from src.core.citations import numbers_in_order
 from src.core.config import settings
 from src.core.section_plan import dump_section_plan, load_section_plan
+from src.core.source_roles import cap_prior_draft, partition_review_memos, review_memo_note
 from src.core.state import ProjectState
 from src.core.table_to_chart import convert_tables_to_charts
 from src.core.types import (
@@ -395,6 +396,19 @@ async def run_write_loop(
             if chain_note:
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, chain_note) if x))
         chunks = await retrieve(search_plan)
+        # 자료 역할(core/source_roles): 검토 의견서는 근거가 아니라 요구사항 — 근거팩에서
+        # 빼고 지시로만 싣는다. 이전 판 보고서는 비중을 캡한다(자기 인용 38% 실측).
+        chunks, memos = partition_review_memos(chunks)
+        chunks = cap_prior_draft(chunks)
+        if memos:
+            memo_note = review_memo_note(memos)
+            if memo_note:
+                ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, memo_note) if x))
+                section_meta_extra = {"review_memo_chunks": len(memos)}
+            else:
+                section_meta_extra = {}
+        else:
+            section_meta_extra = {}
         if section.builds_on:
             # 사실 대장 주입 — 앞 배치가 적립한 확정값을 구조화된 형태로 싣는다.
             # 서술 요약으로 잇는 실험은 무근거 +39% 순손해였다(services/ledger 참조).
@@ -441,6 +455,8 @@ async def run_write_loop(
             # 프롬프트에 실린 인용 가능 청크를 그 순서 그대로 남긴다(작성기의 [n] 번호 = 여기 i+1).
             # 인용된 것만 남기면 "봤는데 안 쓴 근거"와 "안 보고 쓴 주장"을 구분할 수 없다.
             "pool_chunk_ids": [str(c.chunk_id) for c in chunks if not c.is_summary],
+            # 검토 의견서를 지시로 실었으면 그 흔적 — 근거팩엔 없으니 여기서만 보인다.
+            **section_meta_extra,
         }
         ctx = scaled
 

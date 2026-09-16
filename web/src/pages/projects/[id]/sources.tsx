@@ -16,7 +16,7 @@ import {
   useReindexStatus,
   useUploadProjectSource,
 } from "@/api/sources";
-import type { Source } from "@/api/types";
+import { SOURCE_ROLE_LABELS, type Source, type SourceRole } from "@/api/types";
 import { SourceCard } from "@/components/data-display/SourceCard";
 import { EmptyState } from "@/components/feedback/EmptyState";
 import { LoadingSkeleton } from "@/components/feedback/LoadingSkeleton";
@@ -416,7 +416,13 @@ export default function SourcesPage() {
             <LibraryTreePanel projectId={projectId} />
             <div className="flex flex-col gap-2">
               <UploadDropzone onFiles={handleFiles} uploading={transferring} />
-              <FileSourceRows items={fileItems} onDelete={canDelete ? handleDelete : undefined} />
+              <FileSourceRows
+                items={fileItems}
+                onDelete={canDelete ? handleDelete : undefined}
+                onRoleChange={
+                  canCurate ? (s, role) => patchSource.mutate({ sid: s.id, role }) : undefined
+                }
+              />
             </div>
           </div>
         </section>
@@ -724,7 +730,16 @@ function fileFacts(s: Source): string {
 
 onDelete가 있으면(검토 중) 삭제 버튼을 붙인다 - 삭제는 색인 청크까지 제거되며,
 작성 시작 후엔 백엔드가 거부한다. 검토 종료 후엔 읽기 전용 나열. */
-function FileSourceRows({ items, onDelete }: { items: Source[]; onDelete?: (s: Source) => void }) {
+function FileSourceRows({
+  items,
+  onDelete,
+  onRoleChange,
+}: {
+  items: Source[];
+  onDelete?: (s: Source) => void;
+  /** 자료 역할 바꾸기 - 검토 중이거나 실행이 멈춰 있을 때만 준다 */
+  onRoleChange?: (s: Source, role: SourceRole) => void;
+}) {
   if (items.length === 0) return null;
   return (
     <ul className="flex flex-col gap-1">
@@ -738,6 +753,37 @@ function FileSourceRows({ items, onDelete }: { items: Source[]; onDelete?: (s: S
             <span className="truncate text-sm text-fg">{s.title}</span>
             <span className="truncate text-[11px] text-fg-tertiary">{fileFacts(s)}</span>
           </div>
+          {/* 자료 역할 - 이전 판 보고서·검토 의견서를 1차 자료와 같은 등급으로 넣으면
+              보고서가 자기 이전 판을 인용한다(2026-09-16 실측 38%). 파일명으로 자동
+              제안된 값은 '자동'으로 표시해 사람이 확인하게 한다. */}
+          {onRoleChange ? (
+            <select
+              className="h-7 shrink-0 rounded border border-border bg-bg px-1.5 text-xs text-fg"
+              value={s.role ?? "primary"}
+              onChange={(e) => onRoleChange(s, e.target.value as SourceRole)}
+              aria-label={`${s.title} 자료 역할`}
+              title="1차 자료는 그대로 인용, 이전 판 보고서는 비중을 줄이고 절 번호를 옮기지 않으며, 검토 의견서는 근거가 아니라 요구사항으로만 씁니다"
+            >
+              {(Object.keys(SOURCE_ROLE_LABELS) as SourceRole[]).map((r) => (
+                <option key={r} value={r}>
+                  {SOURCE_ROLE_LABELS[r]}
+                </option>
+              ))}
+            </select>
+          ) : s.role && s.role !== "primary" ? (
+            <Badge variant="outline" className="shrink-0 text-xs font-normal">
+              {SOURCE_ROLE_LABELS[s.role]}
+            </Badge>
+          ) : null}
+          {s.role_auto ? (
+            <Badge
+              variant="secondary"
+              className="shrink-0 text-xs font-normal"
+              title="파일명으로 자동 제안된 역할입니다 - 맞는지 확인하세요"
+            >
+              자동
+            </Badge>
+          ) : null}
           {s.indexing ? (
             <Badge variant="secondary" className="shrink-0 text-xs font-normal">
               색인 중

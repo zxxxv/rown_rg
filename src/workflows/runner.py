@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.clock import now as clock_now
 from src.core.config import settings
 from src.core.section_plan import SECTION_PLAN_KEY, config_with_plan
+from src.core.source_roles import role_of_meta
 from src.core.state import ProjectState
 from src.core.types import ProjectStage, ReviewGate, SectionPlan, SourceRef, SourceType
 from src.db.models.project import Project
@@ -989,6 +990,7 @@ def _source_ref_from_row(row: ProjectSource) -> SourceRef:
         if usable
         else None,
         has_content=usable or file_backed,
+        role=role_of_meta(meta),
     )
 
 

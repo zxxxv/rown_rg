@@ -580,24 +580,33 @@ async def _with_source_titles(chunks: list[RetrievedChunk]) -> list[RetrievedChu
     try:
         from sqlalchemy import select
 
+        from src.core.source_roles import role_of_meta
         from src.db.models.project_source import ProjectSource
         from src.db.session import async_session_maker
 
         async with async_session_maker() as session:
             rows = (
                 await session.execute(
-                    select(ProjectSource.id, ProjectSource.title, ProjectSource.url).where(
-                        ProjectSource.id.in_(ids)
-                    )
+                    select(
+                        ProjectSource.id,
+                        ProjectSource.title,
+                        ProjectSource.url,
+                        ProjectSource.metadata_,
+                    ).where(ProjectSource.id.in_(ids))
                 )
             ).all()
-        titles = {sid: (title or url or "") for sid, title, url in rows}
+        titles = {sid: (title or url or "") for sid, title, url, _meta in rows}
+        # 자료 역할도 같은 쿼리로 — 이전 판 보고서·검토 의견서는 프롬프트·결정층이 다르게 다룬다.
+        roles = {sid: role_of_meta(meta) for sid, _t, _u, meta in rows}
     except Exception:
         logger.warning("section_retriever.titles_failed", exc_info=True)
         return chunks
     return [
-        c.model_copy(update={"source_title": titles.get(c.source_id, "")})
-        if titles.get(c.source_id)
-        else c
+        c.model_copy(
+            update={
+                "source_title": titles.get(c.source_id, "") or c.source_title,
+                "source_role": roles.get(c.source_id, "primary"),
+            }
+        )
         for c in chunks
     ]

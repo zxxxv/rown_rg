@@ -2150,6 +2150,7 @@ def _to_source_item(row: ProjectSource, *, n_chunks: int | None = None) -> Sourc
     미상 — 본문이 있는데 0이면 '색인 안 됨'이라 화면이 다시 색인을 권한다(2026-09-16
     전수 조사: 회수는 됐는데 색인이 안 된 자료가 세 프로젝트에 35건, 화면엔 정상으로 보였다).
     """
+    from src.core.source_roles import role_of_meta
     from src.workflows.stages import _source_preview, has_usable_content, relevance_excerpt
 
     meta = row.metadata_ or {}
@@ -2185,6 +2186,8 @@ def _to_source_item(row: ProjectSource, *, n_chunks: int | None = None) -> Sourc
             n_chunks=chunks,
             created_at=row.created_at,
             published_year=meta.get("published_year"),
+            role=role_of_meta(meta),
+            role_auto=bool(meta.get("role_auto")),
         )
     content_md = meta.get("content_md") or ""
     usable = has_usable_content(content_md)
@@ -2270,8 +2273,20 @@ async def update_project_source(
     ).scalar_one_or_none()
     if row is None:
         raise NotFoundError(message="자료를 찾을 수 없습니다", code="SOURCE_NOT_FOUND")
-    changed = row.is_included != data.is_included
-    row.is_included = data.is_included
+    if data.role is not None:
+        from src.core.source_roles import SOURCE_ROLES
+
+        if data.role not in SOURCE_ROLES:
+            raise ValidationError(message="알 수 없는 자료 역할", code="SOURCE_ROLE_INVALID")
+        # 역할 지정은 사람의 판정이다 — 자동 제안 표시(role_auto)를 지운다. 검색 결과
+        # 자체는 안 바뀌고(같은 청크) 작성이 다르게 다루므로 리허설 캐시는 그대로 둔다.
+        meta = dict(row.metadata_ or {})
+        meta["role"] = data.role
+        meta.pop("role_auto", None)
+        row.metadata_ = meta
+    changed = data.is_included is not None and row.is_included != data.is_included
+    if data.is_included is not None:
+        row.is_included = data.is_included
     await session.flush()
     if changed:
         # 채택 토글은 검색 결과를 바꾼다(검색 SQL이 제외분을 거른다) — 리허설 캐시
@@ -2538,6 +2553,17 @@ async def upload_project_source(
     # 타임아웃에 걸려 '실패'로 보인다(실제로는 뒤에서 끝나 있었다). 자리 행을 먼저
     # 돌려주고 색인은 뒤에서 돈다.
     row = await _placeholder_source(session, source)
+    # 자료 역할 자동 제안 — 파일명에 '의견서'·'v1'·'수정본'이 있으면 검토 의견서·이전 판
+    # 보고서로 표시한다(사람이 화면에서 바꾼다). 1차 자료와 같은 등급으로 들어가면 보고서가
+    # 자기 이전 판을 인용한다(2026-09-16 실측 38%).
+    from src.core.source_roles import infer_role_from_filename
+
+    inferred = infer_role_from_filename(safe_name)
+    if inferred is not None:
+        meta = dict(row.metadata_ or {})
+        meta["role"] = inferred
+        meta["role_auto"] = True
+        row.metadata_ = meta
     if project.status in _INDEX_DEFER_STATUSES:
         # 실행 전 업로드는 색인을 런의 색인 단계로 미룬다(2026-08-20 사용자 결정 —
         # 색인의 소유자를 한 곳으로). 업로드는 파일 저장만으로 즉시 끝나고, 파싱·

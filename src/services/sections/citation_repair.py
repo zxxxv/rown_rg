@@ -203,14 +203,20 @@ def _pick_target(
     unit: str,
     cited_locally: Mapping[UUID, int],
     texts: Mapping[UUID, str],
+    deprioritized: frozenset[UUID] = frozenset(),
 ) -> UUID:
-    """후보가 여럿일 때 — 이 절이 이미 인용한 청크, 그다음 문장과 어휘가 가장 겹치는 청크."""
+    """후보가 여럿일 때 — 1차 자료 > 이 절이 이미 인용한 청크 > 문장과 어휘가 가장 겹치는 청크.
+
+    deprioritized(이전 판 보고서 청크)는 같은 수치를 가진 1차 자료가 있으면 언제나 진다 —
+    보고서가 자기 이전 판을 근거로 인용하는 순환을 결정층이 부추기지 않게(2026-09-16).
+    """
     if len(candidates) == 1:
         return candidates[0]
     unit_tokens = _weighted_tokens(MARK_RE.sub(" ", unit))
     return max(
         candidates,
         key=lambda cid: (
+            cid not in deprioritized,
             cid in cited_locally,
             token_similarity(unit_tokens, _weighted_tokens(texts.get(cid, ""))),
         ),
@@ -230,14 +236,17 @@ def repair_citations(
     *,
     extra_pool: Mapping[UUID, str] | None = None,
     source_of: Mapping[UUID, UUID] | None = None,
+    deprioritize: set[UUID] | frozenset[UUID] | None = None,
 ) -> RepairOutcome:
     """수치 문장의 마커를 인용 청크 실재 여부로 대조해 3상태로 처리한다.
 
     pool은 이 절의 근거팩(작성기 프롬프트 순서 = 로컬 번호), extra_pool은 앞 절이
     인용한 청크(팩 뒤에 이어 붙은 번호를 받는다), source_of는 청크→자료 매핑(후보의
-    '유일'과 '같은 자료' 판정에 쓴다 — 없으면 청크 단위로 본다).
+    '유일'과 '같은 자료' 판정에 쓴다 — 없으면 청크 단위로 본다). deprioritize는 후보가
+    갈릴 때 뒤로 미는 청크(이전 판 보고서).
     """
     chunk_of = _local_chunk_map(content, cited_chunk_ids)
+    behind = frozenset(deprioritize or ())
     if not chunk_of or not pool or _has_ghost_numbers(content, chunk_of):
         return RepairOutcome(content, list(cited_chunk_ids))
     extra = {cid: text for cid, text in (extra_pool or {}).items() if cid not in pool}
@@ -322,7 +331,7 @@ def repair_citations(
         if not anchors and len(groups) > 1:
             held.extend(missing)  # 보류 — 짧은 수치 조합이 여러 자료에 있어 결정 불가
             continue
-        target = _pick_target(candidates, unit, local_of_chunk, search)
+        target = _pick_target(candidates, unit, local_of_chunk, search, behind)
         local = _local_for(target)
         new_unit = _ONE_SOURCE_MARK_RE.sub(f"(출처 {local})", unit, count=1)
         if new_unit != unit and unit in out:

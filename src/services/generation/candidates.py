@@ -20,6 +20,7 @@ from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core.citations import numbers_in_order
 from src.core.config import settings
+from src.core.source_roles import prompt_note_for_role
 from src.core.types import RetrievedChunk, SectionDraft, SectionPlan
 from src.services.generation.effort import write_effort
 from src.services.generation.writer_context import WriterContext, build_writer_context
@@ -38,7 +39,10 @@ def _source_label(chunk: RetrievedChunk) -> str:
     '미상'을 달면 라벨이 소음이 된다.
     """
     year = f"{chunk.published_year}년 발간" if chunk.published_year else ""
-    parts = [p for p in [chunk.source_title, year, " > ".join(chunk.header_path)] if p]
+    # 자료 역할 표기 — 이전 판 보고서의 절 번호가 우리 목차로 옮겨 오는 것을 막는다
+    # (2026-09-16 실측: "4.1절 사업성 분석" 참조 4문장이 이전 판·의견서 번호였다).
+    role_note = prompt_note_for_role(chunk.source_role)
+    parts = [p for p in [chunk.source_title, year, " > ".join(chunk.header_path), role_note] if p]
     return f" ({' · '.join(parts)})" if parts else ""
 
 
@@ -83,7 +87,9 @@ def _build_prompt(
         for i, ch in enumerate(citable, start=1):
             year = f' 발간="{ch.published_year}"' if ch.published_year else ""
             title = f' 자료="{ch.source_title}"' if ch.source_title else ""
-            lines.append(f'<근거 번호="{i}"{title}{year}>')
+            note = prompt_note_for_role(ch.source_role)
+            role = f' 역할="{note}"' if note else ""
+            lines.append(f'<근거 번호="{i}"{title}{year}{role}>')
             lines.append(ch.content)
             lines.append(f"</근거 번호={i}>")
     else:
@@ -264,7 +270,18 @@ def _repaired(
             # 순서 그대로 — 번호가 목록 위치라 여기서 거르면 호출자의 pool_chunk_ids와 어긋난다.
             extra = {c.chunk_id: c.content for c in repair_extra}
             source_of = {c.chunk_id: c.source_id for c in (*citable, *repair_extra)}
-            r = repair_citations(content, cited, pool, extra_pool=extra, source_of=source_of)
+            # 이전 판 보고서 청크는 후보가 갈릴 때 1차 자료보다 뒤로 — 자기 인용 억제.
+            deprioritize = {
+                c.chunk_id for c in (*citable, *repair_extra) if c.source_role == "prior_draft"
+            }
+            r = repair_citations(
+                content,
+                cited,
+                pool,
+                extra_pool=extra,
+                source_of=source_of,
+                deprioritize=deprioritize,
+            )
             content, cited = r.content, r.cited_chunk_ids
             audit.update(r.audit())
         if settings.write_intra_dedup:

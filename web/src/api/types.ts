@@ -223,6 +223,15 @@ export const SourceKindSchema = z.enum([
 ]);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 
+/** 자료 역할(백엔드 core/source_roles) - 1차 자료 / 이전 판 보고서 / 검토 의견서 */
+export const SourceRoleSchema = z.enum(["primary", "prior_draft", "review_memo"]);
+export type SourceRole = z.infer<typeof SourceRoleSchema>;
+export const SOURCE_ROLE_LABELS: Record<SourceRole, string> = {
+  primary: "1차 자료",
+  prior_draft: "이전 판 보고서",
+  review_memo: "검토 의견서",
+};
+
 export const SourceSchema = z.object({
   id: z.string(),
   project_id: z.string(),
@@ -252,6 +261,9 @@ export const SourceSchema = z.object({
   /** 본문이 회수됐는가(웹은 정리 후 분량, 파일은 조각 유무). 본문은 있는데 n_chunks가 0이면
    * '색인 안 됨' - 작성기가 본 적 없는 자료다(2026-09-16 전수 조사 35건). */
   has_content: z.boolean().optional(),
+  /** 자료 역할 - 이전 판 보고서는 비중 캡·라벨, 검토 의견서는 근거가 아니라 지시로만 쓰인다 */
+  role: SourceRoleSchema.optional(),
+  role_auto: z.boolean().optional(),
 });
 export type Source = z.infer<typeof SourceSchema>;
 
