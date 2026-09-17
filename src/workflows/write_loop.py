@@ -79,6 +79,7 @@ from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
 from src.services.sections.part_refs import scrub_part_artifacts
 from src.services.sections.scrub import collapse_marker_memos
+from src.services.sections.self_assessed import label_self_assessed_tables
 from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
@@ -750,6 +751,13 @@ async def run_write_loop(
         def _normalize(text: str) -> str:
             text = strip_title_reprint(text, section.title)
             text = fix_heading_numbers(text, section.chapter_number, section.section_number)
+            # 작성기가 매긴 점수·등급 표에 '(자체 평가)' 표기 — 출처 자료의 값처럼 읽히지
+            # 않게(2026-09-16 알츠하이머 4.3 RPN 매트릭스). 출처 마커가 붙은 표는 건드리지 않는다.
+            text, n_self = label_self_assessed_tables(text)
+            if n_self:
+                section_meta[section.section_id]["self_assessed_labeled"] = (
+                    section_meta[section.section_id].get("self_assessed_labeled", 0) + n_self
+                )
             # 파트 번호 잔재(`###` 헤딩·유령 소절 참조) 세정 — E4 정독 3.3절 8회 회귀.
             text, n_parts = scrub_part_artifacts(text)
             if n_parts:
