@@ -203,9 +203,17 @@ def _validate_outline_config(
     try:
         parsed = OutlineIn.model_validate(outline)
     except PydanticValidationError as e:
+        # 어느 절의 어느 칸이 왜 틀렸는지 사람 말로 — "String should have at most 300
+        # characters"만 보여줘서는 300자가 어느 칸인지 알 수 없다(2026-09-17 운영: 목차
+        # 저장 422를 11번 받고도 원인을 못 찾았다. 300자 칸은 특허 검색어뿐이었다).
+        from src.api.middleware.error_handler import _field_path, _friendly_reason
+
+        first = e.errors()[0]
+        where = _field_path(("chapters", *tuple(first.get("loc", ()))[1:]))
+        reason = _friendly_reason(first)
+        detail = f"{where}: {reason}" if where else reason
         raise ValidationError(
-            message=f"outline 형식이 올바르지 않습니다: {e.errors()[0].get('msg', '')}",
-            code="INVALID_OUTLINE",
+            message=f"목차 저장 불가 — {detail}", code="INVALID_OUTLINE"
         ) from None
     sections = [s for ch in parsed.chapters for s in ch.sections]
     if not sections:

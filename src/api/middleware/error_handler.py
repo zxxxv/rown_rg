@@ -68,6 +68,8 @@ _FIELD_LABEL: dict[str, str] = {
     "key_points": "핵심 포인트",
     "builds_on": "이어받기",
     "search_queries": "검색 질의",
+    "patent_keyword": "특허 검색어",
+    "patent_countries": "특허 검색 관청",
     "title": "제목",
     "name": "이름",
     "description": "설명",
@@ -133,7 +135,15 @@ def register_error_handlers(app: FastAPI) -> None:
         return _response(404, _code(exc, "NOT_FOUND"), exc.message)
 
     @app.exception_handler(ValidationError)
-    async def _validation(_: Request, exc: ValidationError) -> JSONResponse:
+    async def _validation(request: Request, exc: ValidationError) -> JSONResponse:
+        # 422는 사용자 실수지만 어느 검증에 걸렸는지 서버에 남아야 나중에 로그로 되짚는다
+        # (2026-09-17 운영: 목차 저장 422 11회가 request.end 한 줄씩만 남아 원인을 못 봤다).
+        logger.warning(
+            "request.rejected",
+            path=request.url.path,
+            code=_code(exc, "VALIDATION_ERROR"),
+            message=exc.message,
+        )
         return _response(422, _code(exc, "VALIDATION_ERROR"), exc.message)
 
     # FastAPI 본문 검증 실패는 우리 봉투를 안 거치고 {detail:[...]}로 새던 구멍 —

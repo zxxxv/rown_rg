@@ -28,6 +28,9 @@ export const LIMITS = {
   sectionTitle: 255,
   /** services/generation/planner.MAX_SECTIONS - 넘으면 생성이 422로 막힌다 */
   sections: 40,
+  /** OutlineSectionIn.patent_keyword: max_length=300 - 넘으면 저장이 422로 막힌다
+   *  (2026-09-17 실사용: 이 칸에 긴 글을 붙여 넣어 저장이 11번 거절됐는데 어느 칸인지 몰랐다) */
+  patentKeyword: 300,
   /** projects._validate_rules_config */
   rules: 10,
 } as const;
@@ -87,6 +90,8 @@ interface SectionLike {
   direction: string;
   key_points: string[];
   analysts: string[];
+  /** 특허 검색어 - 서버 상한 300자(OutlineSectionIn.patent_keyword) */
+  patent_keyword?: string;
 }
 
 interface ChapterLike {
@@ -228,6 +233,19 @@ export function collectOutlineIssues(chapters: ChapterLike[]): FormIssue[] {
           where: label,
           message: `절 제목이 ${LIMITS.sectionTitle}자를 넘습니다.`,
           target: outlineTarget(ci, si, "sectionTitle"),
+        });
+      }
+
+      // 특허 검색어는 검색식 한 줄이다 - 설명 문단을 붙여 넣으면 서버가 300자에서 거절한다.
+      const patentKw = (s.patent_keyword ?? "").trim();
+      if (patentKw.length > LIMITS.patentKeyword) {
+        issues.push({
+          id: `sec-${ci}-${si}-patent-long`,
+          kind: "sec-patent-long",
+          level: "blocker",
+          where: label,
+          message: `특허 검색어가 ${LIMITS.patentKeyword}자를 넘습니다(지금 ${patentKw.length}자). 검색식만 짧게 적으세요.`,
+          target: outlineTarget(ci, si, "patentKeyword"),
         });
       }
 
