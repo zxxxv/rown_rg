@@ -66,6 +66,17 @@ MODELS: tuple[ModelSpec, ...] = (
         thinking_default_on=True,
     ),
     ModelSpec(
+        # Opus 5의 후속 — 단가가 오히려 20% 싸다($5/$25 → $4/$20). 캐시 읽기도
+        # 입력의 10%가 아니라 5%라, 누적 전문을 캐시로 나르는 우리 작성 경로에서
+        # 절감 폭이 단가 차이보다 커진다. 사고는 끌 수 없고(설정 시 400) 요청에
+        # effort가 없으면 기본이 medium이다(Opus 5는 high) — effort.py가 반드시
+        # 값을 실어야 의도한 깊이로 돈다. 2026-09-25 A/B 대기.
+        "claude-opus-5-5",
+        "anthropic",
+        ModelPricing(Decimal("4"), Decimal("20"), Decimal("0.20")),
+        thinking_default_on=True,
+    ),
+    ModelSpec(
         "claude-opus-5",
         "anthropic",
         ModelPricing(Decimal("5"), Decimal("25"), Decimal("0.50")),

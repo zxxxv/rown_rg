@@ -366,6 +366,21 @@ class PdfParser(ParserClient):
                     "remote_parse_busy" if busy else f"remote_parse_failed:{type(e).__name__}"
                 )
 
+        # fallback=error: 원격이 설정돼 있는데 못 썼으면(실패·쿨다운) CPU 사슬로
+        # 내려가지 않고 여기서 멈춘다(2026-09-25 사용자 결정: GPU가 안 되면 말을 하고
+        # 절대 CPU로 돌리지 않는다). 원격 상한(25MB)을 넘는 파일은 GPU도 못 하는
+        # 크기라 이 규칙의 대상이 아니다 — 종전처럼 pymupdf로 간다.
+        if (
+            settings.parser_remote_fallback == "error"
+            and settings.parser_remote_url
+            and size_bytes < settings.parser_remote_max_bytes
+        ):
+            raise RuntimeError(
+                "원격 GPU 파서를 쓰지 못했습니다"
+                f"({', '.join(warnings) or 'cooldown'}). fallback=error라 로컬 docling·pymupdf로"
+                " 내려가지 않습니다 — GPU 서비스 상태를 확인하세요."
+            )
+
         # 2단계: 로컬 docling(기존 경로 그대로 - 데몬 스레드 + 타임아웃).
         if self._local_docling_eligible(size_bytes):
             timeout_s = (

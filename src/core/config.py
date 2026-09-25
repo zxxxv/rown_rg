@@ -310,6 +310,7 @@ class Settings(BaseSettings):
     reranker_remote_cooldown_s: float = 60.0
     # local = 서버 CPU 모델 재채점(품질 동일·서버 메모리 필요)
     # passthrough = 재채점 생략, 검색 순위 통과(품질 소폭 하락·서버에서 모델 제거 가능)
+    # error = 폴백 없이 오류(GPU가 안 되면 멈추고 사람에게 알린다 — 2026-09-25 결정)
     reranker_remote_fallback: str = "local"
 
     # 원격 GPU 임베딩 — url이 비면 로컬 CPU 모델(기본). 리랭커와 성격이 다르다:
@@ -368,6 +369,8 @@ class Settings(BaseSettings):
     parser_remote_max_bytes: int = 25 * 1024 * 1024
     # local = 앱 서버 로컬 docling(품질 동일·느림·메모리 위험은 색인 직렬화로 완화)
     # pymupdf = 로컬 docling 생략(앱 서버를 줄인 배포용 - 표 품질 손해는 이제 기록됨)
+    # error = 원격을 못 쓰면 파싱 실패로 멈춤(CPU로 조용히 내려가지 않는다 — 리랭커·
+    # 임베딩의 error와 같은 뜻, 2026-09-25 사용자 결정). 25MB 초과는 종전대로 pymupdf.
     parser_remote_fallback: str = "local"
 
     # 자료 라이브러리 — 업로드 파일 저장 위치
