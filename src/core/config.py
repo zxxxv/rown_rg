@@ -55,11 +55,17 @@ class Settings(BaseSettings):
     # 추론 집약형이 아닌데 기본 effort(high)로 돌면 출력 과금의 절반 이상이 추론
     # 토큰이었다($33.84 런 분해, 2026-08-14). low로 낮추면 작성 -$8~10/런 추정.
     # A/B: 서버에서 절 1~2개 재작성 후 육안 비교 — 품질이 떨어지면 medium으로 올린다.
-    write_effort: str = "low"
+    # 2026-09-26 low → medium(사용자 결정): Opus 5.5 A/B 블라인드 정독에서 medium이
+    # low보다 세 절 모두 앞섰다(7.93 vs 7.50). 늘어난 것은 파생 계산·교차 검산 같은
+    # 분석 문장이고 분량·표는 그대로다. 비용은 3절 $7.21→$8.53(Opus 5 low $8.93보다
+    # 낮음), 시간 30.7→42.8분. Opus 5에는 옛 low 결론이 유효하나 고급 모드가 5.5로
+    # 넘어가 실질 대상이 아니다.
+    write_effort: str = "medium"
     # 종합 절(builds_on 보유 = 앞 절들을 받아 결론을 내는 임무) 전용 상향(2026-08-20
-    # 사용자 가설: low가 시사점류의 통찰 깊이를 깎았을 수 있다 - 8/14 A/B는 일반 절
-    # 기준이라 종합 절은 미검증). 20절 중 4~6절만 해당해 비용 +$2~3/런. 6차 검증 축.
-    write_effort_synthesis: str = "medium"
+    # 사용자 가설: low가 시사점류의 통찰 깊이를 깎았을 수 있다). 2026-09-26 medium →
+    # high — 위 A/B의 C arm이 이 조합(일반 medium·종합 high)으로 돌았고 4.2절(종합)
+    # 7.9로 최고점. 20절 중 4~6절만 해당.
+    write_effort_synthesis: str = "high"
     # Fable 5 전용 추론 깊이 — Opus와 독립 튜닝한다(2026-08-20 결정). Fable은 추론을
     # 끌 수 없고(설정 시 400) 같은 effort에서도 Opus보다 토큰이 더 나올 수 있어,
     # 한 키를 공유하면 한쪽을 조일 때 다른 쪽이 딸려 온다. 기본값은 Opus와 같은
@@ -423,6 +429,12 @@ class Settings(BaseSettings):
     # term_rules). 청킹이 정의와 사용처를 갈라놓아 생기는 오역의 처방(2026-08-27).
     term_mining_llm: bool = True  # 패턴 채굴에 LLM 보강 1콜(문서당·해시 멱등)을 얹을지
     term_mining_model: str = "gemini-3.1-flash-lite"  # 실작동 최저가 계보 승계
+    # 업로드 표지·판권지 서지 보강(발행기관·발행 년·월·호수) — 결정적 추출이 못 채운 칸만
+    # LLM 1콜로(문서당, 표지 3000자+판권지 1500자). 모든 출처에 시간 표기를 싣는 재료
+    # (2026-09-25 지시). 최저가 모델 계보.
+    cover_meta_llm: bool = True
+    cover_meta_model: str = "gemini-3.1-flash-lite"
+    cover_meta_timeout_s: float = 60.0
     term_injection: bool = True  # 작성·재작성 프롬프트에 용어 규칙 블록 주입
     # 클러스터 요약 동시 실행 수 — 순차로 돌리면 224콜(예타 런 L1 192+L2 32)을 줄
     # 세워 기다려 인덱싱에 10~15분이 쌓인다(2026-08-10 실측). DB 커넥션 풀(기본

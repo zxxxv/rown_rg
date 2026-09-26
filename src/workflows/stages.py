@@ -255,10 +255,16 @@ _PREMIUM_RESEARCH_MODEL = "claude-haiku-4-5"
 # 목차 설계·pm_verify는 Sonnet 유지 — 런당 콜 수가 적어(설계 1콜·검증 챕터당 1콜)
 # 절감 실익이 없고, 구조·판정 품질은 지키는 쪽이 이득.
 _PREMIUM_SUPPORT_MODEL = "claude-sonnet-4-6"
-_PREMIUM_WRITE_MODEL = "claude-opus-5"
-# 고급 모드는 파트 계획도 Opus로 쓴다(사용자 결정 2026-08-11). 절당 1콜·수백 토큰이라
-# 비용 영향은 미미한데, 파트 소주제 구성이 문서 구조를 그대로 좌우한다.
-_PREMIUM_PLAN_MODEL = "claude-opus-5"
+# Opus 5 → 5.5(2026-09-26 결정). 같은 근거로 쓴 철강 3절 블라인드 정독에서 5.5가
+# 세 절 모두 앞섰다(A Opus 5 low 6.67 / B 5.5 low 7.50 / C 5.5 medium 7.93, 7=납품선).
+# Opus 5는 작업 메모 마커("(출처 n 제외)")·10배 표기 불일치·필수 산출물 누락으로
+# 3절 중 2절이 납품선 미달. 비용은 medium이 Opus 5 low보다 낮다($8.53 vs $8.93 —
+# 캐시 읽기 5%·입력 $4). 대신 시간이 1.6배(3절 26.6→42.8분). 추론 깊이는
+# config.write_effort(medium)·write_effort_synthesis(high)가 정한다.
+_PREMIUM_WRITE_MODEL = "claude-opus-5-5"
+# 고급 모드는 파트 계획도 같은 모델로 쓴다(사용자 결정 2026-08-11). 절당 1콜·수백
+# 토큰이라 비용 영향은 미미한데, 파트 소주제 구성이 문서 구조를 그대로 좌우한다.
+_PREMIUM_PLAN_MODEL = "claude-opus-5-5"
 
 
 def _models_for(state: ProjectState) -> dict[str, str]:
