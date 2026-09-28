@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Awaitable, Callable
 from functools import lru_cache, partial
 from pathlib import Path
@@ -1204,10 +1205,28 @@ async def index(state: ProjectState) -> ProjectState:
     # 파일 자료를 여기서 파싱·색인한다. 종전엔 이 단계가 웹 본문(content_md)만 알아서
     # 업로드 청크가 사라지면 재색인 경로가 없었다(v5c 1차 사고: 업로드 13건 0청크로
     # 웹만 갖고 진행). 순차 처리 — docling 파싱이 파일당 수 GB를 쓴다(동시 색인 OOM 실측).
-    await _index_pending_file_sources(state.project_id)
+    # 단계 계측(2026-09-28): 자료별 단계 시간(index_timing)을 합쳐 '색인이 어디서 느린가'를
+    # 한 줄로 남긴다 — 2026-09-18 운영 런의 색인 2시간 39분은 총소요만 있어 되짚지 못했다.
+    _t_files = time.perf_counter()
+    file_timings = (await _index_pending_file_sources(state.project_id)) or []
+    _t_web = time.perf_counter()
     # 모델 첫 로드를 루프 밖으로 — _collect_sources와 같은 이유(단일 워커 API 생존).
     indexer = await asyncio.to_thread(_web_indexer_factory)
-    staged, usable, already, indexed = await _index_missing_web_sources(state.project_id, indexer)
+    staged, usable, already, indexed, web_timings = await _index_missing_web_sources(
+        state.project_id, indexer
+    )
+    from src.services.indexing.timing import summarize
+
+    logger.info(
+        "indexing.stage_summary",
+        project_id=str(pid),
+        files=len(file_timings),
+        files_wall_ms=round((_t_web - _t_files) * 1000, 1),
+        files_steps=summarize(file_timings),
+        web=len(web_timings),
+        web_wall_ms=round((time.perf_counter() - _t_web) * 1000, 1),
+        web_steps=summarize(web_timings),
+    )
     # 0청크로 끝난 출처(빈 본문·회수 실패 잔재)는 인용될 수 없다 — 채택으로 남기면
     # 전역 인용 번호 자리를 차지해 출처장에 유령 항목이 실린다. 재수집이 본문을
     # 채우면 stage()가 자동 제외를 되돌린다.
@@ -1252,8 +1271,8 @@ async def index(state: ProjectState) -> ProjectState:
 
 async def _index_missing_web_sources(
     project_id: UUID, indexer: WebSourceIndexer
-) -> tuple[list[StagedWebSource], list[StagedWebSource], set[UUID], list[UUID]]:
-    """채택된 웹·특허 자료 중 청크 없는 것만 색인한다 — (staged, usable, already, indexed).
+) -> tuple[list[StagedWebSource], list[StagedWebSource], set[UUID], list[UUID], list[dict]]:
+    """채택된 웹·특허 자료 중 청크 없는 것만 색인한다 — (staged, usable, already, indexed, timings).
 
     증분 색인 — 이미 청크가 있는 자료는 건너뛴다. index_existing은 무조건 INSERT라
     재실행(크래시 재개·리허설 공백의 자료 게이트 재개방 후 재색인)이 같은 자료를
@@ -1274,6 +1293,7 @@ async def _index_missing_web_sources(
             total=len(usable),
         )
     indexed: list[UUID] = [s.source_id for s in usable if s.source_id in already]
+    timings: list[dict] = []
     for i, src in enumerate(todo, start=1):
         cancel.raise_if_cancelled(project_id)  # 자료 단위 취소 지점(파일 색인 루프와 같은 이유)
         title = f" · {src.title[:24]}" if src.title else ""
@@ -1287,7 +1307,9 @@ async def _index_missing_web_sources(
         )
         if result.chunks_created:
             indexed.append(src.source_id)
-    return staged, usable, already, indexed
+        if getattr(result, "timing", None):
+            timings.append(result.timing)
+    return staged, usable, already, indexed, timings
 
 
 async def index_missing_sources(project_id: UUID) -> dict[str, int]:
@@ -1305,7 +1327,9 @@ async def index_missing_sources(project_id: UUID) -> dict[str, int]:
     before = await _chunked_source_ids(project_id)
     await _index_pending_file_sources(project_id)
     indexer = await asyncio.to_thread(_web_indexer_factory)
-    _staged, usable, _already, _indexed = await _index_missing_web_sources(project_id, indexer)
+    _staged, usable, _already, _indexed, _timings = await _index_missing_web_sources(
+        project_id, indexer
+    )
     after = await _chunked_source_ids(project_id)
     new_ids = after - before
     remaining = [s.source_id for s in usable if s.source_id not in after]
@@ -1323,7 +1347,7 @@ async def index_missing_sources(project_id: UUID) -> dict[str, int]:
     return {"indexed": len(new_ids), "remaining": len(remaining)}
 
 
-async def _index_pending_file_sources(project_id: UUID) -> None:
+async def _index_pending_file_sources(project_id: UUID) -> list[dict]:
     """청크 없는 파일 소스(업로드·라이브러리)를 파싱·색인한다 — 런 색인 단계 소유.
 
     실패는 자료 단위 격리 — 행 메타에 index_error를 남기고 계속 간다. 0청크 잔존분은
@@ -1381,6 +1405,7 @@ async def _index_pending_file_sources(project_id: UUID) -> None:
         return Path(raw) if raw else None
 
     todo = [(r, p) for r in rows if (p := _file_of(r)) is not None and p.is_file()]
+    timings: list[dict] = []
     if not todo:
         return
     service = build_vector_indexing_service()
@@ -1428,6 +1453,9 @@ async def _index_pending_file_sources(project_id: UUID) -> None:
                 meta["chunks"] = result.chunks_created
                 if getattr(result, "page_count", None):
                     meta["page_count"] = result.page_count
+                if getattr(result, "timing", None):
+                    meta["index_timing"] = result.timing
+                    timings.append(result.timing)
                 if fresh.upload_path and not meta.get("size_bytes"):
                     try:
                         meta["size_bytes"] = Path(fresh.upload_path).stat().st_size
@@ -1442,6 +1470,7 @@ async def _index_pending_file_sources(project_id: UUID) -> None:
             f"파일 색인 {i}/{len(todo)} · {title}",
             "completed" if result is not None else "failed",
         )
+    return timings
 
 
 async def _chunked_source_ids(project_id: UUID) -> set[UUID]:

@@ -30,7 +30,8 @@ from src.services.indexing._boilerplate import excluded_metadata
 from src.services.indexing.exclusion import AUTO_EXCLUDED_KEY
 from src.services.indexing.published_year import extract_published_year, year_from_page_age
 from src.services.indexing.terms import mine_and_store_quietly
-from src.services.indexing.vector import IndexingResult
+from src.services.indexing.timing import StepTimer
+from src.services.indexing.vector import IndexingResult, _persist_timing
 from src.services.qa.span_vectors import store_quietly
 
 if TYPE_CHECKING:
@@ -191,7 +192,9 @@ class WebSourceIndexer:
         project_sources 행은 stage()가 이미 만들었으므로 여기서는 chunks만 넣는다.
         """
         t0 = time.perf_counter()
+        timer = StepTimer()
         chunks = await self._chunking.chunk_markdown(content_md, source_id) if content_md else []
+        timer.lap("chunk_ms")
         if not chunks:
             elapsed = (time.perf_counter() - t0) * 1000
             logger.info(
@@ -206,6 +209,7 @@ class WebSourceIndexer:
             )
 
         embed_results = await self._embedding.embed_batch([c.content for c in chunks])
+        timer.lap("embed_ms")
 
         async with self._session_maker() as session:
             metas = await excluded_metadata(session, project_id, chunks)
@@ -251,20 +255,26 @@ class WebSourceIndexer:
         # (2026-08-27: self._embedding_client는 존재하지 않는 속성이었다 - 생성자는
         #  self._embedding만 만든다. AttributeError로 웹 색인 런이 통째로 죽던 오타 -
         #  실사용자 런 실패로 발견, project.run_failed 04:45Z.)
+        timer.lap("insert_ms")
         await store_quietly(self._session_maker, span_targets, client=self._embedding)
+        timer.lap("spans_ms")
 
         # 용어 채굴 - 웹 자료는 패턴만 캔다(자료 수가 많아 문서당 LLM 콜을 얹지 않는다).
         await mine_and_store_quietly(
             self._session_maker, source_id, content_md, project_id=project_id, use_llm=False
         )
+        timer.lap("terms_ms")
 
         elapsed = (time.perf_counter() - t0) * 1000
+        timing = timer.as_dict()
+        await _persist_timing(self._session_maker, source_id, timing)
         logger.info(
             "web_indexing.complete",
             project_id=str(project_id),
             source_id=str(source_id),
             chunks_created=len(chunks),
             elapsed_ms=round(elapsed, 1),
+            **timing,
         )
         return IndexingResult(
             source_id=source_id,
@@ -272,6 +282,7 @@ class WebSourceIndexer:
             parse_cached=False,
             elapsed_ms=elapsed,
             published_year=year,
+            timing=timing,
         )
 
 

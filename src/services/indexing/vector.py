@@ -36,6 +36,7 @@ from src.services.indexing._pages import assign_chunk_pages, strip_page_markers
 from src.services.indexing.bibliography import extract_bibliography
 from src.services.indexing.published_year import extract_published_year
 from src.services.indexing.terms import mine_and_store_quietly
+from src.services.indexing.timing import StepTimer
 from src.services.qa.span_vectors import store_quietly
 
 if TYPE_CHECKING:
@@ -85,6 +86,19 @@ class SourceInput(BaseModel):
         return self
 
 
+async def _persist_timing(session_maker, source_id: UUID, timing: dict[str, float]) -> None:
+    """단계별 소요를 자료 행 메타(index_timing)에 남긴다 — 로그가 밀려나도 화면·DB에서
+    되짚을 수 있게. 실패는 비치명(계측이 색인을 죽이면 안 된다)."""
+    try:
+        async with session_maker() as session:
+            row = await session.get(ProjectSource, source_id)
+            if row is not None:
+                row.metadata_ = {**(row.metadata_ or {}), "index_timing": timing}
+                await session.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("indexing.timing_persist_failed", source_id=str(source_id), exc_info=True)
+
+
 class IndexingResult(BaseModel):
     """Outcome of a single source indexing run."""
 
@@ -103,6 +117,9 @@ class IndexingResult(BaseModel):
     # 전에는 경고가 로그에만 남아 폴백이 화면에서 정상으로 보였다(2026-08-20 실사고).
     parser_name: str = ""
     parse_warnings: list[str] = Field(default_factory=list)
+    # 단계별 소요(ms): parse·upsert·chunk·embed·insert·spans·terms·total.
+    # 색인 2시간 39분의 정체를 자료·단계 단위로 갈라 보기 위한 계측(2026-09-28).
+    timing: dict[str, float] = Field(default_factory=dict)
 
 
 class VectorIndexingService:
@@ -146,6 +163,7 @@ class VectorIndexingService:
             wall-clock time.
         """
         t0 = time.perf_counter()
+        timer = StepTimer()
         logger.info(
             "indexing.start",
             project_id=str(source.project_id),
@@ -154,6 +172,7 @@ class VectorIndexingService:
         )
 
         parse_result = await self._parser_registry.parse(source.file_path)
+        timer.lap("parse_ms")
         logger.info(
             "indexing.parsed",
             project_id=str(source.project_id),
@@ -170,6 +189,7 @@ class VectorIndexingService:
                 await self._apply_doc_title(session, source_id, doc_title, bib)
             deleted = await self._delete_existing_chunks(session, source_id)
             await session.commit()
+        timer.lap("upsert_ms")
         logger.info(
             "indexing.upserted",
             project_id=str(source.project_id),
@@ -184,6 +204,7 @@ class VectorIndexingService:
         # 결과로 싣는다(자료 검토 게이트가 자료 단위 값을 쓴다).
         year = extract_published_year(source.title or Path(source.file_path).name, clean_md[:4000])
         chunks = await self._chunking_service.chunk_markdown(clean_md, source_id)
+        timer.lap("chunk_ms")
         if not chunks:
             elapsed = (time.perf_counter() - t0) * 1000
             logger.info(
@@ -235,6 +256,7 @@ class VectorIndexingService:
             embed_results.extend(
                 await self._embedding_client.embed_batch([c.content for c in batch])
             )
+        timer.lap("embed_ms")
 
         # 세션 #2: 새 chunks 일괄 INSERT. 근거로 못 쓰는 청크는 여기서 표시한다 —
         # 지우지 않고 검색에서만 뺀다(원문 대조 화면은 모델이 받은 것을 그대로 보여줘야 한다).
@@ -267,7 +289,9 @@ class VectorIndexingService:
 
         # 대목 벡터 - 근거 대조가 볼 때마다 다시 만들던 것을 여기서 한 번 만든다.
         # 자료 한 건당 ~2.6초. 실패해도 색인은 성공이다(services/qa/span_vectors).
+        timer.lap("insert_ms")
         await store_quietly(self._session_maker, span_targets, client=self._embedding_client)
+        timer.lap("spans_ms")
 
         # 용어 채굴 - 문서 전체에서 정의·한영 병기를 캐 자료 행에 적립한다(작성 주입 재료,
         # indexing/terms). 청크 단위가 아니라 문서 단위여야 한다 - 정의가 있는 자리와
@@ -275,13 +299,17 @@ class VectorIndexingService:
         await mine_and_store_quietly(
             self._session_maker, source_id, clean_md, project_id=source.project_id
         )
+        timer.lap("terms_ms")
 
         elapsed = (time.perf_counter() - t0) * 1000
+        timing = timer.as_dict()
+        await _persist_timing(self._session_maker, source_id, timing)
         logger.info(
             "indexing.complete",
             source_id=str(source_id),
             chunks_created=len(chunks),
             elapsed_ms=round(elapsed, 1),
+            **timing,
         )
         return IndexingResult(
             page_count=parse_result.metadata.page_count,
@@ -292,6 +320,7 @@ class VectorIndexingService:
             published_year=year,
             parser_name=parse_result.parser_name,
             parse_warnings=parse_result.warnings,
+            timing=timing,
         )
 
     async def _apply_doc_title(
