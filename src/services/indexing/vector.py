@@ -17,6 +17,7 @@ this file.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from pathlib import Path
@@ -260,46 +261,58 @@ class VectorIndexingService:
 
         # 세션 #2: 새 chunks 일괄 INSERT. 근거로 못 쓰는 청크는 여기서 표시한다 —
         # 지우지 않고 검색에서만 뺀다(원문 대조 화면은 모델이 받은 것을 그대로 보여줘야 한다).
-        async with self._session_maker() as session:
-            metas = await excluded_metadata(session, source.project_id, chunks)
-            models = [
-                ChunkModel(
-                    # id를 여기서 정한다 - 대목 벡터가 청크 id로 매이는데, DB가 만들게
-                    # 두면 id를 알려고 flush를 한 번 더 해야 한다. 값은 서버 기본값과
-                    # 같은 uuid4라 저장되는 것에 차이가 없다.
-                    id=uuid4(),
-                    project_id=source.project_id,
-                    source_id=source_id,
-                    track=source.track,
-                    content=c.content,
-                    embedding=embed_results[i].embedding,
-                    chunk_index=c.chunk_index,
-                    metadata_=metas[i],
-                )
-                for i, c in enumerate(chunks)
-            ]
-            session.add_all(models)
-            # 배제된 청크는 검색에 안 나오므로 근거가 될 일이 없다 - 대목 벡터도 안 만든다.
-            span_targets = [
-                (m.id, m.content)
-                for m, meta in zip(models, metas, strict=True)
-                if not meta.get("excluded")
-            ]
-            await session.commit()
+        async def _insert() -> list[tuple]:
+            t_ins = time.perf_counter()
+            async with self._session_maker() as session:
+                metas = await excluded_metadata(session, source.project_id, chunks)
+                models = [
+                    ChunkModel(
+                        # id를 여기서 정한다 - 대목 벡터가 청크 id로 매이는데, DB가 만들게
+                        # 두면 id를 알려고 flush를 한 번 더 해야 한다. 값은 서버 기본값과
+                        # 같은 uuid4라 저장되는 것에 차이가 없다.
+                        id=uuid4(),
+                        project_id=source.project_id,
+                        source_id=source_id,
+                        track=source.track,
+                        content=c.content,
+                        embedding=embed_results[i].embedding,
+                        chunk_index=c.chunk_index,
+                        metadata_=metas[i],
+                    )
+                    for i, c in enumerate(chunks)
+                ]
+                session.add_all(models)
+                # 배제된 청크는 검색에 안 나오므로 근거가 될 일이 없다 - 대목 벡터도 안 만든다.
+                targets = [
+                    (m.id, m.content)
+                    for m, meta in zip(models, metas, strict=True)
+                    if not meta.get("excluded")
+                ]
+                await session.commit()
+            timer.steps["insert_ms"] = round((time.perf_counter() - t_ins) * 1000, 1)
+            return targets
 
-        # 대목 벡터 - 근거 대조가 볼 때마다 다시 만들던 것을 여기서 한 번 만든다.
-        # 자료 한 건당 ~2.6초. 실패해도 색인은 성공이다(services/qa/span_vectors).
-        timer.lap("insert_ms")
-        await store_quietly(self._session_maker, span_targets, client=self._embedding_client)
+        async def _mine_terms() -> None:
+            # 용어 채굴 - 문서 전체에서 정의·한영 병기를 캐 자료 행에 적립한다(작성 주입
+            # 재료, indexing/terms). 청크 단위가 아니라 문서 단위여야 한다 - 정의가 있는
+            # 자리와 용어가 쓰인 자리를 청킹이 갈라놓는 것이 이 기능이 막는 병리다. 실패
+            # 비치명. INSERT(HNSW 삽입, 청크당 수십 ms)와 겹쳐 돌린다(2026-09-28) — INSERT가
+            # 세션을 먼저 잡은 뒤 시작하므로 세션 순서 계약이 유지되고, 자료 행 메타를
+            # 쓰는 쪽은 이 코루틴뿐이라 경합이 없다.
+            t_terms = time.perf_counter()
+            await mine_and_store_quietly(
+                self._session_maker, source_id, clean_md, project_id=source.project_id
+            )
+            timer.steps["terms_ms"] = round((time.perf_counter() - t_terms) * 1000, 1)
+
+        span_targets, _ = await asyncio.gather(_insert(), _mine_terms())
+        timer.lap("insert_wall_ms")
+
+        # 대목 벡터 - 근거 대조가 볼 때마다 다시 만들던 것을 색인 안에서 만들던 경로.
+        # 기본은 색인 뒤 백그라운드(span_vectors.backfill_in_background, 색인 단계가 띄운다).
+        if settings.index_span_vectors_inline:
+            await store_quietly(self._session_maker, span_targets, client=self._embedding_client)
         timer.lap("spans_ms")
-
-        # 용어 채굴 - 문서 전체에서 정의·한영 병기를 캐 자료 행에 적립한다(작성 주입 재료,
-        # indexing/terms). 청크 단위가 아니라 문서 단위여야 한다 - 정의가 있는 자리와
-        # 용어가 쓰인 자리를 청킹이 갈라놓는 것이 이 기능이 막는 병리다. 실패 비치명.
-        await mine_and_store_quietly(
-            self._session_maker, source_id, clean_md, project_id=source.project_id
-        )
-        timer.lap("terms_ms")
 
         elapsed = (time.perf_counter() - t0) * 1000
         timing = timer.as_dict()

@@ -162,11 +162,17 @@ async def store_quietly(
         return 0
 
 
-async def backfill(limit: int | None = None, *, batch: int = 40) -> int:
+async def backfill(
+    limit: int | None = None, *, batch: int = 40, project_id: UUID | None = None
+) -> int:
     """이미 색인된 청크에 대해 한 번 돌린다 — 배포 뒤 1회.
 
     이미 있는 청크는 건너뛰므로 중간에 끊겨도 다시 돌리면 이어진다. 배제된 청크는
     검색에 안 나와 근거가 될 일이 없으므로 대상이 아니다.
+
+    project_id를 주면 그 프로젝트 청크만 — 색인 단계가 끝난 뒤 백그라운드로 채우는
+    경로(2026-09-28: 대목 벡터를 색인 안에서 동기로 만들던 것을 뒤로 뺐다. 임베딩
+    물량의 4배라 리허설·작성을 그만큼 기다리게 했다).
 
     실측(2026-08-27): 임베딩 71건/초·대량삽입 587건/초 → 합쳐 ~60건/초.
     청크 13,528건 × 대목 6.7개 ≈ 90,000 벡터라 25분쯤 걸린다.
@@ -191,20 +197,27 @@ async def backfill(limit: int | None = None, *, batch: int = 40) -> int:
             .scalars()
             .all()
         )
+        query = (
+            select(Chunk.id, Chunk.content)
+            .where(Chunk.metadata_["excluded"].astext.is_(None))
+            .order_by(Chunk.id)
+        )
+        if project_id is not None:
+            query = query.where(Chunk.project_id == project_id)
         rows = [
             (cid, content)
-            for cid, content in (
-                await session.execute(
-                    select(Chunk.id, Chunk.content)
-                    .where(Chunk.metadata_["excluded"].astext.is_(None))
-                    .order_by(Chunk.id)
-                )
-            ).all()
+            for cid, content in (await session.execute(query)).all()
             if cid not in done
         ]
     if limit is not None:
         rows = rows[:limit]
-    logger.info("span_vectors.backfill.start", pending=len(rows), already=len(done), space=space)
+    logger.info(
+        "span_vectors.backfill.start",
+        pending=len(rows),
+        already=len(done),
+        space=space,
+        project_id=str(project_id) if project_id else None,
+    )
 
     started = time.perf_counter()
     total = 0
@@ -227,6 +240,32 @@ async def backfill(limit: int | None = None, *, batch: int = 40) -> int:
         elapsed_s=round(time.perf_counter() - started),
     )
     return total
+
+
+# 백그라운드 백필 태스크 보관 — create_task 결과를 잡아 두지 않으면 GC가 태스크를 죽인다.
+_background: set = set()
+
+
+def backfill_in_background(project_id: UUID) -> None:
+    """색인 단계가 끝난 뒤 그 프로젝트의 대목 벡터를 뒤에서 채운다(실패 비치명).
+
+    리허설·작성과 겹쳐 돌아도 안전하다 — 검증이 읽을 때 없으면 그 자리에서 만드는
+    폴백(load_for_chunks 소비자)이 있고, 같은 청크를 두 번 만들면 UNIQUE(chunk_id,
+    span_start)로 한쪽만 남는다.
+    """
+    import asyncio
+
+    async def _run() -> None:
+        try:
+            await backfill(project_id=project_id)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "span_vectors.backfill.background_failed", project_id=str(project_id), exc_info=True
+            )
+
+    task = asyncio.create_task(_run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
 
 if __name__ == "__main__":  # python -m src.services.qa.span_vectors [limit]

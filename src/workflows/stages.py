@@ -1240,6 +1240,11 @@ async def index(state: ProjectState) -> ProjectState:
     if new_chunks or n_excluded:
         # 청크 구성이 변했다 — 리허설 캐시 전체 무효(신규 색인 시 프로젝트 전체 무효 규칙).
         await bump_index_version(state.project_id)
+    if not settings.index_span_vectors_inline:
+        # 대목 벡터는 검증 화면용 — 색인 안에서 동기로 만들던 4배 물량을 뒤로 뺀다(2026-09-28).
+        from src.services.qa.span_vectors import backfill_in_background
+
+        backfill_in_background(state.project_id)
     logger.info(
         "indexing.done",
         project_id=str(state.project_id),
@@ -1294,17 +1299,26 @@ async def _index_missing_web_sources(
         )
     indexed: list[UUID] = [s.source_id for s in usable if s.source_id in already]
     timings: list[dict] = []
-    for i, src in enumerate(todo, start=1):
-        cancel.raise_if_cancelled(project_id)  # 자료 단위 취소 지점(파일 색인 루프와 같은 이유)
-        title = f" · {src.title[:24]}" if src.title else ""
-        emit_step(project_id, "indexing", f"청킹·임베딩 {i}/{len(todo)}{title}", "started")
-        result = await indexer.index_existing(
-            project_id=project_id,
-            source_id=src.source_id,
-            # 색인 직전에도 보일러플레이트 정리 — 필터 도입 전에 저장된 행(구데이터)도
-            # 임베딩 시점엔 깨끗한 본문을 쓰게 한다.
-            content_md=clean_web_markdown(src.content_md),
-        )
+    # 자료 단위 병렬(2026-09-28). 하나씩 돌리던 직렬은 앱 서버 CPU 임베딩 시절의 메모리
+    # 보호였다 — GPU 원격 뒤에는 남는 게 DB 세션과 청킹(토크나이저 락으로 어차피 직렬)뿐.
+    # 결과는 todo 순서로 모아 indexed·timings 순서 계약을 지킨다.
+    sem = asyncio.Semaphore(max(1, settings.index_web_concurrency))
+
+    async def _one(i: int, src: StagedWebSource):
+        async with sem:
+            cancel.raise_if_cancelled(project_id)  # 자료 단위 취소 지점(파일 색인 루프와 같은 이유)
+            title = f" · {src.title[:24]}" if src.title else ""
+            emit_step(project_id, "indexing", f"청킹·임베딩 {i}/{len(todo)}{title}", "started")
+            return await indexer.index_existing(
+                project_id=project_id,
+                source_id=src.source_id,
+                # 색인 직전에도 보일러플레이트 정리 — 필터 도입 전에 저장된 행(구데이터)도
+                # 임베딩 시점엔 깨끗한 본문을 쓰게 한다.
+                content_md=clean_web_markdown(src.content_md),
+            )
+
+    results = await asyncio.gather(*(_one(i, src) for i, src in enumerate(todo, start=1)))
+    for src, result in zip(todo, results, strict=True):
         if result.chunks_created:
             indexed.append(src.source_id)
         if getattr(result, "timing", None):
@@ -1338,6 +1352,10 @@ async def index_missing_sources(project_id: UUID) -> dict[str, int]:
         from src.services.retrieval.rehearsal import bump_index_version
 
         await bump_index_version(project_id)
+    if new_ids and not settings.index_span_vectors_inline:
+        from src.services.qa.span_vectors import backfill_in_background
+
+        backfill_in_background(project_id)
     logger.info(
         "reindex.done",
         project_id=str(project_id),
@@ -1679,82 +1697,88 @@ async def _rehearse(state: ProjectState, *, quiet: bool = False) -> ProjectState
     # 재탕 병리는 결과로만 보인다. 2026-09-02 철강 1.1↔5.1 실사고).
     packs: dict[str, set[str]] = {}
     n_total = len(state.section_plan)
-    n_hyde = 0
-    for i, section in enumerate(state.section_plan, start=1):
-        label = f"{section.chapter_number}.{section.section_number} {section.title}"
-        _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "started")
-        chunks = await retrieve(section)
-        # 작성과 같은 자료 역할 처리 — 의견서는 근거가 아니고 이전 판은 캡한다. 리허설이
-        # 이걸 안 하면 "근거 충분"이 이전 판·의견서로 채워진 거짓 안심이 된다.
-        chunks, _memos = partition_review_memos(chunks)
-        chunks = cap_prior_draft(chunks)
-        citable = [c for c in chunks if not c.is_summary]
-        # 분량 목표가 없어 기본 창(200~4,000자)으로 떨어진 절은 '목표 없음'으로 본다 —
-        # 200자를 목표로 읽으면 근거 1건에도 ok 밴드가 나와 근거 공백 감지가 꺼진다.
-        _ctx = build_writer_context(section, catalog)
-        needed = needed_evidence(None if _ctx.volume_defaulted else _ctx.min_chars)
-        band = classify(len(citable), needed)
-        hyde_used = False
-        if band == BAND_HYDE:
-            n_hyde += 1
-            if hyde_retrieve is None:
-                hyde_retrieve = _hyde_forced_retriever(state)
-            try:
-                second = [c for c in await hyde_retrieve(section) if not c.is_summary]
-            except Exception:
-                logger.warning("rehearsal.hyde_retry_failed", project_id=str(pid), section=label)
-                second = []
-            if len(second) > len(citable):
-                citable = second
-                hyde_used = True
+    # 절 병렬 리허설(2026-09-28): 절마다 검색·리랭킹이 순차라 10절 7분이었다. 절 사이에
+    # 공유 상태가 없어(리허설 행은 절 단위 UPSERT) 세마포어로 겹치고, 보고서·겹침 팩은
+    # 결과를 문서 순서로 모아 종전과 같은 순서 계약을 지킨다.
+    hyde_lock = asyncio.Lock()
+    sem = asyncio.Semaphore(max(1, settings.rehearsal_concurrency))
+
+    async def _one(i: int, section: SectionPlan) -> dict:
+        nonlocal hyde_retrieve
+        async with sem:
+            label = f"{section.chapter_number}.{section.section_number} {section.title}"
+            _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "started")
+            chunks = await retrieve(section)
+            # 작성과 같은 자료 역할 처리 — 의견서는 근거가 아니고 이전 판은 캡한다. 리허설이
+            # 이걸 안 하면 "근거 충분"이 이전 판·의견서로 채워진 거짓 안심이 된다.
+            chunks, _memos = partition_review_memos(chunks)
+            chunks = cap_prior_draft(chunks)
+            citable = [c for c in chunks if not c.is_summary]
+            # 분량 목표가 없어 기본 창(200~4,000자)으로 떨어진 절은 '목표 없음'으로 본다 —
+            # 200자를 목표로 읽으면 근거 1건에도 ok 밴드가 나와 근거 공백 감지가 꺼진다.
+            _ctx = build_writer_context(section, catalog)
+            needed = needed_evidence(None if _ctx.volume_defaulted else _ctx.min_chars)
             band = classify(len(citable), needed)
-        # 구성형 절 판정 — builds_on 명시 계약이 있으면 그게 정식이다(설계 확정:
-        # flows 수신 2+는 계약 전까지의 근사였다). 계약이 비어 있으면 근사 유지 —
-        # 자유주제·옛 프리셋은 builds_on이 없어 근사가 계속 일해야 한다.
-        constructive = bool(section.builds_on) or (
-            flows_in.get(f"{section.chapter_number}.{section.section_number}", 0)
-            >= _CONSTRUCTIVE_MIN_INFLOWS
-        )
-        # 종류 판정 - 개수가 충분해도 그 절이 요구하는 **종류**의 근거가 없으면
-        # 그 절은 못 쓴다(철강 4.3: 특허 통계 0건인 특허분석 절이 ok로 통과).
-        # 결정적 패턴 판정이라 게이트를 흔드는 신호가 요동하지 않는다.
-        wanted = required_types(section)
-        type_gap = missing_types(section, citable) if band != BAND_EMPTY else wanted
-        conc = concentration(citable)
-        raptor_gap = False
-        if band == BAND_EMPTY and probe is not None:
-            try:
-                raptor_gap = not await probe(_rerank_query(section, _search_anchor(state)))
-            except Exception:
-                logger.warning("rehearsal.raptor_probe_failed", project_id=str(pid))
-        try:
-            await store_rehearsal(
-                pid,
-                section.section_id,
-                index_version=version,
-                chunks=citable,
-                band=band,
-                floor_passed=len(citable),
-                needed=needed,
-                hyde_used=hyde_used,
-                warnings={
-                    "constructive": constructive,
-                    "raptor_gap": raptor_gap,
-                    "required_types": wanted,
-                    "missing_types": type_gap,
-                    "concentration": conc,
-                },
-                plan_hash=plan_fingerprint(section),
+            hyde_used = False
+            if band == BAND_HYDE:
+                async with hyde_lock:
+                    if hyde_retrieve is None:
+                        hyde_retrieve = _hyde_forced_retriever(state)
+                try:
+                    second = [c for c in await hyde_retrieve(section) if not c.is_summary]
+                except Exception:
+                    logger.warning(
+                        "rehearsal.hyde_retry_failed", project_id=str(pid), section=label
+                    )
+                    second = []
+                if len(second) > len(citable):
+                    citable = second
+                    hyde_used = True
+                band = classify(len(citable), needed)
+            # 구성형 절 판정 — builds_on 명시 계약이 있으면 그게 정식이다(설계 확정:
+            # flows 수신 2+는 계약 전까지의 근사였다). 계약이 비어 있으면 근사 유지 —
+            # 자유주제·옛 프리셋은 builds_on이 없어 근사가 계속 일해야 한다.
+            constructive = bool(section.builds_on) or (
+                flows_in.get(f"{section.chapter_number}.{section.section_number}", 0)
+                >= _CONSTRUCTIVE_MIN_INFLOWS
             )
-        except Exception:
-            # 영속 실패 → 작성이 실검색 폴백을 쓴다. 리허설이 색인을 막으면 안 된다.
-            logger.warning("rehearsal.store_failed", project_id=str(pid), exc_info=True)
-        packs[f"{section.chapter_number}.{section.section_number}"] = {
-            str(c.chunk_id) for c in citable if not c.is_summary
-        }
-        _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "completed")
-        sections_report.append(
-            {
+            # 종류 판정 - 개수가 충분해도 그 절이 요구하는 **종류**의 근거가 없으면
+            # 그 절은 못 쓴다(철강 4.3: 특허 통계 0건인 특허분석 절이 ok로 통과).
+            # 결정적 패턴 판정이라 게이트를 흔드는 신호가 요동하지 않는다.
+            wanted = required_types(section)
+            type_gap = missing_types(section, citable) if band != BAND_EMPTY else wanted
+            conc = concentration(citable)
+            raptor_gap = False
+            if band == BAND_EMPTY and probe is not None:
+                try:
+                    raptor_gap = not await probe(_rerank_query(section, _search_anchor(state)))
+                except Exception:
+                    logger.warning("rehearsal.raptor_probe_failed", project_id=str(pid))
+            try:
+                await store_rehearsal(
+                    pid,
+                    section.section_id,
+                    index_version=version,
+                    chunks=citable,
+                    band=band,
+                    floor_passed=len(citable),
+                    needed=needed,
+                    hyde_used=hyde_used,
+                    warnings={
+                        "constructive": constructive,
+                        "raptor_gap": raptor_gap,
+                        "required_types": wanted,
+                        "missing_types": type_gap,
+                        "concentration": conc,
+                    },
+                    plan_hash=plan_fingerprint(section),
+                )
+            except Exception:
+                # 영속 실패 → 작성이 실검색 폴백을 쓴다. 리허설이 색인을 막으면 안 된다.
+                logger.warning("rehearsal.store_failed", project_id=str(pid), exc_info=True)
+            pack = {str(c.chunk_id) for c in citable if not c.is_summary}
+            _emit(pid, "indexing", f"검색 리허설 {i}/{n_total} · {label}", "completed")
+            report = {
                 "section_id": str(section.section_id),
                 "label": label,
                 "band": band,
@@ -1768,23 +1792,37 @@ async def _rehearse(state: ProjectState, *, quiet: bool = False) -> ProjectState
                 "missing_types": type_gap,
                 "concentration": conc,
             }
-        )
-        if type_gap and band != BAND_EMPTY:
-            logger.warning(
-                "rehearsal.type_gap",
-                project_id=str(pid),
-                section=label,
-                missing=describe(type_gap),
-                floor_passed=len(citable),
-            )
-        if conc.get("concentrated"):
-            logger.warning(
-                "rehearsal.concentrated",
-                project_id=str(pid),
-                section=label,
-                share=conc.get("share"),
-                top=conc.get("top_title"),
-            )
+            if type_gap and band != BAND_EMPTY:
+                logger.warning(
+                    "rehearsal.type_gap",
+                    project_id=str(pid),
+                    section=label,
+                    missing=describe(type_gap),
+                    floor_passed=len(citable),
+                )
+            if conc.get("concentrated"):
+                logger.warning(
+                    "rehearsal.concentrated",
+                    project_id=str(pid),
+                    section=label,
+                    share=conc.get("share"),
+                    top=conc.get("top_title"),
+                )
+            return {
+                "i": i,
+                "section": section,
+                "label": label,
+                "pack": pack,
+                "report": report,
+                "hyde_used": hyde_used,
+            }
+
+    results = await asyncio.gather(*(_one(i, s) for i, s in enumerate(state.section_plan, start=1)))
+    n_hyde = sum(1 for r in results if r["hyde_used"])
+    for r in results:
+        section = r["section"]
+        packs[f"{section.chapter_number}.{section.section_number}"] = r["pack"]
+        sections_report.append(r["report"])
     if n_hyde and n_hyde / n_total > _HYDE_OVERUSE_RATIO:
         # 부족 절이 이만큼 많으면 개별 절 보강이 아니라 질의 설계 문제다 — HyDE 킬 기준
         # 판단(20절 중 15절 발동)에 쓰는 신호라 경고로 남긴다.

@@ -24,6 +24,7 @@ import structlog
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from src.core.config import settings
 from src.db.models.chunk import Chunk as ChunkModel
 from src.db.models.project_source import ProjectSource
 from src.services.indexing._boilerplate import excluded_metadata
@@ -256,7 +257,9 @@ class WebSourceIndexer:
         #  self._embedding만 만든다. AttributeError로 웹 색인 런이 통째로 죽던 오타 -
         #  실사용자 런 실패로 발견, project.run_failed 04:45Z.)
         timer.lap("insert_ms")
-        await store_quietly(self._session_maker, span_targets, client=self._embedding)
+        if settings.index_span_vectors_inline:
+            await store_quietly(self._session_maker, span_targets, client=self._embedding)
+        # 기본은 색인 뒤 백그라운드(span_vectors.backfill_in_background).
         timer.lap("spans_ms")
 
         # 용어 채굴 - 웹 자료는 패턴만 캔다(자료 수가 많아 문서당 LLM 콜을 얹지 않는다).
