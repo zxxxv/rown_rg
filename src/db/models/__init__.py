@@ -6,6 +6,8 @@ from src.db.models.glossary_term import GlossaryTerm
 from src.db.models.ip_whitelist import IpWhitelist
 from src.db.models.library_node import LibraryNode
 from src.db.models.limit_request import LimitRequest
+from src.db.models.patent_document import PatentDocument
+from src.db.models.patent_search import PatentSearch
 from src.db.models.project import Project
 from src.db.models.project_source import ProjectSource
 from src.db.models.quota_setting import QuotaSettings
@@ -32,6 +34,8 @@ __all__ = [
     "IpWhitelist",
     "LibraryNode",
     "LimitRequest",
+    "PatentDocument",
+    "PatentSearch",
     "Project",
     "ProjectSource",
     "QuotaSettings",

@@ -127,7 +127,10 @@ class ParseService:
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             logger.info(
                 "parse done: pages=%s images=%d chars=%d elapsed_ms=%s",
-                page_count, image_count, len(markdown), elapsed_ms,
+                page_count,
+                image_count,
+                len(markdown),
+                elapsed_ms,
             )
             return {
                 "markdown": markdown,

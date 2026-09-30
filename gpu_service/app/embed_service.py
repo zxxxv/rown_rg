@@ -66,9 +66,7 @@ def resolve_max_chars(configured: int) -> int:
 
 
 class EmbedService:
-    def __init__(
-        self, config: ServiceConfig, *, queue: GpuQueue | None = None
-    ) -> None:
+    def __init__(self, config: ServiceConfig, *, queue: GpuQueue | None = None) -> None:
         self._config = config
         self._embedder: OnnxTextEmbedder | None = None
         self._queue = queue or GpuQueue(config.max_concurrency, config.max_wait_s)

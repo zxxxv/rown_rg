@@ -119,9 +119,7 @@ class GpuQueue:
                     # 실제 처리 시간을 학습한다 - 리랭킹과 임베딩은 세 배 차이가 나고
                     # 그 차이가 예상 대기의 정확도를 좌우한다.
                     took = time.perf_counter() - t_start
-                    self._avg_task_s = (
-                        _EWMA_ALPHA * took + (1 - _EWMA_ALPHA) * self._avg_task_s
-                    )
+                    self._avg_task_s = _EWMA_ALPHA * took + (1 - _EWMA_ALPHA) * self._avg_task_s
                     self._completed += 1
         finally:
             self._in_flight -= 1

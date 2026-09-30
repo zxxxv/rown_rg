@@ -18,9 +18,7 @@ logger = logging.getLogger("gpu_service")
 
 
 class RerankService:
-    def __init__(
-        self, config: ServiceConfig, *, queue: GpuQueue | None = None
-    ) -> None:
+    def __init__(self, config: ServiceConfig, *, queue: GpuQueue | None = None) -> None:
         self._config = config
         self._encoder: OnnxCrossEncoder | None = None
         # 큐를 밖에서 받는 이유: 임베딩 서비스와 **같은 카드**를 쓴다. 각자 하나씩

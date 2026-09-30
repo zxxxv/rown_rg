@@ -120,7 +120,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await sampler
 
 
-
 def gpu_metrics() -> dict[str, object] | None:
     """현재 GPU 상태 — 읽을 수 없으면 None.
 
@@ -194,7 +193,9 @@ async def _gpu_busy_handler(request: Request, exc: GpuBusy) -> JSONResponse:
     """
     logger.warning(
         "gpu busy: in_flight=%d 예상대기=%.1fs 상한=%.0fs",
-        exc.in_flight, exc.estimated_wait_s, exc.limit_s,
+        exc.in_flight,
+        exc.estimated_wait_s,
+        exc.limit_s,
     )
     return JSONResponse(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,

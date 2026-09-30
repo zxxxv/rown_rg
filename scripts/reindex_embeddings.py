@@ -84,8 +84,7 @@ async def reindex_table(
             rows = (
                 await session.execute(
                     text(  # noqa: S608 - 테이블/컬럼명은 상수 표에서만 온다
-                        f"SELECT id, {column} AS body FROM {table} {where} "
-                        f"ORDER BY id LIMIT :limit"
+                        f"SELECT id, {column} AS body FROM {table} {where} ORDER BY id LIMIT :limit"
                     ),
                     params,
                 )
@@ -128,9 +127,7 @@ async def amain(args) -> None:
     total = 0
     for key in args.targets:
         table, column, label = TARGETS[key]
-        total += await reindex_table(
-            table, column, label, apply=args.apply, after_id=args.after_id
-        )
+        total += await reindex_table(table, column, label, apply=args.apply, after_id=args.after_id)
     print(f"\n합계 {total}건 {'갱신' if args.apply else '대상 확인'}")
 
 
