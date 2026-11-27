@@ -122,6 +122,8 @@ class BaseLLMAdapter(ABC):
 
     def _safe_cost(self, response: CompletionResponse) -> Decimal:
         # 가격표에 없는 모델이어도 LLM 호출 자체는 성공해야 하므로 best-effort.
+        if response.cost_usd is not None:
+            return response.cost_usd
         try:
             return CostCalculator.calculate(
                 model=response.model,

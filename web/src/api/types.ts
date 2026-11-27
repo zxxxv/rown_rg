@@ -140,9 +140,9 @@ export const ProjectConfigSchema = z.object({
   // 실패 하나가 config.catch(DEFAULT)로 번지면 모델·깊이까지 전부 둔갑한다(2026-08-21).
   outline: OutlineSchema.optional().catch(undefined),
   // 품질 모드 - 역할별로 모델이 갈린다(백엔드 stages._models_for):
-  //   economy  = 수집·검증 Haiku 4.5 + 본문 GPT-5.4-mini
-  //   standard = 전역 설정 모델(기본 Sonnet 4.6)
-  //   premium  = 수집·검증 Sonnet 4.6 + 본문·파트 계획 Opus 5(그 외 모드는 계획만 Sonnet 4.6).
+  //   economy  = 수집·검증 Haiku 5.5 + 본문 GPT-5.4-mini
+  //   standard = 전역 설정 모델(기본 Sonnet 5.5)
+  //   premium  = 수집 Haiku 5.5·검증 Sonnet 5.5 + 본문·파트 계획 Opus 5.5(그 외 모드는 계획만 Sonnet 5.5).
   model_mode: z.enum(["economy", "standard", "premium"]),
   // 실행 시점 역할별 모델 스냅샷(research/write 등) - 러너가 런 시작 때 기록.
   // 모드 라벨은 코드 매핑이 바뀌면 과거 프로젝트 표시도 따라 바뀌므로, 이 값이

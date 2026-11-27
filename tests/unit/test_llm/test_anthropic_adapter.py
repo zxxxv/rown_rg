@@ -331,6 +331,63 @@ class TestEffort:
         assert "temperature" not in fake.messages.calls[0]
 
 
+class TestModels55:
+    """Sonnet 5.5·Haiku 5.5 교체(2026-11-27) — 400 지점과 기본 effort."""
+
+    @staticmethod
+    def _result(model: str, content: list[Any] | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            content=content or [_text_block("답변")],
+            usage=_usage(),
+            model=model,
+            stop_reason="end_turn",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5-5"])
+    async def test_no_temperature_and_default_low_effort(self, tmp_path: Path, model: str) -> None:
+        """두 모델 다 temperature 비기본값이 400 — 생략. effort 미지정이면 카탈로그 low."""
+        adapter = _make_adapter(tmp_path)
+        fake = _FakeClient([self._result(model)])
+        adapter._client = fake
+
+        await adapter._call_provider(
+            CompletionRequest(messages=[Message(role="user", content="질문")], model=model)
+        )
+        assert "temperature" not in fake.messages.calls[0]
+        assert fake.messages.calls[0]["output_config"] == {"effort": "low"}
+
+    @pytest.mark.asyncio
+    async def test_caller_effort_wins_over_default(self, tmp_path: Path) -> None:
+        adapter = _make_adapter(tmp_path)
+        fake = _FakeClient([self._result("claude-sonnet-5-5")])
+        adapter._client = fake
+
+        await adapter._call_provider(
+            CompletionRequest(
+                messages=[Message(role="user", content="절 작성")],
+                model="claude-sonnet-5-5",
+                effort="medium",
+            )
+        )
+        assert fake.messages.calls[0]["output_config"] == {"effort": "medium"}
+
+    @pytest.mark.asyncio
+    async def test_thinking_block_first_is_skipped(self, tmp_path: Path) -> None:
+        """thinking 기본-on 모델은 응답이 thinking 블록으로 시작한다 — 본문만 모은다."""
+        adapter = _make_adapter(tmp_path)
+        thinking = SimpleNamespace(type="thinking", thinking="", signature="sig")
+        fake = _FakeClient([self._result("claude-haiku-5-5", [thinking, _text_block("본문")])])
+        adapter._client = fake
+
+        resp = await adapter._call_provider(
+            CompletionRequest(
+                messages=[Message(role="user", content="질문")], model="claude-haiku-5-5"
+            )
+        )
+        assert resp.content == "본문"
+
+
 class TestWebSearchCaching:
     @pytest.mark.asyncio
     async def test_pause_turn_loop_caches_and_accumulates_writes(self, tmp_path: Path) -> None:
@@ -442,3 +499,48 @@ class TestWebSearchCaching:
             )
         )
         assert response.content == "최종"
+
+
+class TestWebSearchPerTurnCost:
+    @pytest.mark.asyncio
+    async def test_haiku_55_prices_each_turn_on_its_own_tier(self, tmp_path: Path) -> None:
+        """Turn 1 prompt 50K (base tier), turn 2 prompt 120K (long tier).
+
+        Summing tokens first (170K) would price everything on the long tier.
+        """
+        adapter = _make_adapter(tmp_path)
+        paused = SimpleNamespace(
+            content=[_text_block("mid")],
+            usage=_usage(input_tokens=50_000, output_tokens=1_000),
+            model="claude-haiku-5-5",
+            stop_reason="pause_turn",
+        )
+        done = SimpleNamespace(
+            content=[_text_block("final")],
+            usage=_usage(input_tokens=20_000, output_tokens=1_000, cache_read_input_tokens=100_000),
+            model="claude-haiku-5-5",
+            stop_reason="end_turn",
+        )
+        fake = _FakeClient([paused, done])
+        adapter._client = fake
+
+        response = await adapter._call_provider(
+            CompletionRequest(
+                messages=[Message(role="user", content="spec")],
+                model="claude-haiku-5-5",
+                web_search=WebSearchConfig(max_uses=3),
+            )
+        )
+        from decimal import Decimal
+
+        turn1 = (Decimal(50_000) * Decimal("0.10") + Decimal(1_000) * Decimal("0.50")) / 10**6
+        turn2 = (
+            Decimal(20_000) * Decimal("0.50")
+            + Decimal(100_000) * Decimal("0.05")
+            + Decimal(1_000) * Decimal("2.50")
+        ) / 10**6
+        assert response.cost_usd == turn1.quantize(Decimal("0.000001")) + turn2.quantize(
+            Decimal("0.000001")
+        )
+        # effort defaults to low on every turn of the loop
+        assert all(c["output_config"] == {"effort": "low"} for c in fake.messages.calls)

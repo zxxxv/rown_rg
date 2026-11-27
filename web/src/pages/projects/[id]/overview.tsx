@@ -92,6 +92,9 @@ const MODEL_SHORT_NAME: Record<string, string> = {
   "claude-sonnet-4-6": "Sonnet",
   "claude-sonnet-5": "Sonnet 5",
   "claude-opus-5": "Opus 5",
+  "claude-haiku-5-5": "Haiku 5.5",
+  "claude-sonnet-5-5": "Sonnet 5.5",
+  "claude-opus-5-5": "Opus 5.5",
   "gpt-5.4-mini-2026-03-17": "GPT-mini",
 };
 

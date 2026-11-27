@@ -112,3 +112,34 @@ class TestCostCalculatorNewModels:
             CostCalculator.calculate(
                 model=alias, input_tokens=100, output_tokens=100, cached_input_tokens=0
             )
+
+
+class TestHaiku55LongContextTier:
+    """Haiku 5.5 tiered pricing: prompt over 100K tokens uses $0.50/$2.50."""
+
+    def test_short_prompt_uses_base_rate(self) -> None:
+        cost = CostCalculator.calculate(
+            model="claude-haiku-5-5", input_tokens=100_000, output_tokens=1_000_000
+        )
+        assert cost == Decimal("0.010000") + Decimal("0.500000")
+
+    def test_long_prompt_counts_cache_tokens_and_switches_tier(self) -> None:
+        # 60K fresh + 50K cache read = 110K prompt -> long tier
+        cost = CostCalculator.calculate(
+            model="claude-haiku-5-5",
+            input_tokens=60_000,
+            output_tokens=1_000_000,
+            cached_input_tokens=50_000,
+        )
+        expected = (
+            Decimal(60_000) * Decimal("0.50")
+            + Decimal(50_000) * Decimal("0.05")
+            + Decimal(1_000_000) * Decimal("2.50")
+        ) / Decimal(1_000_000)
+        assert cost == expected.quantize(Decimal("0.000001"))
+
+    def test_sonnet_55_flat_rate(self) -> None:
+        cost = CostCalculator.calculate(
+            model="claude-sonnet-5-5", input_tokens=1_000_000, output_tokens=1_000_000
+        )
+        assert cost == Decimal("12.000000")

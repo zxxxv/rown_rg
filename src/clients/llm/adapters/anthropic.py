@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Any
 
 import structlog
@@ -16,6 +17,8 @@ from src.clients.llm.base import (
     WebSearchConfig,
     WebSource,
 )
+from src.clients.llm.cost import CostCalculator
+from src.clients.llm.models import default_effort
 from src.core.config import settings
 
 logger = structlog.get_logger(__name__)
@@ -49,8 +52,11 @@ def _web_tool_types(model: str) -> tuple[str, str]:
 
 
 # temperature를 받지 않는 모델 접두사 — 지정하면 400(deprecated for this model).
+# claude-sonnet-5·claude-opus-5는 접두 매칭으로 5.5까지 덮는다. Haiku 5.5는 1 이외
+# 값이 400이라(이관 가이드) 아예 생략한다.
 _NO_TEMPERATURE_PREFIXES = (
     "claude-fable-5",
+    "claude-haiku-5-5",
     "claude-sonnet-5",
     "claude-opus-5",
     "claude-opus-4-8",
@@ -72,7 +78,15 @@ _EFFORT_PREFIXES = (
     "claude-opus-4-6",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
+    "claude-haiku-5-5",
 )
+
+
+def _resolve_effort(request: CompletionRequest) -> str | None:
+    """보낼 effort — 호출자 값 우선, 없으면 카탈로그 기본값, 미지원 모델이면 None."""
+    if not _accepts_effort(request.model):
+        return None
+    return request.effort or default_effort(request.model)
 
 
 def _accepts_effort(model: str) -> bool:
@@ -341,13 +355,17 @@ class AnthropicAdapter(BaseLLMAdapter):
         # 추론 예산: thinking 기본-on 모델(Opus 5)의 작성 콜은 추론이 출력으로 과금돼
         # 비용 지배 구간이었다($33.84 런 실측: 출력 661k 중 본문 ~260k). 호출자가
         # effort를 낮춰 보내면 그대로 전달 — 미지원 모델이면 400 예방 차원에서 생략.
-        if request.effort and _accepts_effort(request.model):
-            kwargs["output_config"] = {"effort": request.effort}
+        effort = _resolve_effort(request)
+        if effort:
+            kwargs["output_config"] = {"effort": effort}
         if request.system:
             kwargs["system"] = self._cacheable_system(request.system)
 
         result = await self._client.messages.create(**kwargs)
-        text_blocks = [getattr(b, "text", "") for b in result.content]
+        # thinking 기본-on 모델은 응답이 thinking 블록으로 시작할 수 있다 — 유형으로 거른다.
+        text_blocks = [
+            getattr(b, "text", "") for b in result.content if getattr(b, "type", "") == "text"
+        ]
         return CompletionResponse(
             content="".join(text_blocks),
             input_tokens=result.usage.input_tokens,
@@ -390,6 +408,10 @@ class AnthropicAdapter(BaseLLMAdapter):
         queries: list[str] = []  # 실제 발화된 검색 질의(순서 보존·중복 제거)
         text_parts: list[str] = []
         in_tok = out_tok = cached_tok = cache_write_tok = 0
+        # 턴별 비용 합 — 단가표가 프롬프트 길이로 갈리는 모델(Haiku 5.5, 100K 초과 5배)은
+        # 합계 토큰으로 한 번에 계산하면 턴마다 다른 단가표를 못 가린다.
+        cost_total = Decimal(0)
+        cost_ok = True
         stop_reason = "end_turn"
         model = request.model
         container_id: str | None = None
@@ -401,8 +423,9 @@ class AnthropicAdapter(BaseLLMAdapter):
                 "max_tokens": request.max_tokens,
                 "tools": tools,
             }
-            if request.effort and _accepts_effort(request.model):
-                kwargs["output_config"] = {"effort": request.effort}
+            effort = _resolve_effort(request)
+            if effort:
+                kwargs["output_config"] = {"effort": effort}
             if request.system:
                 kwargs["system"] = self._cacheable_system(request.system)
             # 동적 필터링 웹도구(비-Haiku)는 서버가 code_execution 컨테이너 안에서
@@ -424,6 +447,18 @@ class AnthropicAdapter(BaseLLMAdapter):
             out_tok += result.usage.output_tokens
             cached_tok += getattr(result.usage, "cache_read_input_tokens", 0) or 0
             cache_write_tok += getattr(result.usage, "cache_creation_input_tokens", 0) or 0
+            try:
+                cost_total += CostCalculator.calculate(
+                    model=result.model,
+                    input_tokens=result.usage.input_tokens,
+                    output_tokens=result.usage.output_tokens,
+                    cached_input_tokens=getattr(result.usage, "cache_read_input_tokens", 0) or 0,
+                    cache_write_input_tokens=(
+                        getattr(result.usage, "cache_creation_input_tokens", 0) or 0
+                    ),
+                )
+            except ValueError:
+                cost_ok = False  # 미등록 모델 — 기존 경로(_safe_cost)에 맡긴다
             self._collect_sources(result.content, sources)
             self._collect_queries(result.content, queries)
             text_parts += [
@@ -482,6 +517,7 @@ class AnthropicAdapter(BaseLLMAdapter):
             stop_reason=stop_reason,
             web_sources=web_sources,
             web_queries=queries,
+            cost_usd=cost_total if cost_ok else None,
         )
 
     @staticmethod

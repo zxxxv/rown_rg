@@ -38,6 +38,12 @@ class ModelPricing:
     input: Decimal
     output: Decimal
     cached_input: Decimal
+    # 프롬프트 길이로 단가표가 갈리는 모델(Haiku 5.5: 100K 토큰 초과 시 5배).
+    # 프롬프트 = 입력+캐시 읽기+캐시 쓰기 토큰, **요청 한 번** 기준이다 — 다중 턴
+    # 호출(웹 수집 pause_turn 루프)은 턴마다 따로 판정해야 하므로 어댑터가 턴별
+    # 비용을 합산해 CompletionResponse.cost_usd로 넘긴다.
+    long_context_threshold: int | None = None
+    long_context: "ModelPricing | None" = None
 
 
 @dataclass
@@ -51,6 +57,11 @@ class ModelSpec:
     # 작업(절 작성)은 effort를 낮춰야 한다 — 소비처: services/generation/effort.py.
     # (Sonnet 4.6·Haiku 4.5는 thinking 미지정 시 꺼진 채로 돈다 → False)
     thinking_default_on: bool = False
+    # 요청에 effort가 없을 때 어댑터가 대신 싣는 값. thinking이 기본 켜지고 끌 수
+    # 없는(또는 끄면 실패 모드가 있는) 모델에서, 4.x 시절 추론 없이 돌던 콜(계획·
+    # 검증·수집)이 기본 effort(high/medium)로 추론을 돌며 출력 과금이 튀는 것을 막는다.
+    # 작성 콜은 services/generation/effort.py가 따로 정한다(그 값이 우선).
+    default_effort: str | None = None
 
 
 MODELS: tuple[ModelSpec, ...] = (
@@ -101,9 +112,39 @@ MODELS: tuple[ModelSpec, ...] = (
         thinking_default_on=True,
     ),
     ModelSpec(
+        # 표준 모드 전체·파트 계획·고급 모드 계획/검증의 Sonnet(2026-11-27 4.6에서 교체).
+        # 단가 Sonnet 5와 같고 캐시 읽기만 절반($0.10). thinking은 끌 수 없고
+        # (disabled=400, 대안 between_tools) 기본 effort가 high라, 4.6 기준선(추론 없음)에
+        # 가깝게 default_effort=low — 이관 가이드의 '생성·추출은 low부터' 권고와 같다.
+        # temperature는 400(_NO_TEMPERATURE_PREFIXES의 claude-sonnet-5 접두 매칭).
+        "claude-sonnet-5-5",
+        "anthropic",
+        ModelPricing(Decimal("2"), Decimal("10"), Decimal("0.10")),
+        thinking_default_on=True,
+        default_effort="low",
+    ),
+    ModelSpec(
         "claude-sonnet-4-6",
         "anthropic",
         ModelPricing(Decimal("3"), Decimal("15"), Decimal("0.30")),
+    ),
+    ModelSpec(
+        # 수집(전 모드)·경제 모드 계획/검증의 Haiku(2026-11-27 4.5에서 교체). 단가는
+        # 4.5의 1/10이지만 **프롬프트 100K 토큰 초과 요청은 $0.50/$2.50**(단가표 둘).
+        # 토크나이저가 바뀌어 같은 글이 ~30% 더 많은 토큰이다. thinking 기본 on·기본
+        # effort medium → 수집 루프 추론 과금을 막으려 default_effort=low.
+        # temperature·top_p 비기본값 400, 서버측 refusal fallback 없음.
+        "claude-haiku-5-5",
+        "anthropic",
+        ModelPricing(
+            Decimal("0.10"),
+            Decimal("0.50"),
+            Decimal("0.01"),
+            long_context_threshold=100_000,
+            long_context=ModelPricing(Decimal("0.50"), Decimal("2.50"), Decimal("0.05")),
+        ),
+        thinking_default_on=True,
+        default_effort="low",
     ),
     ModelSpec(
         "claude-haiku-4-5",
@@ -256,3 +297,9 @@ def thinking_default_on(model_id: str) -> bool:
     """thinking이 기본 켜지는 모델인가 — 미등록 모델은 False(보수적)."""
     spec = BY_ID.get(model_id)
     return spec is not None and spec.thinking_default_on
+
+
+def default_effort(model_id: str) -> str | None:
+    """요청에 effort가 없을 때 실을 모델 기본값 — 미등록 모델은 None(파라미터 생략)."""
+    spec = BY_ID.get(model_id)
+    return spec.default_effort if spec is not None else None

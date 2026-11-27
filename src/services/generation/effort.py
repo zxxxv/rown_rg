@@ -16,8 +16,8 @@ pm_verify는 콜 수가 적어 절감 실익이 없고 판정·구조 품질을 
 from src.clients.llm.models import thinking_default_on
 from src.core import app_settings
 
-# Fable 계열은 설정 키를 따로 쓴다 — 아래 write_effort 독스트링 참조.
-_FABLE_PREFIX = "claude-fable"
+# Fable·Sonnet 계열은 설정 키를 따로 쓴다 — 아래 write_effort 독스트링 참조.
+_KEY_PREFIXES = (("claude-fable", "fable_"), ("claude-sonnet", "sonnet_"))
 
 
 def write_effort(model: str, *, synthesis: bool = False) -> str | None:
@@ -35,9 +35,10 @@ def write_effort(model: str, *, synthesis: bool = False) -> str | None:
     Fable 계열은 fable_ 접두 키(fable_write_effort·fable_write_effort_synthesis)를
     읽는다 — 추론을 끌 수 없고 같은 effort에서도 토큰이 더 나올 수 있어 Opus와 한
     키를 공유하면 한쪽을 조일 때 다른 쪽이 딸려 온다(2026-08-20 결정).
+    Sonnet 5.5(표준 모드 작성)도 같은 이유로 sonnet_ 접두 키를 쓴다(2026-11-27).
     """
     if not thinking_default_on(model):
         return None
-    prefix = "fable_" if model.startswith(_FABLE_PREFIX) else ""
+    prefix = next((p for m, p in _KEY_PREFIXES if model.startswith(m)), "")
     key = f"{prefix}write_effort_synthesis" if synthesis else f"{prefix}write_effort"
     return app_settings.get_str(key) or None

@@ -46,14 +46,16 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     openai_api_key: str = ""
 
-    # LLM 역할별 기본 모델 — 테스트·비용 제어 시 .env로 교체 (예: claude-haiku-4-5)
-    planner_model: str = "claude-sonnet-4-6"
+    # LLM 역할별 기본 모델 — 테스트·비용 제어 시 .env로 교체 (예: claude-haiku-5-5)
+    # 2026-11-27 Sonnet 4.6 → 5.5, Haiku 4.5 → 5.5(사용자 결정, A/B 생략). 5.5 두 모델은
+    # 추론을 끌 수 없어 카탈로그 default_effort(low)가 4.x의 '추론 없음' 기준선을 대신한다.
+    planner_model: str = "claude-sonnet-5-5"
     # 수집만 Haiku(2026-08-08 결정): 수집은 질의 생성·도구 오케스트레이션·매니페스트
     # JSON이라 상위 모델 이점이 작고, 부실해도 **작성 앞의 자료 검토 게이트**가 막아
     # '추가 조사'로 복구된다(하방 차단). 런당 ~$3.6 절감. 판정 지표는 회수 건수가 아니라
     # 미커버 절 수 — 게이트에서 실전 확인하고, 뚜렷이 나쁘면 sonnet으로 되돌린다.
-    research_model: str = "claude-haiku-4-5"
-    write_model: str = "claude-sonnet-4-6"
+    research_model: str = "claude-haiku-5-5"
+    write_model: str = "claude-sonnet-5-5"
     # 작성 콜 추론(thinking) 깊이 — thinking 기본-on 모델(Opus 5)에만 적용된다
     # (services/generation/effort.py). 근거가 통째로 프롬프트에 들어가는 절 작성은
     # 추론 집약형이 아닌데 기본 effort(high)로 돌면 출력 과금의 절반 이상이 추론
@@ -76,6 +78,11 @@ class Settings(BaseSettings):
     # 자리에서 출발하되 실전 비용을 보고 이 두 줄만 조정한다.
     fable_write_effort: str = "low"
     fable_write_effort_synthesis: str = "medium"
+    # Sonnet 5.5(표준 모드 작성) 전용 — Opus 키(write_effort=medium)를 공유하면 표준
+    # 런 비용이 고급 모드 결정에 딸려 온다(Fable과 같은 이유로 분리, 2026-11-27).
+    # 4.6 기준선은 추론 없음이라 low에서 출발, 종합 절만 한 단계 위.
+    sonnet_write_effort: str = "low"
+    sonnet_write_effort_synthesis: str = "medium"
     # 웹 리서치 비용 노브 — 검색/회수 횟수와 응답 상한 (챕터당 1콜 분할 수집이라
     # 총 수집 폭 = 챕터 수 × max_uses)
     # 절당 후보 수. 1 = 기본(2026-08-07 확정). 후보 2개는 비용을 두 배로 쓰면서
@@ -477,7 +484,7 @@ class Settings(BaseSettings):
 
     # PM 검증 — assemble 직후 챕터당 1콜, 문서 횡단 일관성 경고 리포트(차단 아님).
     pm_verify_enabled: bool = True
-    verify_model: str = "claude-sonnet-4-6"  # 테스트 시 .env로 haiku 교체
+    verify_model: str = "claude-sonnet-5-5"  # 테스트 시 .env로 haiku 교체
     # 근거 동봉 판정 — 어휘 겹침이 건져 올린 의심 문장만 LLM에 근거와 함께 넘겨
     # 뒷받침 여부를 확인한다(의역 오탐 제거). 끄면 겹침 판정만으로 경고한다.
     claim_verify_enabled: bool = True

@@ -240,24 +240,25 @@ def _source_preview(content_md: str | None) -> str | None:
     return collapsed[:_PREVIEW_MAX_CHARS].rstrip() + "…"
 
 
-_ECONOMY_MODEL = "claude-haiku-4-5"
+_ECONOMY_MODEL = "claude-haiku-5-5"
 # 절약 모드의 본문 작성 모델 — 4파전 실측(2026-08-08): 절당 $0.039로 Sonnet의 1/5인데
 # 인용 분산·개조식 준수는 공동 1위. 대신 서술이 얕아 납품용은 standard를 쓴다.
 _ECONOMY_WRITE_MODEL = "gpt-5.4-mini-2026-03-17"
 # 파트 소주제 계획 전용 — 문서 구조(분석 틀 축 준수·소제목 위계)를 좌우하는데 절당
 # 1콜·600토큰이라 비용이 무시할 수준이라, 절약 모드에서도 상위 모델을 쓴다.
-# (Sonnet 5는 같은 역할에서 계획 실패 1/2회 관측 — 안정성 때문에 4.6 유지)
-_PLAN_MODEL = "claude-sonnet-4-6"
+# (Sonnet 5는 같은 역할에서 계획 실패 1/2회 관측해 4.6을 유지했었다. 2026-11-27
+# 5.5로 교체 — 계획 실패는 파트 계획 재시도 로그(write_plan)로 지켜본다.)
+_PLAN_MODEL = "claude-sonnet-5-5"
 # 고급 모드 — 수집은 표준과 같은 Haiku로 환원(2026-08-14 결정, 절감 -$6.5/런).
 # 같은 주제 고급/표준 쌍 실측($33.84 분해)에서 Sonnet 수집의 품질 이득이 확인되지
 # 않았다: 두 런 모두 20절 완주·분량 동등, Sonnet이 회수 본문을 1.8배 긁었지만 인용
 # 기여는 업로드 자료가 지배(고급 런 인용의 77%)라 회수량이 본문 품질로 이어지지
 # 않았다. 부실 수집의 하방은 표준과 동일하게 작성 앞의 자료 검토 게이트가 막는다.
 # 본문은 모델 품질이 그대로 문장에 남는 구간이라 Opus 유지.
-_PREMIUM_RESEARCH_MODEL = "claude-haiku-4-5"
+_PREMIUM_RESEARCH_MODEL = "claude-haiku-5-5"
 # 목차 설계·pm_verify는 Sonnet 유지 — 런당 콜 수가 적어(설계 1콜·검증 챕터당 1콜)
 # 절감 실익이 없고, 구조·판정 품질은 지키는 쪽이 이득.
-_PREMIUM_SUPPORT_MODEL = "claude-sonnet-4-6"
+_PREMIUM_SUPPORT_MODEL = "claude-sonnet-5-5"
 # Opus 5 → 5.5(2026-09-26 결정). 같은 근거로 쓴 철강 3절 블라인드 정독에서 5.5가
 # 세 절 모두 앞섰다(A Opus 5 low 6.67 / B 5.5 low 7.50 / C 5.5 medium 7.93, 7=납품선).
 # Opus 5는 작업 메모 마커("(출처 n 제외)")·10배 표기 불일치·필수 산출물 누락으로

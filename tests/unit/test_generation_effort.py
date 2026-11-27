@@ -44,3 +44,19 @@ class TestFableUsesOwnKeys:
             assert write_effort("claude-opus-5") == "medium"
         finally:
             app_settings._cache.pop("fable_write_effort", None)
+
+
+class TestSonnetUsesOwnKeys:
+    """Sonnet 5.5(표준 작성)는 sonnet_ 접두 키 — 고급 모드 Opus 키(medium)를 따라가면 안 된다."""
+
+    def test_defaults_match_config(self) -> None:
+        assert write_effort("claude-sonnet-5-5") == "low"
+        assert write_effort("claude-sonnet-5-5", synthesis=True) == "medium"
+
+    def test_sonnet_key_is_independent_of_opus_key(self) -> None:
+        app_settings._cache["write_effort"] = "high"
+        try:
+            assert write_effort("claude-sonnet-5-5") == "low"
+            assert write_effort("claude-opus-5-5") == "high"
+        finally:
+            app_settings._cache.pop("write_effort", None)

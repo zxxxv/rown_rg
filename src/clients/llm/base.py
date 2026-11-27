@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -84,6 +85,11 @@ class CompletionResponse(BaseModel):
     # 검색했는지"는 영영 알 수 없다 — 필수 검색어가 발화됐는지 확인할 수 있는 유일한
     # 계측점이다(철강 사고: 특허 질의 미발화를 사후 추론으로만 알아냄, 2026-09-06).
     web_queries: list[str] = []
+    # 어댑터가 미리 계산한 비용(USD). 다중 턴 호출(웹 수집 pause_turn 루프)은
+    # 턴마다 프롬프트 길이가 달라 단가표가 갈리는 모델(Haiku 5.5)에서 합계 토큰으로
+    # 한 번에 계산하면 틀린다 — 턴별로 계산해 합친 값을 여기 싣는다. None이면
+    # 합계 토큰으로 계산한다(단일 요청).
+    cost_usd: Decimal | None = None
 
 
 # 정상 완결로 인정하는 stop_reason — provider별 표기를 한곳에 모은다.
