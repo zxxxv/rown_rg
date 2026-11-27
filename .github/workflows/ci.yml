@@ -11,9 +11,9 @@ concurrency:
 
 jobs:
   test:
-    # 버전 고정 - ubuntu-latest가 새 Ubuntu로 넘어간 뒤 아래 apt 설치가 exit 100으로
-    # 실패했다(2026-11-27, 9/16까지는 같은 단계 통과). 시스템 라이브러리 이름이
-    # 배포판마다 바뀌므로 CI 머신은 검증된 24.04에 묶어 둔다.
+    # 버전 고정 - 아래 apt 설치가 2026-11-27 exit 100으로 실패했다(9/16까지 통과).
+    # 저장소 간헐 장애였을 수도 있지만, 시스템 라이브러리 이름은 배포판마다 바뀌므로
+    # ubuntu-latest가 넘어가도 깨지지 않게 검증된 24.04에 묶어 둔다.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -51,6 +51,9 @@ jobs:
       ANTHROPIC_API_KEY: ""
       LOG_LEVEL: INFO
       ENVIRONMENT: local
+      # 운영 이미지(python:3.12-slim)와 같은 판으로 고정 - 미지정이면 uv가 러너에 깔린
+      # 판을 집는데, 그게 바뀌면 onnxruntime 휠이 없는 판(3.15 등)으로 설치가 깨진다.
+      UV_PYTHON: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -62,8 +65,9 @@ jobs:
 
       - name: Install system libs for lxml/xmlsec source build
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          # 재시도 - archive.ubuntu.com이 간헐적으로 400을 돌려준다(2026-11-27 재현).
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             libxml2-dev libxslt1-dev libxmlsec1-dev libxmlsec1-openssl pkg-config
 
       - name: Install Python and dependencies
