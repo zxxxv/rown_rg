@@ -66,6 +66,9 @@ class EvidenceInfo(BaseModel):
     scarce: bool = False  # 재료 부족으로 분량 목표를 내렸는지
     # 분할 계획이 무너져 단일 호출로 쓴 절 - 짧고 인용이 얇아진다. 재작성을 권할 신호.
     plan_failed: bool = False
+    # 배정 에이전트의 필수 산출물 중 보강 재생성 뒤에도 본문에 없는 것(이름). 빈 목록=전부 있음
+    # 또는 계약 없음. 사람이 핵심 포인트에 명시하거나 다시 쓸 근거(2026-09-16).
+    outputs_missing: list[str] = []
 
 
 class ProcessingInfo(BaseModel):

@@ -17,6 +17,7 @@ this file.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from pathlib import Path
@@ -36,6 +37,7 @@ from src.services.indexing._pages import assign_chunk_pages, strip_page_markers
 from src.services.indexing.bibliography import extract_bibliography
 from src.services.indexing.published_year import extract_published_year
 from src.services.indexing.terms import mine_and_store_quietly
+from src.services.indexing.timing import StepTimer
 from src.services.qa.span_vectors import store_quietly
 
 if TYPE_CHECKING:
@@ -85,6 +87,19 @@ class SourceInput(BaseModel):
         return self
 
 
+async def _persist_timing(session_maker, source_id: UUID, timing: dict[str, float]) -> None:
+    """단계별 소요를 자료 행 메타(index_timing)에 남긴다 — 로그가 밀려나도 화면·DB에서
+    되짚을 수 있게. 실패는 비치명(계측이 색인을 죽이면 안 된다)."""
+    try:
+        async with session_maker() as session:
+            row = await session.get(ProjectSource, source_id)
+            if row is not None:
+                row.metadata_ = {**(row.metadata_ or {}), "index_timing": timing}
+                await session.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("indexing.timing_persist_failed", source_id=str(source_id), exc_info=True)
+
+
 class IndexingResult(BaseModel):
     """Outcome of a single source indexing run."""
 
@@ -103,6 +118,9 @@ class IndexingResult(BaseModel):
     # 전에는 경고가 로그에만 남아 폴백이 화면에서 정상으로 보였다(2026-08-20 실사고).
     parser_name: str = ""
     parse_warnings: list[str] = Field(default_factory=list)
+    # 단계별 소요(ms): parse·upsert·chunk·embed·insert·spans·terms·total.
+    # 색인 2시간 39분의 정체를 자료·단계 단위로 갈라 보기 위한 계측(2026-09-28).
+    timing: dict[str, float] = Field(default_factory=dict)
 
 
 class VectorIndexingService:
@@ -146,6 +164,7 @@ class VectorIndexingService:
             wall-clock time.
         """
         t0 = time.perf_counter()
+        timer = StepTimer()
         logger.info(
             "indexing.start",
             project_id=str(source.project_id),
@@ -154,6 +173,7 @@ class VectorIndexingService:
         )
 
         parse_result = await self._parser_registry.parse(source.file_path)
+        timer.lap("parse_ms")
         logger.info(
             "indexing.parsed",
             project_id=str(source.project_id),
@@ -170,6 +190,7 @@ class VectorIndexingService:
                 await self._apply_doc_title(session, source_id, doc_title, bib)
             deleted = await self._delete_existing_chunks(session, source_id)
             await session.commit()
+        timer.lap("upsert_ms")
         logger.info(
             "indexing.upserted",
             project_id=str(source.project_id),
@@ -184,6 +205,7 @@ class VectorIndexingService:
         # 결과로 싣는다(자료 검토 게이트가 자료 단위 값을 쓴다).
         year = extract_published_year(source.title or Path(source.file_path).name, clean_md[:4000])
         chunks = await self._chunking_service.chunk_markdown(clean_md, source_id)
+        timer.lap("chunk_ms")
         if not chunks:
             elapsed = (time.perf_counter() - t0) * 1000
             logger.info(
@@ -235,53 +257,72 @@ class VectorIndexingService:
             embed_results.extend(
                 await self._embedding_client.embed_batch([c.content for c in batch])
             )
+        timer.lap("embed_ms")
 
         # 세션 #2: 새 chunks 일괄 INSERT. 근거로 못 쓰는 청크는 여기서 표시한다 —
         # 지우지 않고 검색에서만 뺀다(원문 대조 화면은 모델이 받은 것을 그대로 보여줘야 한다).
-        async with self._session_maker() as session:
-            metas = await excluded_metadata(session, source.project_id, chunks)
-            models = [
-                ChunkModel(
-                    # id를 여기서 정한다 - 대목 벡터가 청크 id로 매이는데, DB가 만들게
-                    # 두면 id를 알려고 flush를 한 번 더 해야 한다. 값은 서버 기본값과
-                    # 같은 uuid4라 저장되는 것에 차이가 없다.
-                    id=uuid4(),
-                    project_id=source.project_id,
-                    source_id=source_id,
-                    track=source.track,
-                    content=c.content,
-                    embedding=embed_results[i].embedding,
-                    chunk_index=c.chunk_index,
-                    metadata_=metas[i],
-                )
-                for i, c in enumerate(chunks)
-            ]
-            session.add_all(models)
-            # 배제된 청크는 검색에 안 나오므로 근거가 될 일이 없다 - 대목 벡터도 안 만든다.
-            span_targets = [
-                (m.id, m.content)
-                for m, meta in zip(models, metas, strict=True)
-                if not meta.get("excluded")
-            ]
-            await session.commit()
+        async def _insert() -> list[tuple]:
+            t_ins = time.perf_counter()
+            async with self._session_maker() as session:
+                metas = await excluded_metadata(session, source.project_id, chunks)
+                models = [
+                    ChunkModel(
+                        # id를 여기서 정한다 - 대목 벡터가 청크 id로 매이는데, DB가 만들게
+                        # 두면 id를 알려고 flush를 한 번 더 해야 한다. 값은 서버 기본값과
+                        # 같은 uuid4라 저장되는 것에 차이가 없다.
+                        id=uuid4(),
+                        project_id=source.project_id,
+                        source_id=source_id,
+                        track=source.track,
+                        content=c.content,
+                        embedding=embed_results[i].embedding,
+                        chunk_index=c.chunk_index,
+                        metadata_=metas[i],
+                    )
+                    for i, c in enumerate(chunks)
+                ]
+                session.add_all(models)
+                # 배제된 청크는 검색에 안 나오므로 근거가 될 일이 없다 - 대목 벡터도 안 만든다.
+                targets = [
+                    (m.id, m.content)
+                    for m, meta in zip(models, metas, strict=True)
+                    if not meta.get("excluded")
+                ]
+                await session.commit()
+            timer.steps["insert_ms"] = round((time.perf_counter() - t_ins) * 1000, 1)
+            return targets
 
-        # 대목 벡터 - 근거 대조가 볼 때마다 다시 만들던 것을 여기서 한 번 만든다.
-        # 자료 한 건당 ~2.6초. 실패해도 색인은 성공이다(services/qa/span_vectors).
-        await store_quietly(self._session_maker, span_targets, client=self._embedding_client)
+        async def _mine_terms() -> None:
+            # 용어 채굴 - 문서 전체에서 정의·한영 병기를 캐 자료 행에 적립한다(작성 주입
+            # 재료, indexing/terms). 청크 단위가 아니라 문서 단위여야 한다 - 정의가 있는
+            # 자리와 용어가 쓰인 자리를 청킹이 갈라놓는 것이 이 기능이 막는 병리다. 실패
+            # 비치명. INSERT(HNSW 삽입, 청크당 수십 ms)와 겹쳐 돌린다(2026-09-28) — INSERT가
+            # 세션을 먼저 잡은 뒤 시작하므로 세션 순서 계약이 유지되고, 자료 행 메타를
+            # 쓰는 쪽은 이 코루틴뿐이라 경합이 없다.
+            t_terms = time.perf_counter()
+            await mine_and_store_quietly(
+                self._session_maker, source_id, clean_md, project_id=source.project_id
+            )
+            timer.steps["terms_ms"] = round((time.perf_counter() - t_terms) * 1000, 1)
 
-        # 용어 채굴 - 문서 전체에서 정의·한영 병기를 캐 자료 행에 적립한다(작성 주입 재료,
-        # indexing/terms). 청크 단위가 아니라 문서 단위여야 한다 - 정의가 있는 자리와
-        # 용어가 쓰인 자리를 청킹이 갈라놓는 것이 이 기능이 막는 병리다. 실패 비치명.
-        await mine_and_store_quietly(
-            self._session_maker, source_id, clean_md, project_id=source.project_id
-        )
+        span_targets, _ = await asyncio.gather(_insert(), _mine_terms())
+        timer.lap("insert_wall_ms")
+
+        # 대목 벡터 - 근거 대조가 볼 때마다 다시 만들던 것을 색인 안에서 만들던 경로.
+        # 기본은 색인 뒤 백그라운드(span_vectors.backfill_in_background, 색인 단계가 띄운다).
+        if settings.index_span_vectors_inline:
+            await store_quietly(self._session_maker, span_targets, client=self._embedding_client)
+        timer.lap("spans_ms")
 
         elapsed = (time.perf_counter() - t0) * 1000
+        timing = timer.as_dict()
+        await _persist_timing(self._session_maker, source_id, timing)
         logger.info(
             "indexing.complete",
             source_id=str(source_id),
             chunks_created=len(chunks),
             elapsed_ms=round(elapsed, 1),
+            **timing,
         )
         return IndexingResult(
             page_count=parse_result.metadata.page_count,
@@ -292,6 +333,7 @@ class VectorIndexingService:
             published_year=year,
             parser_name=parse_result.parser_name,
             parse_warnings=parse_result.warnings,
+            timing=timing,
         )
 
     async def _apply_doc_title(

@@ -206,9 +206,17 @@ def _validate_outline_config(
     try:
         parsed = OutlineIn.model_validate(outline)
     except PydanticValidationError as e:
+        # 어느 절의 어느 칸이 왜 틀렸는지 사람 말로 — "String should have at most 300
+        # characters"만 보여줘서는 300자가 어느 칸인지 알 수 없다(2026-09-17 운영: 목차
+        # 저장 422를 11번 받고도 원인을 못 찾았다. 300자 칸은 특허 검색어뿐이었다).
+        from src.api.middleware.error_handler import _field_path, _friendly_reason
+
+        first = e.errors()[0]
+        where = _field_path(("chapters", *tuple(first.get("loc", ()))[1:]))
+        reason = _friendly_reason(first)
+        detail = f"{where}: {reason}" if where else reason
         raise ValidationError(
-            message=f"outline 형식이 올바르지 않습니다: {e.errors()[0].get('msg', '')}",
-            code="INVALID_OUTLINE",
+            message=f"목차 저장 불가 — {detail}", code="INVALID_OUTLINE"
         ) from None
     sections = [s for ch in parsed.chapters for s in ch.sections]
     if not sections:
@@ -1003,6 +1011,11 @@ class DriftSectionRead(BaseModel):
     excluded_sources: list[dict[str, str]] = []
     # 잠긴 절은 미반영이어도 다시 쓸 수 없다 - 화면이 고르지 못하게 막고 이유를 보인다.
     locked: bool = False
+    # 근거 충분성(검색 리허설) — {band, found, needed, floor, missing_types, gap}. 지금
+    # 계획 기준의 판정이 있을 때만 싣는다(없거나 낡았으면 None). 목차를 고친 직후
+    # 설계 재계산이 낡은 절만 다시 재어 채운다 — 사람이 쓰기 전에 "자료가 모자란
+    # 절"을 알아야 '자료 더 찾기'로 갈 수 있다(2026-09-16).
+    evidence: dict[str, Any] | None = None
 
 
 class DriftRelatedRead(BaseModel):
@@ -1028,6 +1041,10 @@ class DriftRead(BaseModel):
     n_plan_changed: int
     n_source_excluded: int
     n_missing: int
+    # 본문을 쓴 뒤 채택 자료에 청크가 새로 생긴 절 수(새 자료 미반영).
+    n_sources_added: int = 0
+    # 근거가 없거나 모자란(또는 요구 종류가 빠진) 미반영 절 수 — 카드의 '자료 더 찾기' 근거.
+    n_evidence_gap: int = 0
 
 
 @router.get("/{project_id}/drift", response_model=DriftRead)
@@ -1068,9 +1085,31 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                 # 번호도 함께 — 절 안정 id 이전 보고서의 위치 폴백에 쓴다.
                 Section.chapter_number,
                 Section.section_number,
+                # 마지막 저장 시각 — 그 뒤 생긴 청크가 있으면 '새 자료 미반영'.
+                Section.updated_at,
             ).where(Section.project_id == project.id)
         )
     ).all()
+    # 채택 자료의 가장 최근 청크 생성 시각 — 추가 검색·업로드·다시 색인이 전부 여기 잡힌다.
+    # 본문을 쓴 뒤에 생긴 청크는 그 절이 본 적 없는 근거다(2026-09-16: 자료 10건·청크
+    # 660개를 넣었는데 미반영 사유가 없어 어느 화면도 다시 쓰라고 안 했다).
+    from sqlalchemy import func as _func
+
+    latest_chunk_at = (
+        await session.execute(
+            select(_func.max(Chunk.created_at))
+            .join(ProjectSource, ProjectSource.id == Chunk.source_id)
+            .where(Chunk.project_id == project.id, ProjectSource.is_included.is_(True))
+        )
+    ).scalar_one_or_none()
+
+    def _seen_chunks_at(meta: dict | None) -> datetime | None:
+        raw = (meta or {}).get("drift_seen_chunks_at")
+        try:
+            return datetime.fromisoformat(raw) if raw else None
+        except (TypeError, ValueError):
+            return None
+
     # sections.source_ids는 이름과 달리 **청크 id**다 — 자료 채택 여부를 보려면
     # 청크→자료로 한 번 접어야 한다. 제외된 자료만 실어 오면 되므로 조인 한 번.
     dropped = {
@@ -1091,9 +1130,13 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
         # "이 제외는 괜찮다"고 사람이 넘긴 자료는 다시 묻지 않는다(무시). 뒤에 **다른**
         # 자료가 빠지면 그건 새 사실이라 다시 뜬다 - 무시가 영구 침묵이 되지 않게.
         seen = {str(x) for x in (row.meta or {}).get("drift_dismissed_sources", [])}
+        # 새 자료 판정의 기준 시각 = 마지막 저장과 마지막 '이대로 두기' 중 늦은 쪽.
+        marks = [t for t in (row.updated_at, _seen_chunks_at(row.meta)) if t is not None]
+        baseline = max(marks) if marks else None
+        has_content = bool((row.content or "").strip())
         return SectionSnapshot(
             section_id=section_id,
-            has_content=bool((row.content or "").strip()),
+            has_content=has_content,
             plan_hash=plan_hash,
             excluded_source_ids=tuple(
                 dict.fromkeys(
@@ -1101,6 +1144,12 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                     for cid in (row.source_ids or [])
                     if cid in dropped and str(dropped[cid][0]) not in seen
                 )
+            ),
+            sources_added=bool(
+                has_content
+                and latest_chunk_at is not None
+                and baseline is not None
+                and latest_chunk_at > baseline
             ),
         )
 
@@ -1126,6 +1175,7 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
     from src.services.sections.drift import related_sections
 
     related = related_sections(plans, items)
+    evidence = await _drift_evidence(project, plans, [d.section_id for d in items])
     return DriftRead(
         sections=[
             DriftSectionRead(
@@ -1137,9 +1187,11 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
                     for sid in d.excluded_source_ids
                 ],
                 locked=locked_by_id.get(d.section_id, False),
+                evidence=evidence.get(d.section_id),
             )
             for d in items
         ],
+        n_evidence_gap=sum(1 for d in items if (evidence.get(d.section_id) or {}).get("gap")),
         related=[
             DriftRelatedRead(
                 section_id=str(r.section_id),
@@ -1152,7 +1204,54 @@ async def _drift_for(session: AsyncSession, project: Project) -> DriftRead:
         n_plan_changed=sum(1 for d in items if "plan_changed" in d.reasons),
         n_source_excluded=sum(1 for d in items if "source_excluded" in d.reasons),
         n_missing=sum(1 for d in items if "missing" in d.reasons),
+        n_sources_added=sum(1 for d in items if "sources_added" in d.reasons),
     )
+
+
+async def _drift_evidence(
+    project: Project, plans: list[SectionPlan], section_ids: list[UUID]
+) -> dict[UUID, dict[str, Any]]:
+    """미반영 절의 근거 충분성 — 지금 계획 지문과 맞는 리허설 행만 믿는다.
+
+    낡은 행(목차 고치기 전 판정)을 실으면 "근거 충분"이 거짓 안심이 된다. 지문이 다르면
+    판정 없음(None)으로 두고, 설계 재계산이 곧 채운다(runner._rehearse_after_refresh).
+    """
+    from src.services.retrieval.rehearsal import (
+        BAND_EMPTY,
+        BAND_HYDE,
+        current_index_version,
+        empty_floor,
+        load_rehearsal_bands,
+        plan_fingerprint,
+    )
+    from src.services.retrieval.requirements import describe
+
+    if not section_ids:
+        return {}
+    try:
+        rows = await load_rehearsal_bands(project.id, await current_index_version(project.id))
+    except Exception:
+        logger.warning("drift.evidence_failed", project_id=str(project.id), exc_info=True)
+        return {}
+    plan_by_id = {p.section_id: p for p in plans}
+    out: dict[UUID, dict[str, Any]] = {}
+    for sid in section_ids:
+        row, plan = rows.get(sid), plan_by_id.get(sid)
+        if row is None or plan is None or row.get("plan_hash") != plan_fingerprint(plan):
+            continue
+        warnings = row.get("warnings") or {}
+        missing = [str(t) for t in (warnings.get("missing_types") or [])]
+        band = str(row.get("band") or "")
+        needed = int(row.get("needed") or 0)
+        out[sid] = {
+            "band": band,
+            "found": int(row.get("floor_passed") or 0),
+            "needed": needed,
+            "floor": empty_floor(needed) if needed else 0,
+            "missing_types": [describe([t]) for t in missing],
+            "gap": band in (BAND_EMPTY, BAND_HYDE) or bool(missing),
+        }
+    return out
 
 
 class CostBasisRead(BaseModel):
@@ -1309,7 +1408,12 @@ async def dismiss_drift(
         # 지금 빠져 있는 자료만 기억한다 - 나중에 다른 자료가 빠지면 그건 새 사실이다.
         seen = {str(x) for x in (row.meta or {}).get("drift_dismissed_sources", [])}
         seen |= {str(excluded[cid]) for cid in (row.source_ids or []) if cid in excluded}
-        row.meta = {**(row.meta or {}), "drift_dismissed_sources": sorted(seen)}
+        row.meta = {
+            **(row.meta or {}),
+            "drift_dismissed_sources": sorted(seen),
+            # 지금까지 생긴 새 자료는 봤다 - 이 뒤에 또 생기면 그건 새 사실이라 다시 뜬다.
+            "drift_seen_chunks_at": clock_now().isoformat(),
+        }
         dismissed.append(label)
     await session.commit()
     logger.info(
@@ -1465,6 +1569,15 @@ async def persist_instruction(
     return True
 
 
+class CollectMoreRequest(BaseModel):
+    """추가 검색의 겨냥 — 비우면 종전대로(자료 0건 절 자동), 주면 그 절 제목만 겨냥한다.
+
+    미반영 카드의 '자료 더 찾기'가 근거 부족 절을 넘긴다(2026-09-16).
+    """
+
+    section_ids: list[UUID] = Field(default_factory=list, max_length=60)
+
+
 class RewriteBatchRequest(BaseModel):
     """미반영 절을 골라 다시 쓰기 — 대상은 사람이 고른다(자동 재작성은 안 한다).
 
@@ -1480,6 +1593,23 @@ class RewriteBatchRequest(BaseModel):
 
 
 REWRITE_JOB = "rewrite_batch"
+
+
+def _design_is_stale(config: dict | None, targets: list[UUID]) -> bool:
+    """재작성 전에 설계를 다시 뽑아야 하는가 - 정본이 목차와 어긋났거나 대상 절 분담이 없을 때.
+
+    2026-09-16 운영: 정본을 목차에서 파생해 재작성 계약은 바로잡혔는데, 소재 분담
+    (_design_plan)은 옛 것(4.1이 SWOT+GTM+BM+로드맵)이 그대로 주입될 수 있었다. 분담은
+    작성기의 '이 절이 정본으로 쓸 토픽'이라 낡으면 새 절의 소재를 기존 절이 삼킨다.
+    """
+    from src.services.generation.planner import plan_is_stale
+
+    if plan_is_stale(config):
+        return True
+    notes = (config or {}).get("_design_plan") if isinstance(config, dict) else None
+    if not isinstance(notes, dict):
+        return True
+    return any(str(sid) not in notes for sid in targets)
 
 
 async def _rewrite_batch_body(
@@ -1570,6 +1700,7 @@ async def collect_more(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_async_session)],
     current_user: Annotated[User, Depends(require_writer)],
+    data: CollectMoreRequest | None = None,
 ) -> dict[str, Any]:
     """자료를 더 모은다 — 게이트와 무관하게 **언제든**.
 
@@ -1582,6 +1713,7 @@ async def collect_more(
     보충만 한다 — 완주한 보고서가 난데없이 '검토 대기'로 바뀌지 않게.
     """
     from src.clients.llm.quota_gate import check_user_quota
+    from src.services.generation.planner import effective_plan
     from src.services.jobs import start_job
     from src.workflows.runner import _spawn_collect_more
 
@@ -1589,15 +1721,81 @@ async def collect_more(
     await check_user_quota(project.owner_id)
     pending = await get_pending_gate(session, project.id)
     reopen_gate = bool(pending and pending["gate"] == ReviewGate.SOURCE_POOL.value)
+    # 겨냥 절 — 지금 목차에서 제목을 찾는다(수집은 절 제목으로 절을 가리킨다).
+    wanted = {sid for sid in (data.section_ids if data else [])}
+    focus_titles = [p.title for p in effective_plan(project.config) if p.section_id in wanted]
 
     async def _body(_job) -> None:
-        _spawn_collect_more(project.id, reopen_gate=reopen_gate)
+        _spawn_collect_more(project.id, reopen_gate=reopen_gate, focus_titles=focus_titles or None)
 
     started = start_job(project.id, COLLECT_MORE_JOB, _body)
     if started is None:
         return {"started": False, "running": True}
-    logger.info("collect_more.started", project_id=str(project.id), reopen_gate=reopen_gate)
-    return {"started": True, "running": True, "reopen_gate": reopen_gate}
+    logger.info(
+        "collect_more.started",
+        project_id=str(project.id),
+        reopen_gate=reopen_gate,
+        n_focus=len(focus_titles),
+    )
+    return {
+        "started": True,
+        "running": True,
+        "reopen_gate": reopen_gate,
+        "n_focus": len(focus_titles),
+    }
+
+
+REINDEX_JOB = "reindex"
+
+
+@router.post("/{project_id}/sources/reindex", status_code=status.HTTP_202_ACCEPTED)
+async def reindex_sources(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    current_user: Annotated[User, Depends(require_writer)],
+) -> dict[str, Any]:
+    """본문은 있는데 색인이 안 된 채택 자료를 다시 색인한다 — 완료된 보고서에도.
+
+    2026-09-16 운영 전수 조사: 8/10~8/12 프로젝트 셋에서 회수된 웹 자료 33건·업로드 2건이
+    0청크로 남아 작성기가 본 적이 없었다(당시 색인 크래시 사고 잔재). '다시 열기' 없이
+    색인만 채운다 — 리허설·작성·재조립은 안 돈다. 새 근거는 미반영 카드가 잡아
+    '목차대로 갱신'으로 이어진다. 같은 프로젝트에 이미 돌고 있으면 거절(started=false).
+    """
+    from src.services.jobs import start_job
+    from src.workflows.stages import index_missing_sources
+
+    project = await _get_authorized_project(project_id, session, current_user)
+
+    async def _body(job) -> None:
+        job.current = "색인 안 된 자료 확인 중"
+        result = await index_missing_sources(project.id)
+        job.done = int(result.get("indexed", 0))
+        job.total = job.done + int(result.get("remaining", 0))
+        job.current = f"색인 {job.done}건 완료"
+        if result.get("remaining"):
+            job.failures["remaining"] = f"본문은 있는데 여전히 0청크인 자료 {result['remaining']}건"
+
+    started = start_job(project.id, REINDEX_JOB, _body)
+    if started is None:
+        return {"started": False, "running": True}
+    logger.info("reindex.started", project_id=str(project.id))
+    return {"started": True, "running": True}
+
+
+@router.get("/{project_id}/sources/reindex")
+async def reindex_status(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    current_user: Annotated[User, Depends(get_current_active_user)],
+) -> dict[str, Any]:
+    """다시 색인 작업의 진행 — 화면이 돌고 있는 동안 폴링한다."""
+    from src.services.jobs import get_job
+
+    project = await _get_authorized_project(project_id, session, current_user)
+    job = get_job(project.id, REINDEX_JOB)
+    if job is None:
+        return {"kind": REINDEX_JOB, "running": False, "total": 0, "done": 0, "current": ""}
+    return job.as_dict()
 
 
 @router.post("/{project_id}/rewrite-batch", status_code=status.HTTP_202_ACCEPTED)
@@ -1689,7 +1887,9 @@ async def rewrite_batch(
             j,
             created_by=current_user.id,
             save_instruction=data.save_instruction,
-            refresh_plan_first=data.mode == "outline",
+            # 설계(계획 정본·소재 분담)가 목차와 어긋났거나 대상 절의 분담이 없으면 어느
+            # 모드든 먼저 다시 뽑는다 - 옛 분담이 주입되면 절이 남의 소재를 삼킨다.
+            refresh_plan_first=data.mode == "outline" or _design_is_stale(project.config, targets),
         ),
         total=len(targets),
         queue=targets,
@@ -1950,13 +2150,18 @@ MAX_SOURCE_UPLOAD_BYTES = settings.max_upload_bytes  # 단일 진실 = config(20
 _FILE_SOURCE_LABEL = {"upload": "업로드 파일", "library": "라이브러리 자료"}
 
 
-def _to_source_item(row: ProjectSource) -> SourceItemRead:
+def _to_source_item(row: ProjectSource, *, n_chunks: int | None = None) -> SourceItemRead:
     """project_sources 행 → 자료 검토 페이지용 항목.
 
     web_search는 수집 원문(metadata.content_md) 발췌를 미리보기로, 파일 소스(upload·library)는
     색인된 조각 수를 근거(has_content)로 삼는다 — 파일은 파싱·청킹돼 chunks에만 저장되고
     metadata엔 원문을 두지 않는다.
+
+    n_chunks: 웹·특허 자료의 실제 청크 수(목록 조회가 chunks를 세어 넘긴다). None이면
+    미상 — 본문이 있는데 0이면 '색인 안 됨'이라 화면이 다시 색인을 권한다(2026-09-16
+    전수 조사: 회수는 됐는데 색인이 안 된 자료가 세 프로젝트에 35건, 화면엔 정상으로 보였다).
     """
+    from src.core.source_roles import role_of_meta
     from src.workflows.stages import _source_preview, has_usable_content, relevance_excerpt
 
     meta = row.metadata_ or {}
@@ -1992,6 +2197,8 @@ def _to_source_item(row: ProjectSource) -> SourceItemRead:
             n_chunks=chunks,
             created_at=row.created_at,
             published_year=meta.get("published_year"),
+            role=role_of_meta(meta),
+            role_auto=bool(meta.get("role_auto")),
         )
     content_md = meta.get("content_md") or ""
     usable = has_usable_content(content_md)
@@ -2010,6 +2217,7 @@ def _to_source_item(row: ProjectSource) -> SourceItemRead:
         if usable
         else None,
         has_content=usable,
+        n_chunks=n_chunks,
         created_at=row.created_at,
         # 웹은 색인 전에도 수집이 준 page_age에서 연도를 파생해 보여준다(2026-08-17)
         published_year=meta.get("published_year") or year_from_page_age(meta.get("page_age")),
@@ -2027,6 +2235,10 @@ async def list_project_sources(
     수집(collect)이 스테이징한 전 출처 + 사용자가 추가한 파일 소스를 돌려준다
     (제외분 포함 — is_included로 구분).
     """
+    from sqlalchemy import func
+
+    from src.db.models.chunk import Chunk
+
     project = await _get_authorized_project(project_id, session, current_user)
     rows = (
         (
@@ -2039,7 +2251,18 @@ async def list_project_sources(
         .scalars()
         .all()
     )
-    return [_to_source_item(row) for row in rows]
+    # 자료별 실제 청크 수 — 웹·특허는 metadata에 조각 수가 없어 '회수됐는데 색인 안 됨'을
+    # 화면이 가를 수 없었다. 한 번의 group by로 센다.
+    counted = dict(
+        (
+            await session.execute(
+                select(Chunk.source_id, func.count())
+                .where(Chunk.project_id == project.id, Chunk.track == "content")
+                .group_by(Chunk.source_id)
+            )
+        ).all()
+    )
+    return [_to_source_item(row, n_chunks=int(counted.get(row.id, 0))) for row in rows]
 
 
 @router.patch("/{project_id}/sources/{source_id}", response_model=SourceItemRead)
@@ -2061,8 +2284,20 @@ async def update_project_source(
     ).scalar_one_or_none()
     if row is None:
         raise NotFoundError(message="자료를 찾을 수 없습니다", code="SOURCE_NOT_FOUND")
-    changed = row.is_included != data.is_included
-    row.is_included = data.is_included
+    if data.role is not None:
+        from src.core.source_roles import SOURCE_ROLES
+
+        if data.role not in SOURCE_ROLES:
+            raise ValidationError(message="알 수 없는 자료 역할", code="SOURCE_ROLE_INVALID")
+        # 역할 지정은 사람의 판정이다 — 자동 제안 표시(role_auto)를 지운다. 검색 결과
+        # 자체는 안 바뀌고(같은 청크) 작성이 다르게 다루므로 리허설 캐시는 그대로 둔다.
+        meta = dict(row.metadata_ or {})
+        meta["role"] = data.role
+        meta.pop("role_auto", None)
+        row.metadata_ = meta
+    changed = data.is_included is not None and row.is_included != data.is_included
+    if data.is_included is not None:
+        row.is_included = data.is_included
     await session.flush()
     if changed:
         # 채택 토글은 검색 결과를 바꾼다(검색 SQL이 제외분을 거른다) — 리허설 캐시
@@ -2367,6 +2602,17 @@ async def upload_project_source(
     # 타임아웃에 걸려 '실패'로 보인다(실제로는 뒤에서 끝나 있었다). 자리 행을 먼저
     # 돌려주고 색인은 뒤에서 돈다.
     row = await _placeholder_source(session, source)
+    # 자료 역할 자동 제안 — 파일명에 '의견서'·'v1'·'수정본'이 있으면 검토 의견서·이전 판
+    # 보고서로 표시한다(사람이 화면에서 바꾼다). 1차 자료와 같은 등급으로 들어가면 보고서가
+    # 자기 이전 판을 인용한다(2026-09-16 실측 38%).
+    from src.core.source_roles import infer_role_from_filename
+
+    inferred = infer_role_from_filename(safe_name)
+    if inferred is not None:
+        meta = dict(row.metadata_ or {})
+        meta["role"] = inferred
+        meta["role_auto"] = True
+        row.metadata_ = meta
     if project.status in _INDEX_DEFER_STATUSES:
         # 실행 전 업로드는 색인을 런의 색인 단계로 미룬다(2026-08-20 사용자 결정 —
         # 색인의 소유자를 한 곳으로). 업로드는 파일 저장만으로 즉시 끝나고, 파싱·
@@ -3808,6 +4054,7 @@ def _evidence_info(row: Section) -> EvidenceInfo:
         count=count if isinstance(count, int) else None,
         scarce=_is_evidence_scarce(meta),
         plan_failed=bool(meta.get("plan_failed")),
+        outputs_missing=_str_list(meta.get("outputs_missing"), limit=12),
     )
 
 

@@ -54,6 +54,7 @@ from src.services.qa.gate import (
     short_mantissas,
     truncated_lines,
 )
+from src.services.qa.section_refs import outline_labels, section_ref_issues
 from src.services.qa.table_check import (
     declared_lists_unfilled,
     table_duplicate_row_cells,
@@ -64,6 +65,7 @@ from src.services.qa.table_check import (
 )
 from src.services.qa.term_notation import term_notation_findings
 from src.services.sections.evidence import marker_chunk_ids
+from src.services.sections.self_assessed import self_assessed_issues
 
 logger = structlog.get_logger(__name__)
 
@@ -1336,6 +1338,13 @@ async def evidence_findings(
             )
         )
         out.extend(content_findings(row, n_sources=n_sources, renumbered=renumbered))
+        # 절 참조 정합성·자체 평가 표기(2026-09-16 알츠하이머 정독의 잔여 결함 두 계급) —
+        # 둘 다 결정적이라 LLM 판정 여부와 무관하게 늘 돈다.
+        ref_label = f"{row.chapter_number}.{row.section_number}"
+        for detail in section_ref_issues(row.content or "", outline_labels(chapters)):
+            out.append(_finding(row.chapter_number, ref_label, "warning", "절 참조 불일치", detail))
+        for detail in self_assessed_issues(row.content or ""):
+            out.append(_finding(row.chapter_number, ref_label, "warning", "자체 평가 표기", detail))
         out.extend(_misattribution_findings(row, chunk_texts, renumbered=renumbered))
         out.extend(_table_findings(row, chunk_texts, renumbered=renumbered))
         out.extend(

@@ -25,6 +25,7 @@ from typing import Any
 from src.core.outline import CHARS_PER_PAGE
 from src.core.types import SectionPlan
 from src.prompts import AnalystSpec
+from src.services.generation.outputs import outputs_for_section
 from src.services.generation.writer_context import build_writer_context
 from src.services.qa.gate import DEFAULT_MAX_CHARS, DEFAULT_MIN_CHARS
 from src.services.research.web_research import collection_topic
@@ -264,6 +265,9 @@ def build_design_brief(
             # 검색기가 실제로 쓰는 문자열. 화면과 실행이 같아야 이 게이트가 의미 있다.
             "search_query": section_search_query(s),
             "volume": _volume(s, catalog),
+            # 배정 에이전트의 필수 산출물 이름 — AI 계획(writing_plan)이 이 자리를 두어야
+            # 파트 계획이 그 산출물을 맡는다(2026-09-16: SWOT 절의 TOWS·이슈·소결 누락).
+            "required_outputs": [o.name for o in outputs_for_section(s, catalog)],
         }
         for s in plan
     ]

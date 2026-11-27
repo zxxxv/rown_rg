@@ -11,12 +11,13 @@ from src.services.generation.effort import write_effort
 
 class TestWriteEffort:
     def test_thinking_default_on_model_gets_configured_effort(self) -> None:
-        # 설정 기본값(config.write_effort="low")이 그대로 전달된다
-        assert write_effort("claude-opus-5") == "low"
+        # 설정 기본값(config.write_effort="medium", 2026-09-26 A/B)이 그대로 전달된다
+        assert write_effort("claude-opus-5-5") == "medium"
+        assert write_effort("claude-opus-5") == "medium"
 
     def test_synthesis_uses_separate_setting(self) -> None:
-        # 종합 절(builds_on 보유)은 별도 키 — 기본 medium
-        assert write_effort("claude-opus-5", synthesis=True) == "medium"
+        # 종합 절(builds_on 보유)은 별도 키 — 기본 high(2026-09-26)
+        assert write_effort("claude-opus-5-5", synthesis=True) == "high"
 
     def test_thinking_off_models_are_untouched(self) -> None:
         # Sonnet 4.6(표준 작성)·Haiku·GPT는 None — 파라미터를 아예 보내지 않는다
@@ -40,6 +41,6 @@ class TestFableUsesOwnKeys:
         app_settings._cache["fable_write_effort"] = "high"
         try:
             assert write_effort("claude-fable-5") == "high"
-            assert write_effort("claude-opus-5") == "low"
+            assert write_effort("claude-opus-5") == "medium"
         finally:
             app_settings._cache.pop("fable_write_effort", None)

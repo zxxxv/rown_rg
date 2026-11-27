@@ -59,11 +59,17 @@ class Settings(BaseSettings):
     # 추론 집약형이 아닌데 기본 effort(high)로 돌면 출력 과금의 절반 이상이 추론
     # 토큰이었다($33.84 런 분해, 2026-08-14). low로 낮추면 작성 -$8~10/런 추정.
     # A/B: 서버에서 절 1~2개 재작성 후 육안 비교 — 품질이 떨어지면 medium으로 올린다.
-    write_effort: str = "low"
+    # 2026-09-26 low → medium(사용자 결정): Opus 5.5 A/B 블라인드 정독에서 medium이
+    # low보다 세 절 모두 앞섰다(7.93 vs 7.50). 늘어난 것은 파생 계산·교차 검산 같은
+    # 분석 문장이고 분량·표는 그대로다. 비용은 3절 $7.21→$8.53(Opus 5 low $8.93보다
+    # 낮음), 시간 30.7→42.8분. Opus 5에는 옛 low 결론이 유효하나 고급 모드가 5.5로
+    # 넘어가 실질 대상이 아니다.
+    write_effort: str = "medium"
     # 종합 절(builds_on 보유 = 앞 절들을 받아 결론을 내는 임무) 전용 상향(2026-08-20
-    # 사용자 가설: low가 시사점류의 통찰 깊이를 깎았을 수 있다 - 8/14 A/B는 일반 절
-    # 기준이라 종합 절은 미검증). 20절 중 4~6절만 해당해 비용 +$2~3/런. 6차 검증 축.
-    write_effort_synthesis: str = "medium"
+    # 사용자 가설: low가 시사점류의 통찰 깊이를 깎았을 수 있다). 2026-09-26 medium →
+    # high — 위 A/B의 C arm이 이 조합(일반 medium·종합 high)으로 돌았고 4.2절(종합)
+    # 7.9로 최고점. 20절 중 4~6절만 해당.
+    write_effort_synthesis: str = "high"
     # Fable 5 전용 추론 깊이 — Opus와 독립 튜닝한다(2026-08-20 결정). Fable은 추론을
     # 끌 수 없고(설정 시 400) 같은 effort에서도 Opus보다 토큰이 더 나올 수 있어,
     # 한 키를 공유하면 한쪽을 조일 때 다른 쪽이 딸려 온다. 기본값은 Opus와 같은
@@ -80,6 +86,9 @@ class Settings(BaseSettings):
     # n=1에서 정적 게이트 HARD 전멸 시 절 단위 1회 재생성. 없으면 그 절이 비고
     # 조립의 structure_complete가 렌더를 통째로 스킵한다.
     write_retry_on_empty: bool = True
+    # 배정 에이전트의 필수 산출물(TOWS 표·소결 등)이 본문에 없으면 절 단위 1회 보강 재생성.
+    # 재생성본이 덜 빠질 때만 교체하고, 그래도 없으면 절 meta(outputs_missing)로 화면에 남긴다.
+    write_outputs_retry: bool = True
     # 절 단위 병렬 작성 동시성 상한(세마포어). 절끼리는 의존성이 없어 병렬이 안전하고,
     # 상한은 LLM 레이트리밋 보호다 — 429가 잦으면 낮춘다(.env WRITE_SECTION_CONCURRENCY).
     # 절 내부의 분할 파트는 문맥 연결 때문에 여전히 직렬이다.
@@ -212,6 +221,21 @@ class Settings(BaseSettings):
     # 전역 동시 파이프라인 실행 상한 — 초과분은 FIFO 대기열(runner._run_slots).
     # 색인(임베딩 ONNX)이 CPU·메모리를 지배해 운영 스펙(2 vCPU/8GB) 기준 1이 안전선.
     max_concurrent_runs: int = 1
+    # ── 색인·리허설 속도(2026-09-28, 실측: 색인 2시간 39분 중 GPU 실작업은 몇 분) ──
+    # 웹 자료 동시 색인 수. 자료를 하나씩 돌리던 직렬화는 앱 서버 CPU 임베딩 시절의
+    # 메모리 보호였다 — 임베딩·파싱이 GPU 박스로 나간 뒤에는 남은 비용이 DB 세션과
+    # 청킹(토크나이저 락으로 어차피 직렬)뿐이라 4가 안전선. GPU 서비스는 요청을 줄 세운다.
+    index_web_concurrency: int = 4
+    # 파일(업로드) 동시 색인 수. 원격 파서가 못 쓰이면 로컬 docling(파일당 수 GB)로
+    # 내려가는 배포에서는 1을 유지할 것 — 동시 2건 OOM 실측(2026-08). 파서 폴백이
+    # error·pymupdf인 곳에서만 올린다.
+    index_file_concurrency: int = 1
+    # 대목 벡터(근거 대조용, 청크당 ~4개 = 임베딩 물량의 4배)를 색인 안에서 동기로
+    # 만들지, 색인이 끝난 뒤 백그라운드로 채울지. 검증 화면에서만 읽고 없으면 그 자리
+    # 에서 만드는 폴백이 있으므로 리허설·작성을 기다리게 할 이유가 없다.
+    index_span_vectors_inline: bool = False
+    # 리허설 절 동시 검색 수. 절마다 검색·리랭킹(GPU 콜당 ~1.4초)이 순차였다(10절 7분).
+    rehearsal_concurrency: int = 3
     # 섹션 작성 출력 상한(토큰) — 에이전트 volume_target이 있어도 이 값으로 캡.
     # 24000 ≈ 한글 1.5~2만자 헤드룸(분량 레버와 정합 — 근거를 늘려도 캡이 막지 않게).
     # 저비용 테스트 시 .env로 하향(예: 4096)
@@ -311,6 +335,7 @@ class Settings(BaseSettings):
     reranker_remote_cooldown_s: float = 60.0
     # local = 서버 CPU 모델 재채점(품질 동일·서버 메모리 필요)
     # passthrough = 재채점 생략, 검색 순위 통과(품질 소폭 하락·서버에서 모델 제거 가능)
+    # error = 폴백 없이 오류(GPU가 안 되면 멈추고 사람에게 알린다 — 2026-09-25 결정)
     reranker_remote_fallback: str = "local"
 
     # 원격 GPU 임베딩 — url이 비면 로컬 CPU 모델(기본). 리랭커와 성격이 다르다:
@@ -369,6 +394,8 @@ class Settings(BaseSettings):
     parser_remote_max_bytes: int = 25 * 1024 * 1024
     # local = 앱 서버 로컬 docling(품질 동일·느림·메모리 위험은 색인 직렬화로 완화)
     # pymupdf = 로컬 docling 생략(앱 서버를 줄인 배포용 - 표 품질 손해는 이제 기록됨)
+    # error = 원격을 못 쓰면 파싱 실패로 멈춤(CPU로 조용히 내려가지 않는다 — 리랭커·
+    # 임베딩의 error와 같은 뜻, 2026-09-25 사용자 결정). 25MB 초과는 종전대로 pymupdf.
     parser_remote_fallback: str = "local"
 
     # 자료 라이브러리 — 업로드 파일 저장 위치
@@ -421,6 +448,12 @@ class Settings(BaseSettings):
     # term_rules). 청킹이 정의와 사용처를 갈라놓아 생기는 오역의 처방(2026-08-27).
     term_mining_llm: bool = True  # 패턴 채굴에 LLM 보강 1콜(문서당·해시 멱등)을 얹을지
     term_mining_model: str = "gemini-3.1-flash-lite"  # 실작동 최저가 계보 승계
+    # 업로드 표지·판권지 서지 보강(발행기관·발행 년·월·호수) — 결정적 추출이 못 채운 칸만
+    # LLM 1콜로(문서당, 표지 3000자+판권지 1500자). 모든 출처에 시간 표기를 싣는 재료
+    # (2026-09-25 지시). 최저가 모델 계보.
+    cover_meta_llm: bool = True
+    cover_meta_model: str = "gemini-3.1-flash-lite"
+    cover_meta_timeout_s: float = 60.0
     term_injection: bool = True  # 작성·재작성 프롬프트에 용어 규칙 블록 주입
     # 클러스터 요약 동시 실행 수 — 순차로 돌리면 224콜(예타 런 L1 192+L2 32)을 줄
     # 세워 기다려 인덱싱에 10~15분이 쌓인다(2026-08-10 실측). DB 커넥션 풀(기본

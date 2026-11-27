@@ -20,6 +20,7 @@ from src.clients.llm.factory import get_llm_client
 from src.clients.llm.token_tracker import token_context
 from src.core.citations import numbers_in_order
 from src.core.config import settings
+from src.core.source_roles import prompt_note_for_role
 from src.core.types import RetrievedChunk, SectionDraft, SectionPlan
 from src.services.generation.effort import write_effort
 from src.services.generation.writer_context import WriterContext, build_writer_context
@@ -38,7 +39,10 @@ def _source_label(chunk: RetrievedChunk) -> str:
     '미상'을 달면 라벨이 소음이 된다.
     """
     year = f"{chunk.published_year}년 발간" if chunk.published_year else ""
-    parts = [p for p in [chunk.source_title, year, " > ".join(chunk.header_path)] if p]
+    # 자료 역할 표기 — 이전 판 보고서의 절 번호가 우리 목차로 옮겨 오는 것을 막는다
+    # (2026-09-16 실측: "4.1절 사업성 분석" 참조 4문장이 이전 판·의견서 번호였다).
+    role_note = prompt_note_for_role(chunk.source_role)
+    parts = [p for p in [chunk.source_title, year, " > ".join(chunk.header_path), role_note] if p]
     return f" ({' · '.join(parts)})" if parts else ""
 
 
@@ -83,7 +87,9 @@ def _build_prompt(
         for i, ch in enumerate(citable, start=1):
             year = f' 발간="{ch.published_year}"' if ch.published_year else ""
             title = f' 자료="{ch.source_title}"' if ch.source_title else ""
-            lines.append(f'<근거 번호="{i}"{title}{year}>')
+            note = prompt_note_for_role(ch.source_role)
+            role = f' 역할="{note}"' if note else ""
+            lines.append(f'<근거 번호="{i}"{title}{year}{role}>')
             lines.append(ch.content)
             lines.append(f"</근거 번호={i}>")
     else:
@@ -122,6 +128,11 @@ def _build_prompt(
             # 원값 없는 파생값은 근거 대조가 원리적으로 불가능해 무근거로 보인다.
             "근거 값에서 네가 계산한 파생 수치(배수·비중·증감률·CAGR)는 계산의 원값을"
             " 함께 표기하라(예: 약 1.3배(0.14 대 0.11)). 원값 없이 파생값만 쓰지 마라.",
+            # 자체 평가 표기(2026-09-16 알츠하이머 4.3) - 작성기가 매긴 RPN 점수 문장에
+            # "(출처 18)"이 붙어 의견서가 준 점수처럼 읽혔고 다음 절이 그걸 확정값으로 받았다.
+            "발생 가능성·영향도·점수·등급처럼 **네가 매긴 값**으로 표를 만들면 표 제목 끝에"
+            " '(자체 평가)'를 붙이고, 그 점수·등급을 말하는 문장에는 출처 마커를 달지 마라"
+            " - 출처 마커는 근거 자료에 있는 값에만 단다.",
         ]
     )
     return "\n".join(lines)
@@ -196,6 +207,7 @@ async def generate_section_candidates(
     user_id: UUID | None = None,
     project_id: UUID | None = None,
     prior_stack: Sequence[Message] = (),
+    repair_extra: Sequence[RetrievedChunk] = (),
 ) -> list[SectionDraft]:
     """한 섹션에 대해 후보 초안 N개를 생성한다. N은 상수(무한성 캡).
 
@@ -203,6 +215,9 @@ async def generate_section_candidates(
     프리셋 경로면 분석 에이전트 페르소나·작성 방향·핵심 포인트·volume_target이
     반영된다. 후보마다 temperature를 조금씩 올려 다양성을 확보하고, 토큰
     사용량은 token_context로 (user_id, project_id, operation)에 귀속된다.
+
+    repair_extra: 프롬프트엔 싣지 않고 결정층 교정 후보로만 쓰는 청크(앞 절이 인용한
+    청크). 번호는 근거팩 뒤에 이어 붙는다 — 호출자가 pool_chunk_ids를 같은 순서로 늘린다.
     """
     if n < 1:
         raise ValueError("n은 1 이상이어야 합니다")
@@ -234,10 +249,14 @@ async def generate_section_candidates(
                 for t in temps
             )
         )
-    return [_repaired(d, citable) for d in drafts]
+    return [_repaired(d, citable, repair_extra) for d in drafts]
 
 
-def _repaired(draft: SectionDraft, citable: list[RetrievedChunk]) -> SectionDraft:
+def _repaired(
+    draft: SectionDraft,
+    citable: list[RetrievedChunk],
+    repair_extra: Sequence[RetrievedChunk] = (),
+) -> SectionDraft:
     """저장 직전 결정층(2026-09-01) — 마커 3상태 교정 + 절 내 중복 소거.
 
     content와 cited_chunk_ids가 함께 갱신된다(재규약) — 따로 바꾸면 조립 재번호에서
@@ -253,7 +272,21 @@ def _repaired(draft: SectionDraft, citable: list[RetrievedChunk]) -> SectionDraf
         audit: dict = {}
         if settings.write_citation_repair:
             pool = {c.chunk_id: c.content for c in citable}
-            r = repair_citations(content, cited, pool)
+            # 순서 그대로 — 번호가 목록 위치라 여기서 거르면 호출자의 pool_chunk_ids와 어긋난다.
+            extra = {c.chunk_id: c.content for c in repair_extra}
+            source_of = {c.chunk_id: c.source_id for c in (*citable, *repair_extra)}
+            # 이전 판 보고서 청크는 후보가 갈릴 때 1차 자료보다 뒤로 — 자기 인용 억제.
+            deprioritize = {
+                c.chunk_id for c in (*citable, *repair_extra) if c.source_role == "prior_draft"
+            }
+            r = repair_citations(
+                content,
+                cited,
+                pool,
+                extra_pool=extra,
+                source_of=source_of,
+                deprioritize=deprioritize,
+            )
             content, cited = r.content, r.cited_chunk_ids
             audit.update(r.audit())
         if settings.write_intra_dedup:

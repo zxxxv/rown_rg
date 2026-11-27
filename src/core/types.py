@@ -99,6 +99,8 @@ class SourceRef(BaseModel):
     collected_at: datetime | None = None
     preview: str | None = None  # 본문 앞부분 미리보기
     has_content: bool = True  # 본문 회수·색인 성공 여부(False면 검색에 안 잡힘)
+    # 자료 역할(core/source_roles): primary | prior_draft | review_memo. 참고문헌 구분 표기용.
+    role: str = "primary"
 
 
 class SourceCandidate(BaseModel):
@@ -135,6 +137,9 @@ class RetrievedChunk(BaseModel):
     # RAPTOR 요약 노드 여부 — True면 프롬프트에서 '배경 맥락'으로만 쓰이고
     # [번호] 인용 풀에서 제외된다(인용 무결성은 leaf 청크 계약 유지).
     is_summary: bool = False
+    # 자료 역할(core/source_roles) — 이전 판 보고서는 라벨·캡·결정층 후순위, 검토
+    # 의견서는 근거팩에서 빠져 지시로만 실린다(2026-09-16 자기 인용 38% 실측).
+    source_role: str = "primary"
 
 
 class RetrievalResult(BaseModel):

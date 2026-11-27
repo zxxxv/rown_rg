@@ -77,7 +77,7 @@ const CONTENTS: Record<string, Omit<SectionContentResponse, "id" | "title">> = {
     source_ids: ["src_kostat_2024", "src_kdi_aging", "src_audit_gtx"],
     qa_status: "passed",
     level: 2,
-    evidence: { count: 24, scarce: false, plan_failed: false },
+    evidence: { count: 24, scarce: false, plan_failed: false, outputs_missing: [] },
     processing: NO_PROCESSING,
     figures: [
       {
@@ -118,7 +118,7 @@ const CONTENTS: Record<string, Omit<SectionContentResponse, "id" | "title">> = {
     qa_status: "passed",
     level: 2,
     figures: [],
-    evidence: { count: 24, scarce: false, plan_failed: false },
+    evidence: { count: 24, scarce: false, plan_failed: false, outputs_missing: [] },
     processing: NO_PROCESSING,
     citations: [
       {
@@ -163,7 +163,7 @@ export function buildSectionContent(
     source_ids: [],
     qa_status: "passed",
     level: sectionId.includes(".") ? 2 : 1,
-    evidence: { count: 24, scarce: false, plan_failed: false },
+    evidence: { count: 24, scarce: false, plan_failed: false, outputs_missing: [] },
     processing: NO_PROCESSING,
     citations: [],
     figures: [],

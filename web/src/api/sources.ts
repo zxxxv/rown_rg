@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { apiClient } from "@/api/client";
-import type { Source, SourceListResponse } from "@/api/types";
+import type { Source, SourceListResponse, SourceRole } from "@/api/types";
 import { uploadWithProgress } from "@/api/upload";
 
 // ─── 실계약: /projects/{id}/sources ──────────────────────────────────────
@@ -37,6 +37,10 @@ export const SourceItemSchema = z.object({
   created_at: z.string(),
   /** 자료 발간연도(색인 추출 또는 page_age 파생) - '24년 이후' 기준 판단용, null=미상 */
   published_year: z.number().int().nullish(),
+  /** 자료 역할 - 이전 판 보고서·검토 의견서는 1차 자료와 다르게 쓰인다(2026-09-16) */
+  role: z.enum(["primary", "prior_draft", "review_memo"]).default("primary"),
+  /** 파일명으로 자동 제안된 역할 - 사람이 확인하기 전까지 '자동' 표시 */
+  role_auto: z.boolean().default(false),
 });
 export type SourceItem = z.infer<typeof SourceItemSchema>;
 
@@ -79,6 +83,9 @@ function toLegacySource(projectId: string, s: SourceItem): Source {
     size_bytes: s.size_bytes ?? undefined,
     page_count: s.page_count ?? undefined,
     n_chunks: s.n_chunks ?? undefined,
+    has_content: s.has_content,
+    role: s.role,
+    role_auto: s.role_auto,
   };
 }
 
@@ -111,26 +118,40 @@ export function useProjectSources(projectId: string, opts?: { refetchInterval?: 
 
 export interface PatchSourceInput {
   sid: string;
-  is_included: boolean;
+  /** 채택/제외 - 주지 않으면 그대로 */
+  is_included?: boolean;
+  /** 자료 역할 - 주지 않으면 그대로. 지정하면 자동 제안 표시가 사라진다 */
+  role?: SourceRole;
 }
 
 export function usePatchSource(projectId: string) {
   const qc = useQueryClient();
   const key = sourceKeys.list(projectId);
   return useMutation({
-    mutationFn: async ({ sid, is_included }: PatchSourceInput) => {
+    mutationFn: async ({ sid, is_included, role }: PatchSourceInput) => {
       const data = await apiClient.patch<unknown>(`projects/${projectId}/sources/${sid}`, {
-        json: { is_included },
+        json: {
+          ...(is_included === undefined ? {} : { is_included }),
+          ...(role === undefined ? {} : { role }),
+        },
       });
       return toLegacySource(projectId, SourceItemSchema.parse(data));
     },
-    onMutate: async ({ sid, is_included }) => {
+    onMutate: async ({ sid, is_included, role }) => {
       await qc.cancelQueries({ queryKey: key });
       const previous = qc.getQueryData<SourceListResponse>(key);
       if (previous) {
         qc.setQueryData<SourceListResponse>(key, {
           ...previous,
-          items: previous.items.map((s) => (s.id === sid ? { ...s, is_included } : s)),
+          items: previous.items.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  ...(is_included === undefined ? {} : { is_included }),
+                  ...(role === undefined ? {} : { role, role_auto: false }),
+                }
+              : s,
+          ),
         });
       }
       return { previous };
@@ -204,14 +225,65 @@ export function useAttachLibrarySource(projectId: string) {
 // 통해 나가서, 게이트가 없으면 버튼이 사라지고 누르면 검토 상태가 함께 소비됐다
 // (2026-08-26 행동·게이트 분리).
 
+export interface CollectMoreInput {
+  /** 겨냥할 절 id - 미반영 카드의 '자료 더 찾기'가 근거 부족 절을 넘긴다. 비우면 자동. */
+  sectionIds?: string[];
+}
+
 export function useCollectMore(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: [...sourceKeys.list(projectId), "collect-more"],
-    mutationFn: () => apiClient.post<unknown>(`projects/${projectId}/collect-more`, { json: {} }),
+    mutationFn: (input?: CollectMoreInput) =>
+      apiClient.post<{ started: boolean; running: boolean; n_focus?: number }>(
+        `projects/${projectId}/collect-more`,
+        { json: { section_ids: input?.sectionIds ?? [] } },
+      ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: sourceKeys.list(projectId) });
     },
+  });
+}
+
+// ─── 색인 안 된 자료 다시 색인 ───
+// 회수는 됐는데 청크가 0인 자료는 작성기가 본 적이 없다(2026-09-16 운영 전수 조사: 세
+// 프로젝트 35건). '다시 열기' 없이 색인만 채운다 - 리허설·작성·재조립은 안 돈다.
+
+export const ReindexStatusSchema = z.object({
+  running: z.boolean(),
+  total: z.number().int().default(0),
+  done: z.number().int().default(0),
+  current: z.string().default(""),
+  failures: z.record(z.string(), z.string()).default({}),
+});
+export type ReindexStatus = z.infer<typeof ReindexStatusSchema>;
+
+export function useReindexSources(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: [...sourceKeys.list(projectId), "reindex"],
+    mutationFn: () =>
+      apiClient.post<{ started: boolean; running: boolean }>(
+        `projects/${projectId}/sources/reindex`,
+        {
+          json: {},
+        },
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...sourceKeys.list(projectId), "reindex-status"] });
+    },
+  });
+}
+
+export function useReindexStatus(projectId: string, enabled: boolean, pollMs: number) {
+  return useQuery({
+    queryKey: [...sourceKeys.list(projectId), "reindex-status"],
+    queryFn: async () =>
+      ReindexStatusSchema.parse(
+        await apiClient.get<unknown>(`projects/${projectId}/sources/reindex`),
+      ),
+    enabled: enabled && Boolean(projectId),
+    refetchInterval: (query) => (query.state.data?.running ? pollMs : false),
   });
 }
 

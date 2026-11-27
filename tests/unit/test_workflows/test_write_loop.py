@@ -872,6 +872,66 @@ class TestCumulativeContext:
         # 남은 절만 결과로 나온다 — 건너뛴 절은 행이 정본이라 다시 만들지 않는다.
         assert [c.section_id for c in result.section_candidates] == [plan[2].section_id]
 
+    async def test_prior_cited_chunk_becomes_repair_candidate(self, monkeypatch):
+        """앞 절이 인용한 청크는 결정층 교정 후보다(근거팩 밖, 프롬프트엔 안 실린다).
+
+        '정답 풀 부재' 오귀속(2026-09-16 알츠하이머 정독: 320유로 4건) - 누적 전문에서
+        받아 쓴 수치의 정답 청크가 이 절 팩에 없어 보류로 끝났다. 번호는 팩 뒤 위치를
+        받고 pool_chunk_ids가 같은 순서로 늘어난다(번호 = 풀 위치 규약)."""
+        monkeypatch.setattr(settings, "write_cumulative_context", True)
+        monkeypatch.setattr(settings, "write_narrative_chain", "off")
+        plan = self._plan()[:2]
+        state = ProjectState(user_id=uuid4(), topic="주제", section_plan=plan)
+        prior = RetrievedChunk(
+            chunk_id=uuid4(),
+            source_id=uuid4(),
+            content="독일 G-BA는 검사당 320유로의 잠정 급여를 승인했다. " * 5,
+            score=0.9,
+        )
+        other = RetrievedChunk(
+            chunk_id=uuid4(),
+            source_id=uuid4(),
+            content="무관한 제도 서술이 이어진다. " * 10,
+            score=0.9,
+        )
+
+        async def retrieve(section):
+            return [prior] if section.section_number == 1 else [other]
+
+        async def loader(ids):
+            return [c for c in (prior, other) if c.chunk_id in ids]
+
+        class _SeqClient(_StubClient):
+            def __init__(self, texts: list[str]) -> None:
+                super().__init__("")
+                self._texts = texts
+
+            async def complete(self, request):
+                self._text = self._texts[len(self.calls)]
+                return await super().complete(request)
+
+        stub = _SeqClient(
+            [
+                "앞 절 서술이 길게 이어집니다. " * 30
+                + "검사당 320유로의 잠정 급여가 승인됨(출처 1)",
+                "검사당 320유로 급여 사례를 국내 단가 설계의 상한 참조값으로 삼음(출처 1)\n\n"
+                + "뒷 절 본문 서술이 길게 이어집니다. " * 30,
+            ]
+        )
+        result = await run_write_loop(
+            state, retrieve=retrieve, client=stub, n=1, chunk_loader=loader
+        )
+        by_id = {c.section_id: c for c in result.section_candidates}
+        first = by_id[plan[0].section_id].candidates[0].draft
+        assert first.cited_chunk_ids == [prior.chunk_id]  # 1.1은 팩 안에 정답 - 유지
+        second = by_id[plan[1].section_id].candidates[0].draft
+        assert "(출처 2)" in second.content and second.cited_chunk_ids == [prior.chunk_id]
+        meta = result.section_meta[plan[1].section_id]
+        assert meta["pool_chunk_ids"] == [str(other.chunk_id), str(prior.chunk_id)]
+        assert meta["pool_extended"] == 1
+        # 앞 절 청크는 근거팩(프롬프트)에 실리지 않는다 - 교정 후보일 뿐이다.
+        assert "G-BA" not in stub.calls[1].messages[-1].content
+
     async def test_cap_stops_stacking_with_meta(self, monkeypatch):
         """상한 초과분은 얹지 않고(프리픽스 안정) 잘린 사실을 meta에 남긴다."""
         plan, stub, result, _ = await self._run(monkeypatch, write_cumulative_max_chars=10)

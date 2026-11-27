@@ -1,5 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowRight, EyeOff, Loader2, Lock, Sparkles, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  EyeOff,
+  Loader2,
+  Lock,
+  Search,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -7,6 +16,7 @@ import { ApiError } from "@/api/client";
 import { estimateLabel, useCostBasis } from "@/api/cost";
 import {
   DRIFT_REASON_LABEL,
+  evidenceLabel,
   invalidateAfterRewrite,
   useCancelRewriteBatch,
   useDismissDrift,
@@ -14,6 +24,7 @@ import {
   useRewriteBatch,
   useRewriteBatchStatus,
 } from "@/api/drift";
+import { useCollectMore } from "@/api/sources";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -53,7 +64,34 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
   const failures = Object.entries(status.data?.failures ?? {});
   const queueLen = status.data?.queue.length ?? 0;
   const nMissing = data?.n_missing ?? 0;
-  const nChanged = sections.length - nMissing;
+  const nSourcesAdded = data?.n_sources_added ?? 0;
+  // '바뀐 절'은 목차·자료 제외로 바뀐 절 - 새 자료만 이유인 절은 따로 센다.
+  const nChanged = sections.filter(
+    (s) => !s.reasons.includes("missing") && s.reasons.some((r) => r !== "sources_added"),
+  ).length;
+  // 근거가 없거나 모자란 절 - 목차 저장 직후 설계 재계산이 낡은 절만 다시 재어 채운다.
+  // 그대로 쓰면 본문에 "확보된 자료에 없음"이 남으니, 쓰기 전에 자료를 더 찾는 길을 둔다.
+  const gapSections = sections.filter((s) => s.evidence?.gap);
+  const collectMore = useCollectMore(projectId);
+  const findMore = () => {
+    collectMore.mutate(
+      { sectionIds: gapSections.map((s) => s.section_id) },
+      {
+        onSuccess: (res) => {
+          toast.success(
+            res.started
+              ? `근거 부족 절 ${gapSections.length}개를 겨냥해 추가 검색을 시작했습니다`
+              : "이미 추가 검색이 돌고 있습니다",
+            { description: "자료 검토 화면에서 진행을 볼 수 있습니다 - 끝나면 다시 색인됩니다." },
+          );
+        },
+        onError: (err: unknown) => {
+          const msg = err instanceof ApiError ? err.message : "추가 검색을 시작하지 못했습니다.";
+          toast.error("자료 더 찾기 실패", { description: msg });
+        },
+      },
+    );
+  };
 
   // 묶음이 끝나는 순간 목록을 다시 읽는다 - 재작성이 지문을 다시 찍으므로
   // 성공한 절은 여기서 사라진다(루프가 닫히는 자리).
@@ -158,6 +196,18 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
           미반영 절 {sections.length}개
         </h2>
         <div className="flex flex-wrap items-center gap-2">
+          {gapSections.length > 0 ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={running || collectMore.isPending}
+              onClick={findMore}
+              title="근거가 없거나 모자란 절만 겨냥해 자료를 더 찾습니다 - 본문은 건드리지 않습니다"
+            >
+              <Search className="mr-1 h-4 w-4" />
+              자료 더 찾기 (부족 절 {gapSections.length})
+            </Button>
+          ) : null}
           {sections.length > 0 ? (
             <Button size="sm" disabled={running || rewrite.isPending} onClick={syncOutline}>
               {running || rewrite.isPending ? (
@@ -171,6 +221,7 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
                 {[
                   nMissing > 0 ? `새 절 ${nMissing}` : "",
                   nChanged > 0 ? `바뀐 절 ${nChanged}` : "",
+                  nSourcesAdded > 0 ? `새 자료 ${nSourcesAdded}` : "",
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -291,6 +342,19 @@ export function UnreflectedCard({ projectId }: { projectId: string }) {
                 {DRIFT_REASON_LABEL[r] ?? r}
               </Badge>
             ))}
+            {s.evidence?.gap ? (
+              <Badge
+                variant="outline"
+                className={
+                  s.evidence.band === "empty"
+                    ? "border-fg-danger/40 font-normal text-fg-danger"
+                    : "border-fg-warning/40 font-normal text-fg-warning"
+                }
+                title="검색 리허설: 이 절의 검색으로 찾은 근거 수 / 목표 분량에 필요한 근거 수"
+              >
+                {evidenceLabel(s.evidence)}
+              </Badge>
+            ) : null}
             {s.excluded_sources.length > 0 ? (
               <span className="text-fg-tertiary">
                 뺀 자료: {s.excluded_sources.map((x) => x.title).join(", ")}

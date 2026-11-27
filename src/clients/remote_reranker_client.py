@@ -5,12 +5,16 @@
 일관성 문제가 없다 — 그래서 원격화 1순위다.
 
 원격이 죽어도 보고서 생성은 계속돼야 한다. 사내 서비스가 개인 PC 전원에 매달리면
-첫 정전이 사고가 된다. 폴백은 두 가지 중 설정으로 고른다:
+첫 정전이 사고가 된다. 폴백은 세 가지 중 설정으로 고른다:
 
 - ``local``(기본): 서버 CPU 모델로 다시 채점. 품질 동일, 느림. **이 폴백을 쓰는 한
   서버는 CPU 모델의 메모리 피크를 감당할 크기를 유지해야 한다.**
 - ``passthrough``: 재채점을 건너뛰고 검색 순위를 그대로 통과시킨다. 품질이 조금
   내려가는 대신 서버에서 모델을 완전히 들어낼 수 있다.
+- ``error``: 폴백 없이 실패로 드러낸다. GPU가 죽었을 때 CPU로 조용히 내려가는
+  대신 그 절의 검색이 오류로 멈춘다(2026-09-25 사용자 결정: "GPU가 안 되면 말을
+  하고 절대 CPU로 돌리지 마"). 실험·개발 PC처럼 CPU 폴백이 결과를 오염시키는
+  자리에서 쓴다.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ logger = structlog.get_logger(__name__)
 
 FALLBACK_LOCAL = "local"
 FALLBACK_PASSTHROUGH = "passthrough"
+FALLBACK_ERROR = "error"
 
 # passthrough 폴백이 만들어 내는 합성 점수의 시작값과 간격. 엄격히 내림차순이라
 # rerank_hits의 정렬이 입력(검색) 순서를 그대로 보존하고, select_relevant의 비율
@@ -221,6 +226,17 @@ class RemoteRerankerClient(RerankerClient):
         self.stats.record_fallback(reason, items=len(passages))
         # 조용한 폴백 금지(2026-09-07) - 임베딩 클라이언트와 같은 알림.
         notify_fallback(KIND_RERANKER, reason=reason, detail=self.stats.last_error)
+        if self._fallback == FALLBACK_ERROR:
+            logger.error(
+                "reranker.remote.fallback.error",
+                reason=reason,
+                n_passages=len(passages),
+                at=now().isoformat(),
+            )
+            raise RuntimeError(
+                f"원격 GPU 리랭커 실패({reason}). fallback=error라 CPU로 내려가지 않습니다 — "
+                f"GPU 서비스 상태를 확인하세요. 마지막 오류: {self.stats.last_error}"
+            )
         if self._fallback == FALLBACK_PASSTHROUGH:
             logger.warning(
                 "reranker.remote.fallback.passthrough",

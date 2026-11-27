@@ -19,6 +19,7 @@ from src.core.outline import CHARS_PER_PAGE
 from src.db.models.user import User
 from src.db.models.user_prompt import UserPrompt
 from src.prompts import AnalystSpec, VolumeTarget, list_analysts, load_component
+from src.prompts.outputs import derive_required_outputs
 from src.services.prompts.composer import compose_agent_prompt
 
 VALID_KINDS = ("agent", "rule")
@@ -256,6 +257,9 @@ def personal_spec(p: UserPrompt, base: AnalystSpec | None, taken: set[str]) -> A
         # 절 분량 목표가 사라져(=짧은 절) 개인 에이전트를 배정할수록 손해였다.
         volume_target=volume_from_spec(p.spec)
         or (base.volume_target if base else VOLUME_PRESETS["normal"]),
+        # 필수 산출물 계약 — 사본 프롬프트에 산출물 목록이 있으면 그것, 없으면 원본 승계.
+        required_outputs=derive_required_outputs(p.content)
+        or (list(base.required_outputs) if base else []),
     )
 
 
@@ -289,6 +293,7 @@ def shared_spec(p: UserPrompt, owner_name: str, taken: set[str]) -> AnalystSpec:
         volume_target=volume_from_spec(p.spec) or VOLUME_PRESETS["normal"],
         shared=True,
         owner_name=owner_name,
+        required_outputs=derive_required_outputs(p.content),
     )
 
 

@@ -223,6 +223,15 @@ export const SourceKindSchema = z.enum([
 ]);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 
+/** 자료 역할(백엔드 core/source_roles) - 1차 자료 / 이전 판 보고서 / 검토 의견서 */
+export const SourceRoleSchema = z.enum(["primary", "prior_draft", "review_memo"]);
+export type SourceRole = z.infer<typeof SourceRoleSchema>;
+export const SOURCE_ROLE_LABELS: Record<SourceRole, string> = {
+  primary: "1차 자료",
+  prior_draft: "이전 판 보고서",
+  review_memo: "검토 의견서",
+};
+
 export const SourceSchema = z.object({
   id: z.string(),
   project_id: z.string(),
@@ -249,6 +258,12 @@ export const SourceSchema = z.object({
   size_bytes: z.number().int().optional(),
   page_count: z.number().int().optional(),
   n_chunks: z.number().int().optional(),
+  /** 본문이 회수됐는가(웹은 정리 후 분량, 파일은 조각 유무). 본문은 있는데 n_chunks가 0이면
+   * '색인 안 됨' - 작성기가 본 적 없는 자료다(2026-09-16 전수 조사 35건). */
+  has_content: z.boolean().optional(),
+  /** 자료 역할 - 이전 판 보고서는 비중 캡·라벨, 검토 의견서는 근거가 아니라 지시로만 쓰인다 */
+  role: SourceRoleSchema.optional(),
+  role_auto: z.boolean().optional(),
 });
 export type Source = z.infer<typeof SourceSchema>;
 
@@ -305,6 +320,8 @@ export const EvidenceInfoSchema = z.object({
   scarce: z.boolean().default(false),
   /** 분할 계획이 무너져 단일 호출로 쓴 절 - 짧고 인용이 얇다(재작성 권장 신호) */
   plan_failed: z.boolean().default(false),
+  /** 배정 에이전트의 필수 산출물 중 보강 뒤에도 본문에 없는 것 - 핵심 포인트 명시·재작성 근거 */
+  outputs_missing: z.array(z.string()).default([]),
 });
 
 /** 작성 뒤 결정층이 이 절에 한 일 - 지운 것은 실물까지 보여 준다(조용한 삭제 금지) */
@@ -350,7 +367,12 @@ export const SectionContentResponseSchema = z.object({
   level: z.number().int().min(1).max(4),
   citations: z.array(SectionCitationSchema).default([]),
   /** 근거 부족으로 분량 목표를 내린 절인지 - 본문에는 쓰지 않고 화면에서만 표시 */
-  evidence: EvidenceInfoSchema.default({ count: null, scarce: false, plan_failed: false }),
+  evidence: EvidenceInfoSchema.default({
+    count: null,
+    scarce: false,
+    plan_failed: false,
+    outputs_missing: [],
+  }),
   /** 작성 뒤 결정층 처리 내역 - 옛 절은 기록이 없어 전부 빈 값 */
   processing: ProcessingInfoSchema.default({
     cumulative: false,

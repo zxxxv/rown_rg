@@ -186,12 +186,14 @@ class TestPipelineOrdering:
             )
         )
 
-        # 세션 4개 사용: upsert+delete 1개, insert 1개, 대목 벡터(store_quietly) 1개,
-        # 용어 채굴(terms.mine_and_store_quietly) 1개 — 모의 세션이라 읽기에서 조기
-        # 종료되지만(비치명 계약) 세션은 연다.
-        assert maker_call_count["n"] == 4
-        # 임베딩은 두 세션 사이에 청크 콘텐츠 순서대로 호출된다. 두 번째 호출은
-        # 대목 벡터(store_quietly)의 것 - 첫 호출의 인자만 계약이다.
+        # 세션 수: upsert+delete 1개, insert 1개, 용어 채굴(terms.mine_and_store_quietly)
+        # 1개, 단계 계측 저장(_persist_timing) 1개는 항상 열린다. 대목 벡터(store_quietly)는
+        # index_span_vectors_inline=True일 때만(기본 False, 2026-09-28: 색인 뒤 백그라운드),
+        # 표지 서지 보강(cover_meta)은 배선된 판에서만 1개 더. 모의 세션이라 읽기에서
+        # 조기 종료되지만(비치명 계약) 세션은 연다.
+        assert 4 <= maker_call_count["n"] <= 6
+        # 임베딩은 세션 사이에 청크 콘텐츠 순서대로 호출된다. 첫 호출의 인자만 계약이다
+        # (대목 벡터가 인라인일 때는 두 번째 호출이 그것).
         assert embed.embed_batch.await_args_list[0].args == (["hello world"],)
         # 청킹은 upsert가 반환한 source_id를 받는다.
         chunking.chunk_markdown.assert_awaited_once()

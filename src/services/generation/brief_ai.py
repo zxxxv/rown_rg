@@ -96,6 +96,9 @@ SYSTEM_PROMPT = """너는 정부·공공 보고서의 실행 계획을 세우는
   이 경고는 게이트에서 사람이 보고 목차를 고칠 근거가 된다.
 
 규칙:
+- 입력 sections[].required_outputs는 그 절 담당 에이전트가 **반드시 내놓아야 할 산출물**
+  (표·구조도·소결 등)이다. writing_plan은 이 산출물 각각에 자리를 두어야 한다 — 구성안에서
+  빠진 산출물은 파트 계획에서도 빠져 영영 쓰이지 않는다. 순서는 바꿔도 되지만 빼지 마라.
 - 사실·수치·기관 통계를 지어내지 마라. 이것은 계획이지 본문이 아니다.
 - source_strategy에는 **외부에서 찾을 자료만** 적는다. 앞 절의 산출을 받아 쓰는 관계는
   flows에만 표현하고, source_strategy에 "N.M절의 결과를 내부 자료로 활용" 같은 지시를
@@ -165,6 +168,8 @@ def _compact_input(brief: dict[str, Any]) -> str:
                     "direction": s.get("direction", ""),
                     "key_points": s.get("key_points", []),
                     "search_query": s.get("search_query", ""),
+                    # 배정 에이전트의 필수 산출물 — writing_plan이 각각에 자리를 둬야 한다.
+                    "required_outputs": s.get("required_outputs", []),
                 }
                 for s in brief.get("sections", [])
             ],

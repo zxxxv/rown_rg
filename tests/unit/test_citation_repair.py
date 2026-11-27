@@ -47,12 +47,19 @@ class TestRepair3State:
         out = repair_citations(content, [A, B], pool)
         assert out.n_fixed == 0 and out.content == content
 
-    def test_외국어_인용_근거는_판정하지_않는다(self) -> None:
-        # 어휘로 '없다'를 선언할 수 없다(단위 환산 - 오귀속 검출기와 같은 원칙).
+    def test_외국어_인용_근거도_수치로_판정한다(self) -> None:
+        # 수치는 언어 중립이고 자릿수 환산은 number_in_text가 본다 - 옛 '외국어면 판정
+        # 불가' 규칙은 환산 이전 것(2026-09-16 실측 326건이 이 규칙에 막혔다).
         content = "연간 700만 톤을 저감함(출처 1)"
         pool = {A: "Stegra eliminates seven million tons of CO2", B: "700만 톤 저감 서술"}
         out = repair_citations(content, [A, B], pool)
-        assert out.n_fixed == 0 and out.content == content
+        assert out.n_fixed == 1 and "(출처 2)" in out.content
+
+    def test_외국어_인용_근거에_환산_표기로_실재하면_유지(self) -> None:
+        content = "시장 규모는 70.5억 달러임(출처 1)"
+        pool = {A: "The market reached USD 7.05 billion in 2025", B: "70.5억 달러 서술"}
+        out = repair_citations(content, [A, B], pool)
+        assert out.n_fixed == 0 and out.content == content and not out.held
 
     def test_마커가_여럿인_문장은_손대지_않는다(self) -> None:
         content = "두 값 3,200억 원과 45%를 함께 인용함(출처 1)(출처 2)"
@@ -252,3 +259,77 @@ class TestRepairPrecision:
             "총사업비 8,849.6억 원(국비 6,000억)",
         )
         assert r.n_fixed == 1 and c2 in r.cited_chunk_ids
+
+
+class TestRepairDecision:
+    """후보 유일·앵커·같은 자료·앞 절 청크 — 2026-09-16 알츠하이머 정독 처방(보류 28건 중
+    후보가 팩에 하나뿐인 계급은 작성 직후 되돌려도 안전하다)."""
+
+    def test_짧은_수치_둘이_한_청크에_유일하면_옮긴다(self) -> None:
+        content = "상위 5개사가 점유율의 약 61~66%를 차지하는 과점 구조임(출처 1)"
+        pool = {A: "경쟁 구조 서술", B: "top five hold 61-66% of the market", C: "무관 66% 언급"}
+        out = repair_citations(content, [A, B, C], pool)
+        assert out.n_fixed == 1 and "(출처 2)" in out.content
+
+    def test_짧은_수치_하나는_유일해도_보류(self) -> None:
+        content = "허가 지연 항목은 RPN 25로 최고 점수를 기록함(출처 1)"
+        pool = {A: "허가 지연 서술", B: "점수 25점 기록"}
+        out = repair_citations(content, [A, B], pool)
+        assert out.n_fixed == 0 and "25" in out.held
+
+    def test_짧은_수치_조합이_여러_자료에_있으면_보류(self) -> None:
+        content = "상위 5개사가 점유율의 약 61~66%를 차지함(출처 1)"
+        pool = {A: "경쟁 구조 서술", B: "61-66% 점유", C: "61~66% 언급"}
+        s1, s2 = uuid4(), uuid4()
+        # B가 인용 청크(A)와 같은 자료면 같은 자료 실재 = 유지(보류도 교정도 아니다).
+        out = repair_citations(content, [A, B, C], pool, source_of={A: s1, B: s1, C: s2})
+        assert out.n_fixed == 0 and not out.held
+        # 세 청크가 전부 다른 자료면 앵커 없는 짧은 조합은 결정 불가 = 보류.
+        out2 = repair_citations(content, [A, B, C], pool, source_of={A: uuid4(), B: s1, C: s2})
+        assert out2.n_fixed == 0 and "61" in out2.held
+
+    def test_앵커가_있으면_후보가_여럿이어도_옮기고_이미_인용한_청크를_고른다(self) -> None:
+        content = "사업비는 1,987억 원 규모임(출처 1)\n\n다른 서술임(출처 3)"
+        pool = {A: "무관", B: "총 1,987억 원 투입(의견서 인용)", C: "정부 R&D 1,987억 원 규모 사업"}
+        out = repair_citations(content, [A, C], pool)
+        assert out.n_fixed == 1 and "1,987억 원 규모임(출처 3)" in out.content
+        assert out.fixed[0]["candidates"] == 2
+
+    def test_같은_자료의_다른_청크에_실재하면_유지(self) -> None:
+        content = "시장은 2035년 279억 달러에 달함(출처 1)"
+        pool = {A: "시장 전망 서술", B: "2035년 279억 달러 전망", C: "279억 달러 언급"}
+        s1 = uuid4()
+        out = repair_citations(content, [A], pool, source_of={A: s1, B: s1, C: uuid4()})
+        assert out.n_fixed == 0 and out.content == content and not out.held
+
+    def test_자리_단위_수는_환산_표기_청크로_옮긴다(self) -> None:
+        content = (
+            "미국 시장은 2025년 20억 7,000만 달러에서 2035년 52억 8,000만 달러로 확대됨(출처 1)"
+        )
+        pool = {
+            A: "미국 시장 서술",
+            B: "US market USD 2.07 billion in 2025 to USD 5.28 billion by 2035",
+        }
+        out = repair_citations(content, [A, B], pool)
+        assert out.n_fixed == 1 and "(출처 2)" in out.content
+
+    def test_새_번호는_다음_빈_번호가_아니라_팩_위치다(self) -> None:
+        content = "검사당 320유로의 잠정 급여가 승인됨(출처 1)"
+        pool = {A: "급여 서술", B: "무관", C: "G-BA approved 320 euros per test"}
+        out = repair_citations(content, [A], pool)
+        assert "(출처 3)" in out.content and out.cited_chunk_ids == [C]
+
+    def test_앞_절_청크는_팩_뒤_위치_번호를_받는다(self) -> None:
+        content = "검사당 320유로의 잠정 급여가 승인됨(출처 1)"
+        pool = {A: "급여 서술", B: "무관"}
+        P = uuid4()
+        out = repair_citations(content, [A], pool, extra_pool={P: "G-BA 320 euro per test"})
+        assert "(출처 3)" in out.content and out.cited_chunk_ids == [P]
+        assert out.fixed[0].get("prior_chunk") is True
+
+    def test_번호가_팩_위치와_어긋난_초안은_앞_절_청크를_안_쓴다(self) -> None:
+        content = "검사당 320유로의 잠정 급여가 승인됨(출처 2)"  # 2번이 A를 가리킨다(위치 불일치)
+        pool = {A: "급여 서술", B: "무관"}
+        P = uuid4()
+        out = repair_citations(content, [A], pool, extra_pool={P: "G-BA 320 euro per test"})
+        assert out.n_fixed == 0 and "320" in out.held

@@ -49,6 +49,7 @@ from src.core.citations import (
     strip_source_marks,
 )
 from src.core.config import settings
+from src.core.source_roles import ROLE_LABELS
 from src.core.state import ProjectState
 from src.core.types import SectionPlan, SourceRef, SourceType
 from src.export.hwpx_writer import (
@@ -995,6 +996,10 @@ def _source_entry(index: int, src: SourceRef) -> str:
     KST로 병기한다(2026-08-28 지시) — 웹 문서는 판이 없어 '언제 본 것인가'가 서지다.
     """
     line = f"[{index}] {_bib_label(src)}"
+    # 자료 역할 구분(2026-09-16) — 이전 판 보고서·검토 의견서는 외부 서지가 아니라 내부
+    # 문서라, 독자가 "무엇을 근거로 썼나"를 갈라 읽을 수 있어야 한다.
+    if src.role in ("prior_draft", "review_memo"):
+        line += f" [{ROLE_LABELS[src.role]}]"
     if src.url:
         line += f" ({src.url})"
     # 특허 집계(PATENT)에는 검색 시각을 찍지 않는다 - 그 자료의 재현 근거는 '언제

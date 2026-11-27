@@ -264,12 +264,20 @@ class SourceItemRead(BaseModel):
     page_count: int | None = None
     n_chunks: int | None = None
     created_at: datetime
+    # 자료 역할(core/source_roles): primary | prior_draft | review_memo. role_auto는 파일명으로
+    # 자동 제안된 값이라는 뜻 — 화면이 "자동" 표시로 사람의 확인을 유도한다(2026-09-16).
+    role: str = "primary"
+    role_auto: bool = False
 
 
 class SourceIncludeUpdate(BaseModel):
-    """자료 채택/제외 토글 — 제외분은 색인·검색 근거에서 빠진다."""
+    """자료 채택/제외 토글·역할 지정 — 제외분은 색인·검색 근거에서 빠진다.
 
-    is_included: bool
+    둘 다 선택이다(주는 칸만 바꾼다). role은 core/source_roles의 세 값 중 하나.
+    """
+
+    is_included: bool | None = None
+    role: Literal["primary", "prior_draft", "review_memo"] | None = None
 
 
 class LibraryAttachRequest(BaseModel):

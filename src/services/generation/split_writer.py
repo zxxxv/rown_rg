@@ -34,10 +34,12 @@ from src.core.config import settings
 from src.core.types import RetrievedChunk, SectionDraft, SectionPlan
 from src.services.generation.candidates import _build_prompt, _extract_cited_ids
 from src.services.generation.effort import write_effort
+from src.services.generation.outputs import ensure_titles_cover, outputs_plan_line
 from src.services.generation.writer_context import WriterContext
 
 if TYPE_CHECKING:
     from src.clients.embedding_client import EmbeddingClient
+    from src.prompts.outputs import RequiredOutput
 
 logger = structlog.get_logger(__name__)
 
@@ -265,6 +267,7 @@ async def _plan_subtopics(
     n_parts: int,
     model: str,
     plan_hint: str = "",
+    required_outputs: Sequence[RequiredOutput] = (),
 ) -> list[str]:
     """파트 소주제 계획 1콜 — 제목 수준 산출이라 전사 오염 리스크가 낮다.
 
@@ -272,6 +275,9 @@ async def _plan_subtopics(
     이게 없던 동안 파트 계획은 근거 미리보기 8줄만 보고 소주제를 따로 정했고, 검토에서
     본 구성과 실제 분할이 달랐다(2026-09-06 철강 4장 실측: 4.1.2 후반 80행 절 이탈 등).
     구성안이 있으면 소주제는 그 순서·단위를 따르되 근거로 못 채우는 항목만 뺀다.
+
+    required_outputs: 배정 에이전트의 필수 산출물 — 소주제 하나가 각각을 맡아야 한다.
+    계획이 빠뜨리면 그 이름을 소주제로 덧붙인다(구성안 밖 소주제 금지의 유일한 예외).
     """
     previews = "\n".join(f"- {c.content[:80]}" for c in citable[:8])
     key_points = ", ".join(section.key_points) or "(없음)"
@@ -281,6 +287,12 @@ async def _plan_subtopics(
             f"설계 검토에서 승인된 구성안: {plan_hint.strip()}\n"
             "소주제는 이 구성안의 순서와 단위를 따르라. 근거 미리보기로 채울 수 없는 항목만 빼고,"
             " 구성안에 없는 소주제를 새로 만들지 마라.\n"
+        )
+    outputs_line = outputs_plan_line(required_outputs)
+    if outputs_line:
+        hint += (
+            f"필수 산출물(각각을 소주제 하나가 반드시 맡는다 — 구성안에 없어도 넣어라): "
+            f"{outputs_line}\n"
         )
     prompt = (
         f"절 제목: {section.prompt_label()}\n"
@@ -311,7 +323,7 @@ async def _plan_subtopics(
         )
         response = await client.complete(retry)
         titles = parse_plan_titles(response.content, n_parts)
-    return titles
+    return ensure_titles_cover(titles, required_outputs) if titles else titles
 
 
 # 잘린 JSON에서도 완성된 항목은 건진다 — 닫는 대괄호를 못 찾으면 통째로 버리던 파서가
@@ -381,8 +393,15 @@ async def generate_section_split(
     embedder: EmbeddingClient | None = None,
     plan_hint: str = "",
     prior_stack: Sequence[Message] = (),
+    repair_extra: Sequence[RetrievedChunk] = (),
+    required_outputs: Sequence[RequiredOutput] = (),
 ) -> SectionDraft | None:
     """절 1개를 파트로 분할 생성해 결합한 SectionDraft를 돌려준다. 실패 시 None(폴백 신호).
+
+    repair_extra: 결정층 교정 후보로만 쓰는 앞 절 인용 청크(candidates.generate_section_candidates
+    와 같은 계약 — 프롬프트엔 안 싣는다).
+
+    required_outputs: 배정 에이전트의 필수 산출물 — 파트 계획이 각각에 소주제를 둔다.
 
     plan_hint: 설계 브리프의 구성안(writing_plan) — 파트 소주제 계획이 이를 따른다.
 
@@ -415,6 +434,7 @@ async def generate_section_split(
             n_parts=n_parts,
             model=plan_model or model,
             plan_hint=plan_hint,
+            required_outputs=required_outputs,
         )
     logger.info(
         "split_writer.plan",
@@ -559,4 +579,5 @@ async def generate_section_split(
             pool_chunk_ids=[c.chunk_id for c in citable],
         ),
         citable,
+        repair_extra,
     )

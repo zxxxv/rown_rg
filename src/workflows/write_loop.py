@@ -24,6 +24,7 @@ from src.core.citations import numbers_in_order
 from src.core.config import settings
 from src.core.section_plan import dump_section_plan, load_section_plan
 from src.core.sentry_budget import capture_budgeted
+from src.core.source_roles import cap_prior_draft, partition_review_memos, review_memo_note
 from src.core.state import ProjectState
 from src.core.table_to_chart import convert_tables_to_charts
 from src.core.types import (
@@ -51,6 +52,7 @@ from src.services.generation.cumulative import (
 )
 from src.services.generation.cumulative import prior_stack as build_prior_stack
 from src.services.generation.narrative_chain import format_chain_injection, summarize_section
+from src.services.generation.outputs import missing_outputs, outputs_for_section, outputs_note
 from src.services.generation.split_writer import (
     _entities_introduced,
     _numbers_used,
@@ -78,6 +80,7 @@ from src.services.sections.antecedent import restore_antecedents
 from src.services.sections.cross_dedup import dedup_across_sections
 from src.services.sections.part_refs import scrub_part_artifacts
 from src.services.sections.scrub import collapse_marker_memos
+from src.services.sections.self_assessed import label_self_assessed_tables
 from src.services.sections.table_dedup import dedup_tables_across
 from src.workflows import cancel
 from src.workflows.events import emit_step
@@ -96,6 +99,8 @@ DraftStore = Callable[[ProjectState, SectionPlan, SectionDraft | None], Awaitabl
 # renumber를 거쳐 원 근거로 해소된다(인용 사슬 무결). None이면 주입은 값만 싣고
 # 인용 번호 없이 나간다(테스트·미리보기 경로).
 ChunkLoader = Callable[[list[UUID]], Awaitable[list[RetrievedChunk]]]
+# 결정층 교정 후보로 싣는 앞 절 인용 청크 상한 — 가까운 절부터(받아 쓴 수치는 대개 바로 앞 절).
+_PRIOR_POOL_CAP = 120
 
 
 def design_writing_plan(state: ProjectState, section: SectionPlan) -> str:
@@ -236,6 +241,46 @@ async def run_write_loop(
     def _prev_meta(section_id: UUID) -> dict:
         return section_meta.get(section_id) or kept_section_meta.get(section_id) or {}
 
+    async def _prior_cited_chunks(
+        section: SectionPlan, chunks: Sequence[RetrievedChunk]
+    ) -> list[RetrievedChunk]:
+        """앞 절이 인용한 청크(이 절 근거팩 밖) — 결정층 교정 후보로만 쓴다(프롬프트엔 안 싣는다).
+
+        누적 전문에서 받아 쓴 수치의 정답은 이 절 팩이 아니라 앞 절 청크에 있어, 팩만 보는
+        교정은 보류로 끝났다('정답 풀 부재' 오귀속 — 2026-09-16 알츠하이머 정독: 320유로
+        4건). 번호는 팩 뒤에 이어 붙는다 — 교정이 여기 청크를 가리키면 pool_chunk_ids를
+        같은 순서로 늘린다(번호 = 풀 위치 규약). 가까운 절 우선으로 상한을 둔다.
+        """
+        if chunk_loader is None:
+            return []
+        have = {c.chunk_id for c in chunks}
+        want: list[UUID] = []
+        for prev in plan_order:
+            if prev.section_id == section.section_id:
+                break
+            text = completed_full.get(label_by_id.get(prev.section_id, ""))
+            pool = _prev_meta(prev.section_id).get("pool_chunk_ids") or []
+            if not text or not pool:
+                continue
+            for n in numbers_in_order(text):
+                if not 1 <= n <= len(pool):
+                    continue
+                try:
+                    cid = UUID(str(pool[n - 1]))
+                except (ValueError, TypeError):
+                    continue
+                if cid not in have and cid not in want:
+                    want.append(cid)
+        want = want[-_PRIOR_POOL_CAP:]
+        if not want:
+            return []
+        try:
+            loaded = await chunk_loader(want)
+        except Exception:
+            logger.warning("write_loop.prior_pool_failed", project_id=str(pid))
+            return []
+        return [c for c in loaded if not c.is_summary]
+
     # 순차 승계(실험 S) — 전문 노출 없이 순차 + 승계 지시만(E팔 정독의 분해 실험,
     # generation/cumulative.handoff_note). 누적(E)이 켜져 있으면 그쪽 인트로가 같은
     # 지시를 이미 담고 있어 노트는 겹치지 않게 생략한다.
@@ -332,6 +377,9 @@ async def run_write_loop(
         label = _step_label(section)
         emit_step(pid, "writing", label, "started")
         ctx = build_writer_context(section, analyst_catalog, rules)
+        # 배정 에이전트의 필수 산출물 계약 — 파트 계획이 소주제를 두고, 작성 뒤 게이트가
+        # 있는지 본다(2026-09-16: 페르소나의 "TOWS 표 (필수)"를 어느 단계도 확인하지 않았다).
+        required_outputs = outputs_for_section(section, analyst_catalog)
         note = design_plan_note(state, section)
         if note:
             # 설계 검토에서 승인된 실행 계획 — 게이트가 보여준 계획대로 쓰게 하는 계약.
@@ -351,6 +399,19 @@ async def run_write_loop(
             if chain_note:
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, chain_note) if x))
         chunks = await retrieve(search_plan)
+        # 자료 역할(core/source_roles): 검토 의견서는 근거가 아니라 요구사항 — 근거팩에서
+        # 빼고 지시로만 싣는다. 이전 판 보고서는 비중을 캡한다(자기 인용 38% 실측).
+        chunks, memos = partition_review_memos(chunks)
+        chunks = cap_prior_draft(chunks)
+        if memos:
+            memo_note = review_memo_note(memos)
+            if memo_note:
+                ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, memo_note) if x))
+                section_meta_extra = {"review_memo_chunks": len(memos)}
+            else:
+                section_meta_extra = {}
+        else:
+            section_meta_extra = {}
         if section.builds_on:
             # 사실 대장 주입 — 앞 배치가 적립한 확정값을 구조화된 형태로 싣는다.
             # 서술 요약으로 잇는 실험은 무근거 +39% 순손해였다(services/ledger 참조).
@@ -397,6 +458,8 @@ async def run_write_loop(
             # 프롬프트에 실린 인용 가능 청크를 그 순서 그대로 남긴다(작성기의 [n] 번호 = 여기 i+1).
             # 인용된 것만 남기면 "봤는데 안 쓴 근거"와 "안 보고 쓴 주장"을 구분할 수 없다.
             "pool_chunk_ids": [str(c.chunk_id) for c in chunks if not c.is_summary],
+            # 검토 의견서를 지시로 실었으면 그 흔적 — 근거팩엔 없으니 여기서만 보인다.
+            **section_meta_extra,
         }
         ctx = scaled
 
@@ -624,6 +687,9 @@ async def run_write_loop(
                 ctx = replace(ctx, guidance="\n\n".join(x for x in (ctx.guidance, note) if x))
                 section_meta[section.section_id]["handoff_note"] = len(prior_titles)
 
+        # 앞 절 인용 청크 — 결정층 교정 후보(누적 전문이 켜져 앞 절 본문이 흘러들 때만).
+        repair_extra = await _prior_cited_chunks(section, chunks) if cumulative_on else []
+
         async def _generate(base_temperature: float = 0.7) -> list[SectionDraft]:
             # volume_target이 단일 호출 출력 한계(4~8천자 실측)를 넘으면 분할 생성.
             # 분할 실패(계획·배정 무너짐, 풀 빈약)는 비치명 — 단일 호출로 폴백한다.
@@ -645,6 +711,8 @@ async def run_write_loop(
                     # 근거 미리보기만 보고 따로 정해 검토 화면과 결과가 어긋난다.
                     plan_hint=design_writing_plan(state, section),
                     prior_stack=prior_msgs,
+                    repair_extra=repair_extra,
+                    required_outputs=required_outputs,
                 )
                 if split_draft is not None:
                     return [split_draft]
@@ -663,10 +731,21 @@ async def run_write_loop(
                 user_id=state.user_id,
                 project_id=state.project_id,
                 prior_stack=prior_msgs,
+                repair_extra=repair_extra,
             )
             return [d.model_copy(update={"split_fallback": fell_back}) for d in drafts]
 
         drafts = await _generate()
+        if repair_extra:
+            extra_ids = {c.chunk_id for c in repair_extra}
+            if any(cid in extra_ids for d in drafts for cid in d.cited_chunk_ids):
+                # 교정이 앞 절 청크를 가리켰다 — 번호 = 풀 위치 규약이라 풀을 같은 순서로
+                # 늘린다(마커 상속·소거 후 재규약·인용 해석 게이트가 전부 이 목록으로 읽는다).
+                chunks = [*chunks, *repair_extra]
+                section_meta[section.section_id]["pool_chunk_ids"] = [
+                    str(c.chunk_id) for c in chunks if not c.is_summary
+                ]
+                section_meta[section.section_id]["pool_extended"] = len(repair_extra)
 
         # 생성 직후 결정적 정규화 사슬(v5c-2 정독 결함 계급 소거):
         # 제목 재출력 걷어내기(19/20절 실측) → 하위 헤딩 결번·고아 자동 수리(본문 참조
@@ -674,6 +753,13 @@ async def run_write_loop(
         def _normalize(text: str) -> str:
             text = strip_title_reprint(text, section.title)
             text = fix_heading_numbers(text, section.chapter_number, section.section_number)
+            # 작성기가 매긴 점수·등급 표에 '(자체 평가)' 표기 — 출처 자료의 값처럼 읽히지
+            # 않게(2026-09-16 알츠하이머 4.3 RPN 매트릭스). 출처 마커가 붙은 표는 건드리지 않는다.
+            text, n_self = label_self_assessed_tables(text)
+            if n_self:
+                section_meta[section.section_id]["self_assessed_labeled"] = (
+                    section_meta[section.section_id].get("self_assessed_labeled", 0) + n_self
+                )
             # 파트 번호 잔재(`###` 헤딩·유령 소절 참조) 세정 — E4 정독 3.3절 8회 회귀.
             text, n_parts = scrub_part_artifacts(text)
             if n_parts:
@@ -762,6 +848,45 @@ async def run_write_loop(
                 )
                 if better:
                     cset = kp_set
+        if cset.survivors and required_outputs and settings.write_outputs_retry:
+            # 필수 산출물 게이트(결정적, 1회) — 페르소나가 요구한 표·구조도·소결이 본문에
+            # 없으면 그 이름을 지시로 얹어 다시 쓴다. 덜 빠진 쪽만 채택하고, 그래도 남으면
+            # 절 meta에 남겨 화면이 알린다(2026-09-16 SWOT 절: TOWS·이슈 트리·소결 전부 누락).
+            missed_out = missing_outputs(cset.survivors[0].draft.content, required_outputs)
+            if missed_out:
+                emit_step(pid, "writing", f"{label} (필수 산출물 보강)", "started")
+                ctx = replace(
+                    ctx,
+                    guidance="\n\n".join(x for x in (ctx.guidance, outputs_note(missed_out)) if x),
+                )
+                out_drafts = [
+                    d.model_copy(update={"content": _normalize(d.content)})
+                    for d in await _generate(base_temperature=RETRY_TEMPERATURE)
+                ]
+                out_set = gate_candidates(
+                    section.section_id, out_drafts, chunks, min_chars=min_chars, max_chars=max_chars
+                )
+                better = bool(out_set.survivors) and len(
+                    missing_outputs(out_set.survivors[0].draft.content, required_outputs)
+                ) < len(missed_out)
+                emit_step(
+                    pid,
+                    "writing",
+                    f"{label} (필수 산출물 보강)",
+                    "completed" if better else "failed",
+                )
+                if better:
+                    cset = out_set
+                still = missing_outputs(cset.survivors[0].draft.content, required_outputs)
+                section_meta[section.section_id]["outputs_retried"] = [o.name for o in missed_out]
+                if still:
+                    section_meta[section.section_id]["outputs_missing"] = [o.name for o in still]
+                    logger.warning(
+                        "write_loop.outputs_missing",
+                        project_id=str(pid),
+                        section=f"{section.chapter_number}.{section.section_number}",
+                        missing=[o.name for o in still],
+                    )
         if not cset.survivors:
             # 재시도까지 전멸 — 침묵하면 빈 절이 '완성' 뒤에 숨는다(2026-08-13 실사고:
             # 6.1 빈 절·7.1 토막이 completed로 마감). 실패 사실·사유를 절 meta에 남겨
