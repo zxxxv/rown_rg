@@ -11,7 +11,10 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # 버전 고정 - ubuntu-latest가 새 Ubuntu로 넘어간 뒤 아래 apt 설치가 exit 100으로
+    # 실패했다(2026-11-27, 9/16까지는 같은 단계 통과). 시스템 라이브러리 이름이
+    # 배포판마다 바뀌므로 CI 머신은 검증된 24.04에 묶어 둔다.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: read
