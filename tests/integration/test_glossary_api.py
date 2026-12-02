@@ -164,3 +164,75 @@ async def test_viewer_cannot_confirm_or_delete(
         f"/api/v1/glossary/{made.json()['id']}", headers=_auth(worker_token)
     )
     assert deleted.status_code == 204
+
+
+async def test_other_worker_cannot_touch_someone_elses_project_terms(
+    test_client: AsyncClient,
+    test_session: AsyncSession,
+    worker_user: User,
+    worker_token: str,
+    admin_token: str,
+) -> None:
+    """프로젝트 층 용어는 그 프로젝트의 소유자·관리자만 - 남의 작성 프롬프트에 주입되는 값이다."""
+    from tests.conftest import _login, _make_user
+
+    project = await _seed_project_with_conflict(test_session, worker_user)
+    other = await _make_user(test_session, "worker2@test.com", "worker", "Worker Two")
+    other_token = await _login(test_client, other.email)
+    body = {"project_id": str(project.id), "abbr": "RE100", "ko": "가짜 표기", "source": "manual"}
+
+    denied = await test_client.post("/api/v1/glossary", json=body, headers=_auth(other_token))
+    assert denied.status_code == 403, denied.text
+    listed = await test_client.get(
+        f"/api/v1/glossary?project_id={project.id}", headers=_auth(other_token)
+    )
+    assert listed.status_code == 403
+
+    made = await test_client.post("/api/v1/glossary", json=body, headers=_auth(worker_token))
+    assert made.status_code == 200, made.text
+    del_denied = await test_client.delete(
+        f"/api/v1/glossary/{made.json()['id']}", headers=_auth(other_token)
+    )
+    assert del_denied.status_code == 403
+    # 관리자는 남의 프로젝트도 관리한다(프로젝트 권한 규칙과 같다)
+    deleted = await test_client.delete(
+        f"/api/v1/glossary/{made.json()['id']}", headers=_auth(admin_token)
+    )
+    assert deleted.status_code == 204
+
+
+async def test_org_term_changes_need_creator_or_admin(
+    test_client: AsyncClient,
+    test_session: AsyncSession,
+    worker_token: str,
+    admin_token: str,
+) -> None:
+    """회사 공유 용어는 확정한 본인이나 관리자만 고치고 지운다."""
+    from tests.conftest import _login, _make_user
+
+    other = await _make_user(test_session, "worker3@test.com", "worker", "Worker Three")
+    other_token = await _login(test_client, other.email)
+    made = await test_client.post(
+        "/api/v1/glossary",
+        json={"en": "Siemens Energy", "ko": "지멘스에너지", "source": "manual"},
+        headers=_auth(worker_token),
+    )
+    term_id = made.json()["id"]
+
+    overwrite = await test_client.post(
+        "/api/v1/glossary",
+        json={"en": "Siemens Energy", "ko": "엉뚱한 표기", "source": "manual"},
+        headers=_auth(other_token),
+    )
+    assert overwrite.status_code == 403, overwrite.text
+    del_denied = await test_client.delete(f"/api/v1/glossary/{term_id}", headers=_auth(other_token))
+    assert del_denied.status_code == 403
+    # 다른 작성자도 **새** 회사 공유 용어는 확정할 수 있다
+    fresh = await test_client.post(
+        "/api/v1/glossary",
+        json={"en": "Vestas", "ko": "베스타스", "source": "manual"},
+        headers=_auth(other_token),
+    )
+    assert fresh.status_code == 200
+    deleted = await test_client.delete(f"/api/v1/glossary/{term_id}", headers=_auth(admin_token))
+    assert deleted.status_code == 204
