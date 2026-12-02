@@ -21,12 +21,6 @@ const ProjectCreateBodySchema = z.object({
   depth_mode: DepthModeSchema,
 });
 
-// 데모에서도 '다시 만들기'가 도는 모습이 보여야 한다 - 늘 running:false면
-// 스피너·경과 시간·완료 토스트를 눌러서 확인할 길이 없다(2026-08-27).
-let insightsRunningUntil = 0;
-let insightsPicked: string[] = ["sec-2-5", "sec-6-2"];
-let insightsBuiltAt = "2026-08-26T19:28:25+00:00";
-
 export const projectsHandlers = [
   // 실계약: GET /projects?limit&offset&status&q → ProjectRead[] (봉투·total 없음, 최신순 고정)
   //   status = ProjectStage 값(오값 422), q = 제목·주제 부분검색
@@ -706,86 +700,6 @@ export const projectsHandlers = [
       },
       { status: 200 },
     );
-  }),
-
-  // GET /projects/{id}/insights - 시사점 2~3쪽 요약(본문 HWPX 미포함, 별도 파일로 받음)
-  http.get(url("projects/:id/insights"), () => {
-    return HttpResponse.json(
-      {
-        data: {
-          content: [
-            "## 핵심 요약",
-            "",
-            "□ EU CBAM 전환기간이 2026년 종료되면서 국내 수출기업의 실질 부담이 시작된다",
-            "  ㅇ 철강·알루미늄·시멘트 3개 품목이 대EU 수출액의 12.4%를 차지",
-            "  ㅇ 전환기간 중 보고 의무만 졌던 기업들이 2026년부터 인증서 구매 의무를 진다",
-            "",
-            "□ 국내 배출권 가격과 EU ETS 가격 격차가 비용으로 전가된다",
-            "  ㅇ 국내 K-ETS 평균 8,700원 대 EU ETS 약 91유로 - 격차만큼 CBAM 인증서를 사야 한다",
-            "",
-            "## 주요 시사점",
-            "",
-            "□ 배출량 산정 체계가 준비된 기업과 아닌 기업의 격차가 벌어진다",
-            "  ㅇ 실측 기반 산정으로 전환한 기업은 기본값 적용 대비 부담이 30% 이상 낮아진다",
-            "",
-            "□ 중소 협력사의 데이터 부재가 대기업 부담으로 되돌아온다",
-            "  ㅇ 공급망 배출량을 못 대면 EU 기본값이 적용되어 원청이 비용을 떠안는다",
-            "",
-            "## 제언",
-            "",
-            "□ (산업부, 2026년 상반기) 중소 협력사 배출량 산정 지원 사업을 신설한다",
-            "  ㅇ 대상은 CBAM 6개 품목 공급망 내 종업원 300인 미만 사업장",
-            "",
-            "□ (기업, 즉시) 실측 기반 배출량 산정 체계로 전환한다",
-          ].join("\n"),
-          source_sections: ["2.5 환경분석 종합 및 시사점", "6.2 핵심 시사점 및 제언"],
-          model: "claude-sonnet-4-6",
-          built_at: insightsBuiltAt,
-          running: Date.now() < insightsRunningUntil,
-          // 근거 절은 사람이 고른다(2026-08-27) - 화면이 체크 상태를 되살릴 정본은 id다.
-          selected_section_ids: insightsPicked,
-          selectable: [
-            { section_id: "sec-1-1", label: "1.1 사업 배경", chars: 8291 },
-            { section_id: "sec-1-5", label: "1.5 시사점", chars: 10518 },
-            { section_id: "sec-2-3", label: "2.3 국내 기업 대응수준 진단", chars: 10016 },
-            { section_id: "sec-2-5", label: "2.5 환경분석 종합 및 시사점", chars: 11384 },
-            { section_id: "sec-6-2", label: "6.2 핵심 시사점 및 제언", chars: 9755 },
-          ],
-        },
-      },
-      { status: 200 },
-    );
-  }),
-
-  // GET /projects/{id}/insights/export - 시사점 요약만 담은 한글 파일(더미 blob)
-  http.get(url("projects/:id/insights/export"), ({ params }) => {
-    const project = DEMO_PROJECTS.find((p) => p.id === String(params.id));
-    const title = project?.title ?? "보고서";
-    const blob = new Blob([`HWPX insights demo for ${title}`], {
-      type: "application/octet-stream",
-    });
-    return new HttpResponse(blob, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        // 헤더 값은 ISO-8859-1만 담을 수 있다 - 한글은 전부 퍼센트 인코딩해야
-        // Headers 생성이 던지지 않는다(실백엔드도 RFC 5987로 내려보낸다).
-        "Content-Disposition": `attachment; filename*=utf-8''${encodeURIComponent(
-          `${title} 시사점 요약.hwpx`,
-        )}`,
-      },
-    });
-  }),
-
-  // POST /projects/{id}/insights - 요약 다시 만들기(데모는 즉시 수락만)
-  http.post(url("projects/:id/insights"), async ({ request }) => {
-    // 고른 절을 기억한다 - 안 그러면 '고른 절로 다시 만들기'를 눌러도 체크가 되돌아간다.
-    const body = (await request.json().catch(() => ({}))) as { section_ids?: string[] };
-    if (Array.isArray(body?.section_ids)) insightsPicked = body.section_ids;
-    // 실제로는 30초~2분 - 데모는 12초로 줄여 도는 구간을 눌러 볼 수 있게 한다.
-    insightsRunningUntil = Date.now() + 12_000;
-    insightsBuiltAt = new Date(insightsRunningUntil).toISOString();
-    return HttpResponse.json({ data: { started: true, running: true } }, { status: 202 });
   }),
 
   // GET /projects/{id}/verify-coverage - 검사 커버리지(실계약 미러)
