@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # 환경
     environment: Environment = Environment.LOCAL
     log_level: str = "DEBUG"
+    # 운영 파일 로그 폴더(컨테이너의 영속 볼륨). 테스트·CI는 쓰기 가능한 곳으로 바꾼다 -
+    # 고정 경로였을 때 CI 러너가 /app을 못 만들어 경고 한 줄이 로그 출력에 섞였다.
+    log_dir: str = "/app/logs"
 
     # 모니터링(Sentry) — DSN이 비면 src/main.py가 init을 통째로 건너뛴다.
     sentry_dsn: str = ""
