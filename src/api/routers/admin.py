@@ -11,7 +11,12 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies.db import get_async_session
-from src.api.dependencies.permissions import ADMINS, assert_can_manage_user, require_role
+from src.api.dependencies.permissions import (
+    ADMINS,
+    assert_can_manage_user,
+    assert_can_reset_credentials,
+    require_role,
+)
 from src.api.schemas.admin import (
     ActionResult,
     AdminDashboardData,
@@ -824,6 +829,7 @@ async def reset_user_password(
     - SSO 전용 사용자(password_hash NULL)에게 설정하면 비밀번호 로그인이 활성화된다.
     """
     user = await _get_managed_user(session, user_id, current_user)
+    assert_can_reset_credentials(current_user, user)
     password_handler.validate_password_policy(data.new_password)
     user.password_hash = password_handler.hash_password(data.new_password)
     lockout_handler.reset_attempts(user)

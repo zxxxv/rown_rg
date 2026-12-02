@@ -17,6 +17,7 @@ class Environment(StrEnum):
 # config.py = <root>/src/core/config.py 이므로 parents[2] = <root>.
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_JWT_SECRET = "change-me-32-chars-or-more"
+_EXAMPLE_INTERNAL_API_KEY = "change-me-32-chars-or-more"  # .env.example의 값
 
 
 class Settings(BaseSettings):
@@ -30,6 +31,9 @@ class Settings(BaseSettings):
     # 환경
     environment: Environment = Environment.LOCAL
     log_level: str = "DEBUG"
+    # 운영 파일 로그 폴더(컨테이너의 영속 볼륨). 테스트·CI는 쓰기 가능한 곳으로 바꾼다 -
+    # 고정 경로였을 때 CI 러너가 /app을 못 만들어 경고 한 줄이 로그 출력에 섞였다.
+    log_dir: str = "/app/logs"
 
     # 모니터링(Sentry) — DSN이 비면 src/main.py가 init을 통째로 건너뛴다.
     sentry_dsn: str = ""
@@ -536,6 +540,20 @@ class Settings(BaseSettings):
             raise ValueError(
                 "운영 환경(production)에서 JWT_SECRET_KEY가 기본값이거나 32자 미만입니다. "
                 "안전한 무작위 키(32자 이상)를 환경변수로 주입하세요."
+            )
+        # .env.example의 예시값을 그대로 둔 채 뜨면 누구나 내부 알림 API를 부를 수 있다.
+        if self.is_production and self.internal_api_key == _EXAMPLE_INTERNAL_API_KEY:
+            raise ValueError(
+                "운영 환경(production)에서 INTERNAL_API_KEY가 예시값 그대로입니다. "
+                "무작위 값으로 바꾸세요."
+            )
+        # 비어 있으면 JWT 키에서 파생한다 - JWT 키를 바꾸는 순간 저장된 API 키들이
+        # 전부 복호화 불가가 된다. 운영은 전용 키를 요구한다(2026-12-02 보안 점검,
+        # 운영 서버에는 이미 설정돼 있음을 확인).
+        if self.is_production and not self.secrets_encryption_key:
+            raise ValueError(
+                "운영 환경(production)에서 SECRETS_ENCRYPTION_KEY가 비어 있습니다. "
+                "Fernet.generate_key()로 만든 전용 키를 환경변수로 주입하세요."
             )
         return self
 

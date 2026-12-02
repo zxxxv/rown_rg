@@ -296,7 +296,7 @@ export default function ProjectsPage() {
               description={
                 readOnly
                   ? "지금 계정은 열람 전용입니다 - 프로젝트 생성 권한이 필요하면 관리자에게 문의하세요."
-                  : "주제어만 입력하면 회사 양식의 보고서 초안이 자동으로 생성됩니다."
+                  : "보고서 유형을 고르고 목차를 내 주제에 맞게 고치면 회사 양식의 초안을 만들어 드립니다."
               }
               action={
                 readOnly ? undefined : (

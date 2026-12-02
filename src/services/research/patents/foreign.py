@@ -42,7 +42,7 @@ from src.services.research.patents.query import DEFAULT_COUNTRIES
 
 logger = structlog.get_logger(__name__)
 
-SEARCH_URL = "http://plus.kipris.or.kr/openapi/rest/ForeignPatentAdvencedSearchService/freeSearch"
+SEARCH_URL = "https://plus.kipris.or.kr/openapi/rest/ForeignPatentAdvencedSearchService/freeSearch"
 DEFAULT_TIMEOUT_S = 30.0
 # 국가당 콜 수. 총 건수(totalSearchCount)는 1콜로 정확히 나오고, 출원인·연도는 그
 # 1콜에 딸려 온 30건 표본으로 센다 — 국가 수만큼 곱해지는 자리라 늘리면 예산이 빠르게 준다.
@@ -120,7 +120,12 @@ class ForeignPatentClient:
             resp.raise_for_status()
             root = ElementTree.fromstring(resp.content)
         except (httpx.HTTPError, ElementTree.ParseError) as exc:
-            logger.warning("patents.foreign.request_failed", error=str(exc))
+            # httpx 오류 문구에는 요청 URL 전체(= 질의에 실린 인증 키)가 들어간다 - 가려서 남긴다.
+            logger.warning(
+                "patents.foreign.request_failed",
+                error_type=type(exc).__name__,
+                error=str(exc).replace(self._key, "***") if self._key else str(exc),
+            )
             return None
         # 이 계열은 **정상일 때 resultCode가 빈 값**이다 — 값이 차 있으면 오류다
         # (예: 30 Invalid AccessKey Error). 국내와 규칙이 반대라 따로 본다.

@@ -242,16 +242,27 @@ async def me(
 @router.post("/change-password", response_model=LogoutResponse)
 async def change_password(
     data: ChangePasswordRequest,
+    response: Response,
     current_user: Annotated[User, Depends(get_current_active_user)],
-    _session: Annotated[AsyncSession, Depends(get_async_session)],
+    session: Annotated[AsyncSession, Depends(get_async_session)],
 ) -> LogoutResponse:
-    if not password_handler.verify_password(data.current_password, current_user.password_hash):
+    # SSO 전용 계정은 비밀번호가 없다 - None을 그대로 검증에 넘기면 500이 났다.
+    if not current_user.password_hash or not password_handler.verify_password(
+        data.current_password, current_user.password_hash
+    ):
         raise AuthenticationError(
             message="현재 비밀번호가 올바르지 않습니다", code="INVALID_CREDENTIALS"
         )
     password_handler.validate_password_policy(data.new_password)
     current_user.password_hash = password_handler.hash_password(data.new_password)
     current_user.password_changed_at = now()
+    # 비밀번호를 바꾸는 이유가 탈취 의심일 수 있다 - 다른 기기의 세션을 전부 끊고,
+    # 지금 이 브라우저만 새 토큰으로 이어 준다(2026-12-02 보안 점검: 종전엔 탈취된
+    # 세션이 비밀번호 변경 뒤에도 살아 있었다).
+    await refresh_token_handler.revoke_all_for_user(session, current_user.id)
+    refresh_token = await refresh_token_handler.issue(session, current_user.id)
+    access_token = jwt_handler.create_access_token(current_user.id)
+    _set_auth_cookies(response, access_token, refresh_token)
     return LogoutResponse(success=True)
 
 

@@ -337,7 +337,7 @@ export default function SourcesPage() {
             <div className="flex items-center gap-2">
               <h1 className="whitespace-nowrap text-3xl font-semibold text-fg">자료 검토</h1>
               <Badge variant="secondary" className="font-mono">
-                검토 지점 #1
+                사람 확인 2/2
               </Badge>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">

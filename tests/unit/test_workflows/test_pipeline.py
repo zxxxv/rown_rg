@@ -210,6 +210,26 @@ def fake_research(monkeypatch: pytest.MonkeyPatch) -> _FakeResearchService:
     monkeypatch.setattr("src.workflows.stages._plan_client", _StubClient(_PLAN_JSON))
     monkeypatch.setattr("src.workflows.stages._research_service_factory", lambda: service)
     monkeypatch.setattr("src.workflows.stages._web_indexer_factory", lambda: indexer)
+
+    # index 단계의 파일 자료 색인은 실제 DB를 조회한다. 단위 테스트는 DB 없이 돌아야
+    # 한다 - CI의 기본 DB는 스키마가 없어 UndefinedTableError로 죽었다(2026-11-27).
+    async def _no_file_sources(project_id: object) -> list[dict]:
+        return []
+
+    async def _no_chunked(project_id: object) -> set[UUID]:
+        return set()
+
+    async def _no_exclude(project_id: object, source_ids: list[UUID]) -> int:
+        return 0
+
+    async def _no_bump(project_id: object) -> int:
+        return 0
+
+    monkeypatch.setattr("src.workflows.stages._index_pending_file_sources", _no_file_sources)
+    monkeypatch.setattr("src.workflows.stages._chunked_source_ids", _no_chunked)
+    monkeypatch.setattr("src.services.indexing.exclusion.auto_exclude_chunkless", _no_exclude)
+    monkeypatch.setattr("src.services.retrieval.rehearsal.bump_index_version", _no_bump)
+    monkeypatch.setattr("src.services.qa.span_vectors.backfill_in_background", lambda pid: None)
     return service
 
 

@@ -2144,6 +2144,31 @@ async def delete_project(
     except OSError:
         # 파일 잠금 등으로 못 지워도 삭제 자체는 성공 처리(다음 삭제/정리 때 재시도)
         logger.warning("project.export_cleanup_failed", project_id=str(project.id))
+    _purge_project_uploads(project.id)
+
+
+def _purge_project_uploads(project_id: UUID) -> None:
+    """프로젝트 전용 업로드 폴더와 그 파일들의 해석 캐시를 지운다(실패 비치명).
+
+    종전엔 DB 행과 완성본만 지워서 업로드 원본(project_sources/<id>/)과 해석된
+    전문(cache/parsed)이 디스크에 남았다 - 지웠다고 믿은 문서가 서버에 남는 문제
+    (2026-12-02 보안 점검). 라이브러리 자료는 프로젝트 소유가 아니라 건드리지 않는다.
+    """
+    from src.clients.parser import ParseCache
+
+    upload_dir = Path(settings.library_dir) / "project_sources" / str(project_id)
+    try:
+        # 링크는 따라가지 않는다 - 링크를 재귀 삭제하면 원본이 지워진다.
+        if not upload_dir.is_dir() or upload_dir.is_symlink():
+            return
+        cache = ParseCache()
+        for item in upload_dir.iterdir():
+            if item.is_file() and not item.is_symlink():
+                cache.evict(item)  # 키가 경로+수정시각이라 파일을 지우기 전에
+                item.unlink(missing_ok=True)
+        upload_dir.rmdir()  # 비었을 때만 지워진다 - 예상 밖의 내용물은 남긴다
+    except OSError:
+        logger.warning("project.upload_cleanup_failed", project_id=str(project_id))
 
 
 MAX_SOURCE_UPLOAD_BYTES = settings.max_upload_bytes  # 단일 진실 = config(2026-09-03 통일)
