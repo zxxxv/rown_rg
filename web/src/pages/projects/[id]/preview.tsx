@@ -448,7 +448,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
           onInteractOutside={(e) => e.preventDefault()}
         >
           <SheetHeader>
-            <SheetTitle>PM 검증 경고</SheetTitle>
+            <SheetTitle>최종 점검 경고</SheetTitle>
           </SheetHeader>
           <div className="mt-4">
             <VerifyReportCard projectId={projectId} onJump={jumpToRef} />
@@ -536,8 +536,8 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
             {selectedId && sectionFindings.length > 0 ? (
               <div className="flex flex-col gap-1.5 border-b border-fg-warning/30 bg-bg-warning px-4 py-3">
                 <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
-                  <AlertTriangle className="h-3.5 w-3.5 text-fg-warning" aria-hidden />이 절의 PM
-                  경고 {sectionFindings.length}건
+                  <AlertTriangle className="h-3.5 w-3.5 text-fg-warning" aria-hidden />이 절의 최종
+                  점검 경고 {sectionFindings.length}건
                 </p>
                 <ul className="flex flex-col gap-1">
                   {sectionFindings.map((f) => (

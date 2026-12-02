@@ -111,13 +111,6 @@ function modelModeLabel(config: { model_mode: string; models?: Record<string, st
   return MODEL_MODE_LABEL[config.model_mode] ?? config.model_mode;
 }
 
-const DEPTH_LABEL: Record<string, string> = {
-  outline_only: "개요만",
-  standard: "표준",
-  full_report: "보고서 전체",
-  deep_dive: "심층 분석",
-};
-
 export default function OverviewPage() {
   const { id: projectId = "" } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -166,8 +159,12 @@ export default function OverviewPage() {
       await updateConfig.mutateAsync(values.config);
       toast.success("프로젝트 옵션이 저장됐습니다.");
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : "저장에 실패했습니다.";
-      toast.error("저장 실패", { description: msg });
+      // 사유를 제목에 둔다 - 작은 설명줄에 두면 놓친다(목차 저장이 11번 거절된 실사용 건).
+      const reason = err instanceof ApiError ? err.message?.trim() : "";
+      toast.error(reason || "저장에 실패했습니다.", {
+        description: reason ? "해당 칸을 고친 뒤 다시 저장해 주세요." : undefined,
+        duration: 10_000,
+      });
       // 폼이 알아야 '저장하지 않은 변경' 표시를 유지한다 - 삼키면 실패한 수정이
       // 저장된 것처럼 보인다.
       throw err;
@@ -379,9 +376,6 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
                 {project.config.outline
                   ? `${project.config.outline.chapters.reduce((n, c) => n + c.sections.length, 0)}절`
                   : "미구성"}
-              </Badge>
-              <Badge variant="secondary">
-                깊이 · {DEPTH_LABEL[project.config.depth_mode] ?? project.config.depth_mode}
               </Badge>
               <Badge variant="secondary">
                 {/* 역할별로 모델이 다르다 - 'Haiku'로만 적으면 사실과 다르다(본문은 GPT-5.4-mini) */}
@@ -662,7 +656,11 @@ function PrimaryAction({
         // 스냅샷을 보고 어긋나던 자리다.
         void queryClient.invalidateQueries({ queryKey: projectKeys.detail(project.id) });
         void queryClient.invalidateQueries({ queryKey: progressKeys.snapshot(project.id) });
-        toast.success(isResume ? "멈춘 지점부터 이어서 진행합니다." : "자료 조사를 시작했습니다.");
+        toast.success(
+          isResume
+            ? "멈춘 지점부터 이어서 진행합니다."
+            : "시작했습니다 - 먼저 설계를 만들어 보여 드립니다.",
+        );
       },
       onError: (err: unknown) => {
         const msg = err instanceof ApiError ? err.message : "시작에 실패했습니다.";
@@ -682,7 +680,7 @@ function PrimaryAction({
           });
           return;
         }
-        toast.error(isResume ? "이어서 진행하지 못했습니다" : "자료 조사 시작 실패", {
+        toast.error(isResume ? "이어서 진행하지 못했습니다" : "시작하지 못했습니다", {
           description: msg,
         });
       },
@@ -696,8 +694,8 @@ function PrimaryAction({
         {run.isPending
           ? "시작 중…"
           : status === "cancelled"
-            ? "자료 조사 다시 시작"
-            : "자료 조사 시작"}
+            ? "보고서 만들기 다시 시작"
+            : "보고서 만들기 시작"}
       </Button>
     );
   }

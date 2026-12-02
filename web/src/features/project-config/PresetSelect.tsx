@@ -17,8 +17,8 @@ interface PresetOption {
 
 const FREE_TOPIC_OPTION: PresetOption = {
   value: null,
-  label: "자유 주제 (프리셋 없음)",
-  description: "정해진 목차 골격 없이 주제에 맞는 일반 목차를 새로 설계합니다.",
+  label: "자유 주제 (정해진 유형 없음)",
+  description: "빈 목차에서 장과 절을 직접 만듭니다.",
 };
 
 export function PresetSelect({ onPresetChange, disabled }: PresetSelectProps) {
