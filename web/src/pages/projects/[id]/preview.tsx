@@ -90,6 +90,7 @@ import {
 import { SectionHistoryPanel } from "@/features/versions/SectionHistoryPanel";
 import { VersionDiffView } from "@/features/versions/VersionDiffView";
 import { useAuth } from "@/hooks/useAuth";
+import { setShowDiagnostics, useShowDiagnostics } from "@/lib/diagnostics";
 import { POLL_PAGE_MS } from "@/lib/intervals";
 import { cn } from "@/lib/utils";
 
@@ -155,7 +156,10 @@ function processingCount(p: ProcessingInfo): number {
  * 순차·누적 작성으로 바뀐 뒤 절이 앞 절을 얼마나 보고 썼는지가 검토의 전제가 됐다
  * (창 예산에 걸려 요지만 받은 절은 앞 절 수치를 새로 지어낼 위험이 크다). */
 function ProcessingBadges({ processing }: { processing: ProcessingInfo }) {
+  // 작성 과정의 내부 기록이다 - 점검 정보를 켠 사람에게만 보인다(lib/diagnostics).
+  const show = useShowDiagnostics();
   const count = processingCount(processing);
+  if (!show) return null;
   return (
     <>
       {processing.cumulative ? (
@@ -189,7 +193,9 @@ function ProcessingBadges({ processing }: { processing: ProcessingInfo }) {
  * 결정층은 본문을 말없이 바꾼다. 바뀐 것이 안 보이면 결정층이 조용히 틀려도
  * 사람이 못 잡는다(조용한 삭제 금지). 그래서 지운 실물을 그대로 늘어놓는다. */
 function ProcessingNotes({ processing }: { processing: ProcessingInfo }) {
+  const show = useShowDiagnostics();
   const count = processingCount(processing);
+  if (!show) return null;
   if (count === 0 && !processing.cumulative) return null;
   const counts: string[] = [];
   if (processing.conjunctions_tidied > 0)
@@ -1135,6 +1141,8 @@ function SectionView({
 }) {
   const data = contentQuery.data;
   const error = contentQuery.error;
+  // 점검 정보(자동 정리 내역·검사 제외 수 등)는 켠 사람에게만 - 기본은 본문 위주로 보인다.
+  const showDiag = useShowDiagnostics();
 
   // 본문 마커에 근거 원문을 붙이려면 절과 함께 받아야 한다(패널과 같은 캐시를 쓴다).
   const evidenceQuery = useSectionEvidence(projectId, sectionId, EVIDENCE_UI_ENABLED);
@@ -1624,21 +1632,33 @@ function SectionView({
             </Badge>
           ) : null}
           <ProcessingBadges processing={data.processing} />
-          {data.qa_status === "passed" ? (
-            <Badge variant="default" className="bg-bg-success text-fg-success">
-              QA 통과
-            </Badge>
-          ) : data.qa_status === "failed" ? (
+          {data.qa_status === "failed" ? (
             // 소프트 경고(분량·수치 근거 등)는 차단이 아니라 참고 - '실패'는 과한 라벨이라
-            // 오해를 부른다(2026-08-09 지적). 경고로 표기하고 상세는 PM 배너가 보여준다.
+            // 오해를 부른다(2026-08-09 지적). 경고로 표기하고 상세는 점검 배너가 보여준다.
             <Badge variant="outline" className="border-fg-warning/40 bg-bg-warning text-fg">
-              QA 경고
+              자동 점검 경고
             </Badge>
-          ) : (
-            <Badge variant="secondary">QA 대기</Badge>
-          )}
+          ) : showDiag ? (
+            // 통과·대기는 사용자가 할 일이 없는 상태다 - 점검 정보를 켰을 때만 보인다.
+            data.qa_status === "passed" ? (
+              <Badge variant="default" className="bg-bg-success text-fg-success">
+                자동 점검 통과
+              </Badge>
+            ) : (
+              <Badge variant="secondary">자동 점검 대기</Badge>
+            )
+          ) : null}
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-pressed={showDiag}
+            onClick={() => setShowDiagnostics(!showDiag)}
+            title="작성 과정의 내부 기록(자동 정리 내역, 검사 제외 수 등)을 함께 봅니다. 품질을 점검할 때만 켜세요"
+          >
+            점검 정보 {showDiag ? "켬" : "끔"}
+          </Button>
           {/* 이 절의 이력 - 되돌리기는 읽기 전용에서도 '보는 것'까지는 된다.
               버전 기록 카드로 가서 비교를 열고 이 절을 찾아 내려가던 길을 없앤다. */}
           <Button
@@ -1774,7 +1794,7 @@ function SectionView({
 
       {qaWarnings.length > 0 ? (
         <div className="flex flex-col gap-1.5 border-b border-fg-warning/30 bg-bg-warning px-6 py-3">
-          <p className="text-xs font-medium text-fg">정적검사 경고 {qaWarnings.length}건</p>
+          <p className="text-xs font-medium text-fg">자동 점검 경고 {qaWarnings.length}건</p>
           <ul className="flex flex-col gap-1">
             {/* 정적검사는 check당 결과 1건 - check 이름이 곧 고유 키다 */}
             {qaWarnings.map((w) => (
@@ -1940,13 +1960,13 @@ function SectionView({
                     // 없지"에 답할 자리가 사라진다. 이 기능이 풀려던 문제가 정확히 그것이다.
                     <span>대조 대상으로 잡힌 문장이 없습니다</span>
                   )}
-                  {uncoveredCount > 0 ? (
+                  {showDiag && uncoveredCount > 0 ? (
                     <>
                       <span aria-hidden>·</span>
                       <span>검사 제외 {uncoveredCount}</span>
                     </>
                   ) : null}
-                  {notCandidate > 0 ? (
+                  {showDiag && notCandidate > 0 ? (
                     <>
                       <span aria-hidden>·</span>
                       <span className="text-fg-tertiary">대상 아님 {notCandidate}</span>

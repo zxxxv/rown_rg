@@ -63,6 +63,7 @@ import { SourceUsageCard } from "@/features/stats/SourceUsageCard";
 import { ReopenDialog } from "@/features/versions/ReopenDialog";
 import { useAuth } from "@/hooks/useAuth";
 import { formatKstMinute } from "@/lib/datetime";
+import { useShowDiagnostics } from "@/lib/diagnostics";
 import { POLL_PAGE_MS } from "@/lib/intervals";
 import { ReportWorkspace } from "@/pages/projects/[id]/preview";
 
@@ -274,6 +275,8 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
   // 죽은 런(백엔드 태스크 소실) - 스피너 대신 중단 안내·재개 CTA로 바꾼다.
   const stalled = useConfirmedStalled(usageQuery.data);
   const tokensUsed = usageQuery.data?.tokens_used ?? 0;
+  // 토큰 수는 점검용 숫자다 - 비용과 분량은 항상 보이고 토큰은 점검 정보를 켰을 때만.
+  const showDiag = useShowDiagnostics();
   const costUsed = usageQuery.data?.cost_usd ?? 0;
   const deleteProject = useDeleteProject();
   const finalize = useFinalizeProject(project.id);
@@ -334,12 +337,14 @@ function OverviewBody({ project, isUpdating, onSaveConfig }: OverviewBodyProps) 
             {/* 사용량·옵션은 '읽고 마는' 메타라 우측 기둥을 차지할 이유가 없다 -
                 헤더에 가로 타일로 붙여 본문 작업공간에 폭을 내준다(2026-08-09). */}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1">
-              <span className="text-xs text-fg-tertiary">
-                사용 토큰{" "}
-                <b className="font-mono text-sm font-medium text-fg">
-                  {tokensUsed.toLocaleString()}
-                </b>
-              </span>
+              {showDiag ? (
+                <span className="text-xs text-fg-tertiary">
+                  사용 토큰{" "}
+                  <b className="font-mono text-sm font-medium text-fg">
+                    {tokensUsed.toLocaleString()}
+                  </b>
+                </span>
+              ) : null}
               <span className="text-xs text-fg-tertiary">
                 비용 <b className="font-mono text-sm font-medium text-fg">${costUsed.toFixed(2)}</b>
               </span>

@@ -20,6 +20,7 @@ import {
 } from "@/api/verify";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useShowDiagnostics } from "@/lib/diagnostics";
 import { cn } from "@/lib/utils";
 
 // PM 검증 경고 리포트 - 정적 게이트가 못 잡는 문서 횡단 문제(절 간 수치 충돌,
@@ -39,17 +40,25 @@ const ACTIVE_AXES =
 
 function CoverageLine({ projectId }: { projectId: string }) {
   const query = useVerifyCoverage(projectId);
+  const showDiag = useShowDiagnostics();
   if (query.isLoading || query.isError || !query.data) return null;
   const c = query.data;
   const pct = c.claim_coverage === null ? null : Math.round(c.claim_coverage * 100);
   return (
     <div className="flex flex-col gap-0.5 text-xs text-fg-tertiary">
-      <p>
-        검사 범위 - 문장 {c.n_claims.toLocaleString()}/{c.n_candidates.toLocaleString()}
-        {pct === null ? "" : ` (${pct}%)`} · {ACTIVE_AXES}
-        {c.pm_verify_enabled ? " · 챕터 횡단(LLM)" : ""}
-      </p>
-      <p>못 보는 것 - {UNCOVERED_AXES}. 경고 없음이 무결을 뜻하지 않습니다</p>
+      {/* 이 한 줄은 항상 보인다 - 경고 0건이 '깨끗함'으로 읽히면 안 된다(2026-08-14).
+          검사 축의 세부 목록은 점검 정보를 켠 사람에게만 보인다. */}
+      <p>자동 점검이 모든 오류를 잡지는 못합니다 - 경고가 없어도 수치와 출처는 한 번 훑어보세요</p>
+      {showDiag ? (
+        <>
+          <p>
+            검사 범위 - 문장 {c.n_claims.toLocaleString()}/{c.n_candidates.toLocaleString()}
+            {pct === null ? "" : ` (${pct}%)`} · {ACTIVE_AXES}
+            {c.pm_verify_enabled ? " · 챕터 횡단(LLM)" : ""}
+          </p>
+          <p>못 보는 것 - {UNCOVERED_AXES}</p>
+        </>
+      ) : null}
       {c.missed_numeric > 0 ? (
         <p className="text-fg-danger">
           검사망 밖 수치 문장 {c.missed_numeric}건 - 문장 분해 회귀 의심(관리자 확인 필요)
@@ -197,7 +206,7 @@ export function VerifyReportCard({
           {criticalCount > 0 ? (
             // 총 건수만으론 심각한 게 섞였는지 알 수 없다 - critical은 별도 배지로 분리
             <Badge variant="destructive" className="shrink-0">
-              critical {criticalCount}
+              심각 {criticalCount}
             </Badge>
           ) : null}
           {done.length > 0 ? (
