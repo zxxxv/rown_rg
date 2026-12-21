@@ -54,6 +54,10 @@ jobs:
       # 운영 이미지(python:3.12-slim)와 같은 판으로 고정 - 미지정이면 uv가 러너에 깔린
       # 판을 집는데, 그게 바뀌면 onnxruntime 휠이 없는 판(3.15 등)으로 설치가 깨진다.
       UV_PYTHON: "3.12"
+      # 운영 이미지(Dockerfile)와 같게 lxml·xmlsec를 아래 apt 라이브러리로 직접 빌드한다.
+      # 휠끼리 품은 libxml2 판이 달라 실행 때 충돌하는 것을 막는다. Windows 개발 PC는
+      # 컴파일러가 없어 휠을 써야 하므로 pyproject.toml이 아닌 여기서만 켠다.
+      UV_NO_BINARY_PACKAGE: "lxml xmlsec"
 
     steps:
       - uses: actions/checkout@v4

@@ -17,6 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 의존성만 먼저 설치 (캐시 활용). pyproject가 README.md를 참조하고 uv가 프로젝트를 빌드하려
 # 하므로, 이 단계에선 --no-install-project 로 의존성만 받는다(README·src는 아직 없음).
 COPY pyproject.toml uv.lock ./
+# lxml·xmlsec는 휠을 쓰지 않고 위 apt의 libxml2로 직접 빌드한다. 두 휠이 각자 품은 libxml2
+# 판이 다르면 실행 때 "lxml & xmlsec libxml2 library version mismatch"가 난다.
+# pyproject.toml에 두면 컴파일러가 없는 Windows 개발 PC의 uv sync가 깨져서 여기와 CI로 옮겼다.
+ENV UV_NO_BINARY_PACKAGE="lxml xmlsec"
 RUN uv sync --frozen --no-dev --no-install-project
 
 # 모델 가중치 굽기 (임베딩 + 리랭커, ~1.1GB) — 코드보다 먼저 복사해
