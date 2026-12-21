@@ -48,6 +48,33 @@ class _StubClient:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_db_or_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """이 파일은 DB와 실LLM 없이 돈다. 남은 접속 시도는 즉시 실패시킨다.
+
+    write·assemble 단계의 보조 조회(용어집, 채택 자료, 소유자 이름, 판 스냅숏 등)는
+    open_session()으로 실제 DB에 붙으려 했다. 실패해도 건너뛰는 경로라 결과는 같지만,
+    DB가 없는 PC에서는 접속 시도마다 수 초를 기다려 한 테스트가 1분을 넘겼고(8회),
+    DB가 있으면 개발 DB를 조용히 건드렸다. 접속을 즉시 거절해 "DB 꺼짐"과 같게 만든다.
+    목차 의존 관계 추출(plan.dependencies)도 실제 LLM 클라이언트를 만들던 것을 막는다.
+    """
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    async def _refuse() -> None:
+        raise ConnectionRefusedError("단위 테스트는 DB에 접속하지 않는다")
+
+    engine = create_async_engine(
+        "postgresql+asyncpg://unit@127.0.0.1:1/none", async_creator=_refuse
+    )
+    monkeypatch.setattr("src.db.session.async_session_maker", async_sessionmaker(engine))
+
+    class _NoLLM:
+        async def complete(self, request: CompletionRequest) -> CompletionResponse:
+            raise LLMAPIError("단위 테스트는 실제 LLM을 부르지 않는다")
+
+    monkeypatch.setattr("src.services.generation.dependency_graph.get_llm_client", lambda: _NoLLM())
+
+
+@pytest.fixture(autouse=True)
 def fake_export(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Path]:
     """assemble의 HWPX 렌더를 tmp로 돌려 실파일이 exports/에 안 쌓이게. 호출 기록 반환."""
     exported: list[Path] = []

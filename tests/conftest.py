@@ -32,6 +32,48 @@ _STALE_PREFIX = "rown_test_"
 
 
 @pytest.fixture(autouse=True)
+def _plain_log_tracebacks() -> None:
+    """테스트의 로그 예외는 평문 traceback으로 찍는다.
+
+    테스트에서는 앱 시작(lifespan)의 configure_logging이 돌지 않아 structlog 기본 설정이
+    쓰인다. 기본값은 rich traceback에 지역 변수까지 색칠해 그리는데, 실패를 건너뛰는
+    경로가 경고를 남길 때마다 수 초씩 걸렸다(파이프라인 단위 테스트 하나에 10초 이상).
+    기본 처리기 순서는 그대로 두고 예외 표시만 바꾼다. 로그 규약 테스트처럼 직접
+    설정하는 테스트는 그 설정이 이긴다(설정돼 있으면 건드리지 않는다).
+    """
+    import structlog
+
+    if structlog.is_configured():
+        return
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.StackInfoRenderer(),
+            structlog.dev.set_exc_info,
+            structlog.processors.TimeStamper(fmt="%Y-%m-%d %H:%M:%S", utc=False),
+            structlog.dev.ConsoleRenderer(exception_formatter=structlog.dev.plain_traceback),
+        ]
+    )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _fast_password_hashing() -> Iterator[None]:
+    """테스트에서는 bcrypt 강도를 최저(4)로 낮춘다.
+
+    운영 기본(12)은 한 번에 0.2~0.3초라, 사용자를 만들고 로그인하는 테스트마다 수백 ms씩
+    쌓였다. 검증(checkpw)은 해시에 적힌 강도를 따르므로 함께 빨라진다.
+    """
+    import bcrypt
+
+    real_gensalt = bcrypt.gensalt
+    mp = pytest.MonkeyPatch()
+    mp.setattr(bcrypt, "gensalt", lambda rounds=4, prefix=b"2b": real_gensalt(4, prefix))
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
 def _reset_login_rate_limiter() -> None:
     """각 테스트 전에 로그인 실패 rate limiter의 인메모리 상태를 비운다(테스트 격리).
 
@@ -118,16 +160,33 @@ async def _ensure_test_database() -> AsyncIterator[None]:
     await admin_engine.dispose()
 
 
+_EXISTING_TABLES_SQL = text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+
+
+async def _existing_model_tables(conn) -> list[str]:
+    existing = {row[0] for row in (await conn.execute(_EXISTING_TABLES_SQL)).all()}
+    return [t.name for t in Base.metadata.sorted_tables if t.name in existing]
+
+
 @pytest_asyncio.fixture(scope="function")
 async def test_db_engine(_ensure_test_database: None) -> AsyncIterator[AsyncEngine]:
-    """Function-scoped test engine with fresh schema each test."""
+    """테스트마다 빈 표를 준다. 스키마는 처음 한 번만 만들고, 끝나면 행만 비운다.
+
+    예전엔 테스트마다 create_all/drop_all로 표 수십 개와 pgroonga·벡터 색인을 새로
+    만들고 지웠다. CI에서 integration 테스트 시간의 대부분이 이 준비 비용이었다.
+    빠진 표가 있으면(표를 DROP하는 테스트가 있다) 그 표만 다시 만든다.
+    """
     test_url = _swap_db_name(settings.database_url, TEST_DB_NAME)
     engine = create_async_engine(test_url)
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        if len(await _existing_model_tables(conn)) < len(Base.metadata.sorted_tables):
+            await conn.run_sync(Base.metadata.create_all)  # 없는 표만 만든다
     yield engine
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+        tables = await _existing_model_tables(conn)
+        if tables:
+            names = ", ".join(f'"{t}"' for t in tables)
+            await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
     await engine.dispose()
 
 
