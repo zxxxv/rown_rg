@@ -8,13 +8,18 @@ from src.core.logging import configure_logging
 
 
 @pytest.fixture
-def production_logging(monkeypatch, capsys):
+def production_logging(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("src.core.config.settings.environment", "production")
+    # 파일 로그는 임시 폴더로 - 고정 경로(/app/logs)는 CI에서 못 만들어 경고가 섞인다.
+    monkeypatch.setattr("src.core.config.settings.log_dir", str(tmp_path / "logs"))
     configure_logging()
     yield capsys
     structlog.reset_defaults()
     structlog.contextvars.clear_contextvars()
-    logging.getLogger().handlers.clear()
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        h.close()  # 파일 핸들러를 닫아야 임시 폴더가 지워진다(Windows)
+    root.handlers.clear()
 
 
 class TestLoggingConvention:

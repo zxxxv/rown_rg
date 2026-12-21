@@ -73,7 +73,7 @@ def configure_logging() -> None:
     # 로그가 소실돼 과거 이벤트(예: docling 파싱) 조회가 불가능했다. stdout 핸들러는 그대로
     # 두어 `docker compose logs`도 계속 동작한다. 파일 로깅 실패는 비치명(경고만).
     if settings.is_production:
-        log_dir = "/app/logs"
+        log_dir = settings.log_dir
         try:
             os.makedirs(log_dir, exist_ok=True)
             file_handler = RotatingFileHandler(
