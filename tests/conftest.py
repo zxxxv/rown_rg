@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from pathlib import Path
@@ -182,12 +183,44 @@ async def test_db_engine(_ensure_test_database: None) -> AsyncIterator[AsyncEngi
         if len(await _existing_model_tables(conn)) < len(Base.metadata.sorted_tables):
             await conn.run_sync(Base.metadata.create_all)  # 없는 표만 만든다
     yield engine
-    async with engine.begin() as conn:
-        tables = await _existing_model_tables(conn)
-        if tables:
-            names = ", ".join(f'"{t}"' for t in tables)
-            await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
     await engine.dispose()
+    await _empty_tables(test_url)
+
+
+_OTHER_BACKENDS_SQL = text(
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+)
+
+
+async def _empty_tables(test_url: str) -> None:
+    """테스트가 끝난 DB의 행을 비운다.
+
+    앱이 create_task로 띄운 백그라운드 작업(판 스냅숏, 사용량 기록 등)이 테스트 뒤에도
+    연결을 쥐고 쓰기를 하면, TRUNCATE와 서로 잠금을 기다리다 교착이 났다(CI 실측). 그
+    작업들은 끝난 테스트의 것이므로 이 DB의 다른 연결을 먼저 끊는다. 끊긴 직후 잠금이
+    풀리기 전의 경합에 대비해 교착이면 몇 번 다시 시도한다.
+    """
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.pool import NullPool
+
+    engine = create_async_engine(test_url, poolclass=NullPool)
+    try:
+        for attempt in range(5):
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(_OTHER_BACKENDS_SQL)
+                    tables = await _existing_model_tables(conn)
+                    if tables:
+                        names = ", ".join(f'"{t}"' for t in tables)
+                        await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
+                return
+            except DBAPIError as exc:
+                if "deadlock" not in str(exc) or attempt == 4:
+                    raise
+                await asyncio.sleep(0.1 * (attempt + 1))
+    finally:
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
