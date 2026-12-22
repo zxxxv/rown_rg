@@ -28,7 +28,9 @@ cp .env.example .env
 # .env 안의 ANTHROPIC_API_KEY, JWT_SECRET_KEY 등을 채워 넣기
 
 # 4. PostgreSQL 시작 (pgvector + pgroonga)
-docker compose up -d
+# 서비스 이름(postgres)을 꼭 붙인다. 빼면 앱 이미지까지 빌드하는데, 앱 이미지는
+# git에 없는 models/(임베딩·리랭커 가중치)를 요구해서 빌드가 실패한다.
+docker compose up -d postgres
 
 # 5. DB 마이그레이션
 uv run alembic upgrade head
@@ -49,7 +51,7 @@ PowerShell 기준, 터미널 2개로 백엔드와 프론트를 띄운다.
 
 ```powershell
 # 터미널 1 — DB + 백엔드 (디렉터리: rown_rg)
-docker compose up -d                   # PostgreSQL (이미 떠 있으면 생략)
+docker compose up -d postgres          # PostgreSQL (이미 떠 있으면 생략)
 uv run alembic upgrade head            # 마이그레이션 변경분 있을 때만
 uv run uvicorn src.main:app --reload   # → http://localhost:8000  (Swagger: /docs)
 
@@ -165,7 +167,7 @@ uv run pre-commit run --all-files
 
 ## 테스트
 
-PostgreSQL 컨테이너(`docker compose up -d`)가 떠 있어야 하고 테스트가 `rown_test` DB를 알아서 만들고 지움
+PostgreSQL 컨테이너(`docker compose up -d postgres`)가 떠 있어야 하고 테스트가 `rown_test` DB를 알아서 만들고 지움
 
 ```bash
 # 전체

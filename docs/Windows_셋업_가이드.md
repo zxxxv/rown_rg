@@ -65,7 +65,8 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
 code .env
 
 # 5. PostgreSQL 컨테이너 시작 (Docker Desktop이 켜져 있어야 함)
-docker compose up -d
+#    서비스 이름(postgres)을 꼭 붙인다. 빼면 앱 이미지까지 빌드하다가 models/가 없어 실패한다.
+docker compose up -d postgres
 
 # 6. DB 마이그레이션
 uv run alembic upgrade head
@@ -182,6 +183,14 @@ uv run python scripts/create_initial_admin.py
 - **원인**: 첫 실행 시 `Dockerfile.postgres` 빌드 진행 중 (10-20분 가능)
 - **해결**: 한 번 빌드되면 캐시되므로 다음부터는 즉시 시작. 진행 중인지 확인하려면 `docker compose logs -f postgres`
 
+### `uv sync`에서 `Failed to build lxml==5.4.0`
+- **원인**: 예전 `pyproject.toml`이 lxml·xmlsec를 소스로 빌드하게 강제했는데, Windows에는 C 컴파일러가 없다
+- **해결**: 최신 main을 받는다 (강제는 Linux의 Dockerfile·CI에서만 켠다). 받을 수 없으면 임시로 `uv sync --no-config`
+
+### `docker compose up` 중 `COPY models/ models/`에서 실패
+- **원인**: 서비스 이름 없이 `docker compose up -d`를 하면 앱 이미지까지 빌드한다. 앱 이미지는 git에 없는 `models/`(임베딩·리랭커 가중치, 약 1.1GB)를 요구한다
+- **해결**: 개발 PC에서는 DB만 띄운다: `docker compose up -d postgres`. 백엔드는 `uv run uvicorn`으로 직접 실행한다
+
 ### `uv run pytest` 실행 시 `rown_test` DB 생성 실패
 - **원인**: 테스트가 admin 권한으로 `CREATE DATABASE` 실행하는데 권한 부족
 - **해결**: `.env`의 `DATABASE_URL`이 우리 docker postgres(`postgres://dev:dev@localhost:5432/rown`)를 가리키고 있는지 확인. dev 유저는 docker-compose에서 superuser로 설정됨.
@@ -243,7 +252,7 @@ git config --global core.eol lf
 uv sync
 cp .env.example .env
 # .env 편집 (code .env 권장)
-docker compose up -d
+docker compose up -d postgres
 uv run alembic upgrade head
 uv run python scripts/create_initial_admin.py
 uv run uvicorn src.main:app --reload
