@@ -74,8 +74,8 @@ dev = [
     "pre-commit>=4.0",
 ]
 
-[tool.uv]
-no-binary-package = ["lxml", "xmlsec"]
+# lxml·xmlsec 소스 빌드 강제(no-binary)는 여기 두지 않는다. Windows 개발 PC에 컴파일러가 없어
+# uv sync가 깨진다. Linux(Dockerfile, CI)에서만 UV_NO_BINARY_PACKAGE 환경변수로 켠다.
 
 [tool.ruff]
 line-length = 100
