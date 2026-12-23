@@ -5,7 +5,10 @@ export type UserRoleType = z.infer<typeof UserRoleSchema>;
 
 export const UserSchema = z.object({
   id: z.string(),
-  email: z.string().email(),
+  // 형식 검사는 하지 않는다 - 서버가 출력에서 이메일 검증을 일부러 건너뛴다(옛 주소
+  // 호환, src/api/schemas/user.py). 여기서만 엄격하면 그 사용자는 /auth/me 해석이
+  // 실패해 화면에 아예 못 들어온다.
+  email: z.string(),
   // 이메일 대신 로그인에 쓸 수 있는 아이디(없는 계정도 있음)
   username: z.string().nullish(),
   name: z.string(),

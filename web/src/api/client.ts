@@ -134,10 +134,17 @@ function detailMessage(v: unknown): string | null {
   const detail = (v as { detail: unknown }).detail;
   if (typeof detail === "string" && detail.trim()) return detail;
   if (Array.isArray(detail)) {
+    // 어느 칸인지(loc의 마지막 이름)를 앞에 붙인다 - 사유만 있으면 무엇을 고칠지 모른다.
     const msgs = detail
-      .map((d) =>
-        typeof d === "object" && d && "msg" in d ? String((d as { msg: unknown }).msg) : "",
-      )
+      .map((d) => {
+        if (typeof d !== "object" || !d || !("msg" in d)) return "";
+        const msg = String((d as { msg: unknown }).msg);
+        const loc = (d as { loc?: unknown }).loc;
+        const field = Array.isArray(loc)
+          ? loc.filter((x) => typeof x === "string" && x !== "body").pop()
+          : undefined;
+        return field ? `${String(field)}: ${msg}` : msg;
+      })
       .filter(Boolean);
     if (msgs.length > 0) return msgs.join(" · ");
   }

@@ -20,6 +20,7 @@ import {
 } from "@/api/verify";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useShowDiagnostics } from "@/lib/diagnostics";
 import { cn } from "@/lib/utils";
 
 // PM 검증 경고 리포트 - 정적 게이트가 못 잡는 문서 횡단 문제(절 간 수치 충돌,
@@ -39,17 +40,25 @@ const ACTIVE_AXES =
 
 function CoverageLine({ projectId }: { projectId: string }) {
   const query = useVerifyCoverage(projectId);
+  const showDiag = useShowDiagnostics();
   if (query.isLoading || query.isError || !query.data) return null;
   const c = query.data;
   const pct = c.claim_coverage === null ? null : Math.round(c.claim_coverage * 100);
   return (
     <div className="flex flex-col gap-0.5 text-xs text-fg-tertiary">
-      <p>
-        검사 범위 - 문장 {c.n_claims.toLocaleString()}/{c.n_candidates.toLocaleString()}
-        {pct === null ? "" : ` (${pct}%)`} · {ACTIVE_AXES}
-        {c.pm_verify_enabled ? " · 챕터 횡단(LLM)" : ""}
-      </p>
-      <p>못 보는 것 - {UNCOVERED_AXES}. 경고 없음이 무결을 뜻하지 않습니다</p>
+      {/* 이 한 줄은 항상 보인다 - 경고 0건이 '깨끗함'으로 읽히면 안 된다(2026-08-14).
+          검사 축의 세부 목록은 점검 정보를 켠 사람에게만 보인다. */}
+      <p>자동 점검이 모든 오류를 잡지는 못합니다 - 경고가 없어도 수치와 출처는 한 번 훑어보세요</p>
+      {showDiag ? (
+        <>
+          <p>
+            검사 범위 - 문장 {c.n_claims.toLocaleString()}/{c.n_candidates.toLocaleString()}
+            {pct === null ? "" : ` (${pct}%)`} · {ACTIVE_AXES}
+            {c.pm_verify_enabled ? " · 챕터 횡단(LLM)" : ""}
+          </p>
+          <p>못 보는 것 - {UNCOVERED_AXES}</p>
+        </>
+      ) : null}
       {c.missed_numeric > 0 ? (
         <p className="text-fg-danger">
           검사망 밖 수치 문장 {c.missed_numeric}건 - 문장 분해 회귀 의심(관리자 확인 필요)
@@ -147,7 +156,7 @@ export function VerifyReportCard({
       return (
         <div className="flex items-center gap-2 rounded border border-border bg-bg p-3 text-sm text-fg-secondary">
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fg-tertiary" aria-hidden />
-          PM 검증 대기 중 - 보고서 조립·검증이 끝나면 결과가 여기에 표시됩니다
+          최종 점검 대기 중 - 보고서 조립·검증이 끝나면 결과가 여기에 표시됩니다
         </div>
       );
     }
@@ -157,7 +166,7 @@ export function VerifyReportCard({
       <div className="flex flex-col gap-1.5 rounded border border-border bg-bg p-3 text-sm text-fg-secondary">
         <div className="flex flex-wrap items-center gap-2">
           <ShieldCheck className="h-4 w-4 shrink-0 text-fg-success" aria-hidden />
-          PM 검증 경고 없음 - 아래 검사 범위에서 지적할 것을 찾지 못했습니다
+          최종 점검 경고 없음 - 아래 검사 범위에서 지적할 것을 찾지 못했습니다
           {staleBadge}
           <span className="ml-auto">{rerunButton}</span>
         </div>
@@ -193,18 +202,20 @@ export function VerifyReportCard({
           ) : (
             <AlertTriangle className="h-4 w-4 shrink-0 text-fg-warning" aria-hidden />
           )}
-          <span className="font-medium text-fg">PM 검증 경고 {findings.length}건</span>
+          <span className="font-medium text-fg">최종 점검 경고 {findings.length}건</span>
           {criticalCount > 0 ? (
             // 총 건수만으론 심각한 게 섞였는지 알 수 없다 - critical은 별도 배지로 분리
             <Badge variant="destructive" className="shrink-0">
-              critical {criticalCount}
+              심각 {criticalCount}
             </Badge>
           ) : null}
           {done.length > 0 ? (
             <span className="text-xs text-fg-tertiary">처리함 {done.length}건</span>
           ) : null}
           <span className="text-xs text-fg-tertiary">
-            {onExpand ? "옆에 펼쳐 놓고 본문과 나란히 봅니다" : "펼쳐서 항목을 누르면 해당 절로 이동"}
+            {onExpand
+              ? "옆에 펼쳐 놓고 본문과 나란히 봅니다"
+              : "펼쳐서 항목을 누르면 해당 절로 이동"}
           </span>
           {onExpand ? (
             <PanelRight className="h-4 w-4 shrink-0 text-fg-tertiary" aria-hidden />
@@ -234,7 +245,7 @@ export function VerifyReportCard({
           <AlertTriangle className="h-4 w-4 shrink-0 text-fg-warning" aria-hidden />
         )}
         <span className="font-medium text-fg">
-          PM 검증 경고 {findings.length}건{criticalCount > 0 ? ` (critical ${criticalCount})` : ""}
+          최종 점검 경고 {findings.length}건{criticalCount > 0 ? ` (심각 ${criticalCount})` : ""}
         </span>
         <span className="text-xs text-fg-tertiary">납품 전 확인 권장</span>
         {staleBadge}
@@ -255,7 +266,7 @@ export function VerifyReportCard({
 
   return (
     <section
-      aria-label="PM 검증 경고 리포트"
+      aria-label="최종 점검 경고 리포트"
       className={cn(
         "flex flex-col gap-3 rounded border p-4",
         criticalCount > 0
@@ -274,7 +285,7 @@ export function VerifyReportCard({
           <AlertTriangle className="h-4 w-4 shrink-0 text-fg-warning" aria-hidden />
         )}
         <h2 className="text-sm font-semibold text-fg">
-          PM 검증 경고 {findings.length}건{criticalCount > 0 ? ` (critical ${criticalCount})` : ""}
+          최종 점검 경고 {findings.length}건{criticalCount > 0 ? ` (심각 ${criticalCount})` : ""}
         </h2>
         <span className="min-w-0 text-xs text-fg-tertiary">
           납품 전 확인 권장 - 편집기에서 수정 가능

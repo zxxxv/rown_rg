@@ -66,6 +66,10 @@ class _BlockedURLError(Exception):
     """공인 대상이 아니어서 회수를 거부한 URL (SSRF 방어)."""
 
 
+class _TooLargeError(Exception):
+    """내려받는 도중 크기 상한을 넘어 끊은 응답."""
+
+
 _ALLOWED_SCHEMES = {"http", "https"}
 
 
@@ -94,15 +98,22 @@ async def _assert_public_url(url: str) -> None:
         raise _BlockedURLError(f"dns resolution failed: {exc}") from exc
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        if not _is_public_ip(ip):
             raise _BlockedURLError(f"non-public address {ip} for host {host}")
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """공인 인터넷 주소인가 - 금지 목록이 아니라 '공인만 허용'으로 판정한다.
+
+    종전의 금지 목록(is_private 등)은 100.64.0.0/10(통신사 공유 대역, Tailscale이
+    쓰는 대역)을 놓쳤다 - GPU 박스 같은 내부 장비가 그 대역에 있을 수 있다
+    (2026-12-02 보안 점검). is_global은 그 대역과 문서용·벤치마크 대역까지 걸러 낸다.
+    IPv4를 감싼 IPv6(::ffff:10.0.0.1)는 안쪽 IPv4로 다시 본다.
+    """
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_global and not ip.is_multicast
 
 
 class PdfSourceFetcher:
@@ -147,43 +158,56 @@ class PdfSourceFetcher:
     async def _fetch_one(self, client: httpx.AsyncClient, url: str) -> str | None:
         async with self._sem:
             try:
-                response = await self._get_validated(client, url)
-                response.raise_for_status()
+                final_url, content_type, body = await self._get_validated(client, url)
             except _BlockedURLError as exc:
                 logger.warning("pdf_fetch.blocked_url", url=url, reason=str(exc))
+                return None
+            except _TooLargeError:
+                logger.warning("pdf_fetch.too_large", url=url, max_bytes=self._max_bytes)
                 return None
             except Exception as exc:
                 logger.warning("pdf_fetch.download_failed", url=url, error=str(exc))
                 return None
 
-            body = response.content
-            if len(body) > self._max_bytes:
-                logger.warning("pdf_fetch.too_large", url=url, size_bytes=len(body))
-                return None
-            if not looks_like_pdf(str(response.url), response.headers.get("content-type")):
+            if not looks_like_pdf(final_url, content_type):
                 # 확장자로는 PDF였는데 실제로는 HTML 오류 페이지인 경우 등.
                 logger.warning("pdf_fetch.not_pdf", url=url)
                 return None
 
             return await self._parse(url, body)
 
-    async def _get_validated(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
-        """리다이렉트를 직접 따라가되 매 홉의 대상을 SSRF 검증한다.
+    async def _get_validated(
+        self, client: httpx.AsyncClient, url: str
+    ) -> tuple[str, str | None, bytes]:
+        """리다이렉트를 직접 따라가되 매 홉의 대상을 SSRF 검증한다. → (최종 URL, 형식, 본문)
 
         client는 follow_redirects=False여야 한다 — httpx가 내부/메타데이터 호스트로
         몰래 점프하는 것을 막고, 각 Location을 우리가 검증한 뒤에만 따라간다.
+
+        본문은 스트림으로 받으며 상한을 넘는 순간 끊는다. 종전엔 다 받은 뒤에 크기를
+        재서, 수 GB 응답 하나가 메모리를 채울 수 있었다(2026-12-02 보안 점검).
         """
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             await _assert_public_url(current)
-            response = await client.get(current)
-            if response.is_redirect:
-                location = response.headers.get("location")
-                if not location:
-                    return response
-                current = str(response.url.join(location))
-                continue
-            return response
+            async with client.stream("GET", current) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if location:
+                        current = str(response.url.join(location))
+                        continue
+                response.raise_for_status()
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > self._max_bytes:
+                    raise _TooLargeError
+                chunks: list[bytes] = []
+                received = 0
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > self._max_bytes:
+                        raise _TooLargeError
+                    chunks.append(chunk)
+                return str(response.url), response.headers.get("content-type"), b"".join(chunks)
         raise _BlockedURLError(f"too many redirects (>{MAX_REDIRECTS})")
 
     async def _parse(self, url: str, body: bytes) -> str | None:

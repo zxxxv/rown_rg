@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies.auth import get_current_active_user
 from src.api.dependencies.db import get_async_session
-from src.api.dependencies.permissions import require_writer
+from src.api.dependencies.permissions import ADMINS, require_writer
 from src.core.config import settings
 from src.db.models.glossary_term import GlossaryTerm
 from src.db.models.user import User
@@ -41,6 +41,31 @@ from src.services.generation.term_rules import (
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/glossary", tags=["glossary"])
+
+
+async def _authorize_scope(project_id: UUID | None, session: AsyncSession, user: User) -> None:
+    """프로젝트 층이면 그 프로젝트의 소유자·관리자만. 회사 공유 층(None)은 통과.
+
+    확정된 용어는 그 프로젝트의 작성 프롬프트에 그대로 주입된다 - 소유 확인이 없으면
+    아무 작성자나 남의 보고서 문장을 바꿀 수 있다(2026-12-02 보안 점검).
+    """
+    if project_id is None:
+        return
+    # 순환 임포트 회피 - 권한 판정만 빌려 쓴다(list_candidates와 같은 관례).
+    from src.api.routers.projects import _get_authorized_project
+
+    await _get_authorized_project(project_id, session, user)
+
+
+def _assert_can_change_org_term(row: GlossaryTerm, user: User) -> None:
+    """회사 공유 용어를 고치거나 지울 자격 - 관리자이거나 그 용어를 확정한 본인."""
+    if user.role in ADMINS or row.created_by == user.id:
+        return
+    raise HTTPException(
+        status.HTTP_403_FORBIDDEN,
+        "회사 공유 용어는 확정한 사람이나 관리자만 고치거나 지울 수 있습니다",
+    )
+
 
 _SOURCES = {"document", "convention", "manual"}
 _MAX_SUGGEST_TERMS = 40
@@ -90,10 +115,11 @@ class GlossaryCandidateRead(BaseModel):
 @router.get("", response_model=list[GlossaryTermRead])
 async def list_glossary(
     session: Annotated[AsyncSession, Depends(get_async_session)],
-    _user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(get_current_active_user)],
     project_id: UUID | None = None,
 ) -> list[GlossaryTermRead]:
     """정본 목록 — 회사 공유 전체 + (project_id 주면) 그 프로젝트의 덮어쓰기."""
+    await _authorize_scope(project_id, session, current_user)
     cond: Any = GlossaryTerm.project_id.is_(None)
     if project_id is not None:
         cond = cond | (GlossaryTerm.project_id == project_id)
@@ -118,6 +144,7 @@ async def confirm_term(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "en 또는 abbr이 필요합니다")
     if data.source not in _SOURCES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"source는 {_SOURCES} 중 하나")
+    await _authorize_scope(data.project_id, session, current_user)
     key = normalize_term_key(en, abbr)
     scope_cond = (
         GlossaryTerm.project_id.is_(None)
@@ -130,6 +157,8 @@ async def confirm_term(
     if row is None:
         row = GlossaryTerm(project_id=data.project_id, term_key=key)
         session.add(row)
+    elif row.project_id is None:
+        _assert_can_change_org_term(row, current_user)
     row.en = en
     row.abbr = abbr
     row.ko = data.ko.strip()
@@ -153,12 +182,16 @@ async def confirm_term(
 async def delete_term(
     term_id: UUID,
     session: Annotated[AsyncSession, Depends(get_async_session)],
-    _user: Annotated[User, Depends(require_writer)],
+    current_user: Annotated[User, Depends(require_writer)],
 ) -> None:
     """확정 철회 — 지우면 그 키는 다시 채굴 용어표의 보수 모드(상충 경고)로 돌아간다."""
     row = await session.get(GlossaryTerm, term_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "없는 항목입니다")
+    if row.project_id is None:
+        _assert_can_change_org_term(row, current_user)
+    else:
+        await _authorize_scope(row.project_id, session, current_user)
     await session.delete(row)
 
 

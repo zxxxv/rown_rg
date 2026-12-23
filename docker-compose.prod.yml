@@ -18,7 +18,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.postgres
-    env_file: .env
+    # DB 컨테이너에는 DB가 쓰는 값 셋만 준다. 종전의 env_file: .env는 LLM 키·네이버웍스
+    # 개인키 같은 앱 비밀값 전부를 DB 컨테이너에도 넣었다(2026-12-02 보안 점검).
+    # 덤: .env의 다른 줄을 고쳐도 DB 컨테이너가 재생성되지 않는다.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
       - ./init-scripts:/docker-entrypoint-initdb.d

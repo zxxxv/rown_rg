@@ -170,7 +170,12 @@ class KiprisClient:
             resp.raise_for_status()
             root = ElementTree.fromstring(resp.content)
         except (httpx.HTTPError, ElementTree.ParseError) as exc:
-            logger.warning("patents.kipris.request_failed", error=str(exc))
+            # httpx 오류 문구에는 요청 URL 전체(= 질의에 실린 인증 키)가 들어간다 - 가려서 남긴다.
+            logger.warning(
+                "patents.kipris.request_failed",
+                error_type=type(exc).__name__,
+                error=str(exc).replace(self._key, "***") if self._key else str(exc),
+            )
             return None
         # KIPRIS는 인증 실패·한도 초과도 HTTP 200으로 돌려준다 — 헤더를 안 보면
         # 그게 '검색 결과 0건'으로 위장돼 원인을 못 찾는다.
