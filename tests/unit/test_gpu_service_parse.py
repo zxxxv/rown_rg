@@ -7,15 +7,22 @@ fail-closed, (2) Content-Length를 믿지 않고 실제 바이트로 413, (3) pl
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import logging
+import sys
+import threading
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from gpu_service.app import main as gpu_main
-from gpu_service.app.gpu_queue import GpuBusy
-from gpu_service.app.parse_service import ParseTimeout
+from gpu_service.app import parse_service as parse_module
+from gpu_service.app.gpu_queue import GpuBusy, GpuQueue
+from gpu_service.app.parse_service import ClientGone, ParseService, ParseTimeout
 
 AUTH = {"Authorization": "Bearer testtoken"}
 
@@ -144,3 +151,167 @@ class TestHealthParseSection:
     def test_health_parse_none_when_disabled(self, client, monkeypatch):
         monkeypatch.setattr(gpu_main, "parse_service", None)
         assert client.get("/health").json()["parse"] is None
+
+
+class _Held:
+    """변환 중에만 살아 있어야 하는 것(텐서를 쥔 결과 객체)의 대역."""
+
+
+class _FakeConverter:
+    """convert 한 번에 events에 "convert"를 남긴다. 이름이 bad인 파일은 실패한다."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.held: weakref.ref[_Held] | None = None
+        self.gate: threading.Event | None = None
+
+    def convert(self, path: Path):
+        self.events.append("convert")
+        held = _Held()
+        held.cycle = held  # docling 단계 스레드가 남기는 순환 - gc 없이는 안 풀린다
+        self.held = weakref.ref(held)
+        if self.gate is not None:
+            self.gate.wait(10)
+        if path.stem == "bad":
+            try:
+                raise ValueError("stage")
+            except ValueError as exc:
+                raise RuntimeError("convert failed") from exc
+        document = SimpleNamespace(
+            export_to_markdown=lambda page_break_placeholder: "# ok",
+            pages={1: object()},
+            pictures=[],
+            held=held,
+        )
+        return SimpleNamespace(document=document)
+
+
+async def _connected() -> bool:
+    return False
+
+
+async def _gone() -> bool:
+    return True
+
+
+class TestReleaseGpuMemory:
+    @pytest.fixture
+    def events(self) -> list[str]:
+        return []
+
+    @pytest.fixture
+    def converter(self, events) -> _FakeConverter:
+        return _FakeConverter(events)
+
+    @pytest.fixture
+    def make_service(self, monkeypatch, events, converter):
+        monkeypatch.setattr(parse_module, "_POLL_INTERVAL_S", 0.01)
+
+        def empty_cache() -> None:
+            # 결과를 아직 쥔 채 부르면 실제로는 돌려줄 것이 없다
+            alive = converter.held is not None and converter.held() is not None
+            events.append("release(held)" if alive else "release")
+
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=empty_cache))
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+        def make(**overrides) -> ParseService:
+            config = dataclasses.replace(gpu_main.config, **overrides)
+            service = ParseService(config, lane=GpuQueue(1, 0))
+            service._converter = converter
+            return service
+
+        return make
+
+    async def test_success_releases_before_next_parse(self, make_service, events):
+        service = make_service()
+        results = await asyncio.gather(
+            service.parse(Path("a.pdf"), "", _connected),
+            service.parse(Path("b.pdf"), "", _connected),
+        )
+        assert [r["markdown"] for r in results] == ["# ok", "# ok"]
+        assert events == ["convert", "release", "convert", "release"]
+
+    async def test_failure_releases_before_next_parse(self, make_service, events):
+        service = make_service()
+        failed, ok = await asyncio.gather(
+            service.parse(Path("bad.pdf"), "", _connected),
+            service.parse(Path("b.pdf"), "", _connected),
+            return_exceptions=True,
+        )
+        assert isinstance(failed, RuntimeError)
+        assert str(failed) == "convert failed"
+        assert ok["markdown"] == "# ok"
+        assert events == ["convert", "release", "convert", "release"]
+
+    @pytest.mark.parametrize(
+        ("timeout_s", "is_disconnected", "expected"),
+        [(0.05, _connected, ParseTimeout), (30.0, _gone, ClientGone)],
+    )
+    async def test_abandoned_parse_releases_now_and_when_it_ends(
+        self, make_service, events, converter, timeout_s, is_disconnected, expected
+    ):
+        converter.gate = threading.Event()
+        service = make_service(parse_timeout_s=timeout_s)
+        try:
+            with pytest.raises(expected):
+                await service.parse(Path("a.pdf"), "", is_disconnected)
+            # 워커가 아직 돌고 있어 결과는 쥐고 있다 - 레인을 넘기기 전에 한 번
+            assert events == ["convert", "release(held)"]
+        finally:
+            converter.gate.set()
+        async with asyncio.timeout(5):
+            while len(events) < 3:
+                await asyncio.sleep(0.01)
+        assert events == ["convert", "release(held)", "release"]
+
+    async def test_stuck_release_does_not_hold_the_lane(self, make_service, monkeypatch, converter):
+        converter.gate = threading.Event()
+        stuck = threading.Event()
+        monkeypatch.setattr(parse_module, "_RELEASE_WAIT_S", 0.05)
+        monkeypatch.setattr(sys.modules["torch"].cuda, "empty_cache", lambda: stuck.wait(10))
+        service = make_service(parse_timeout_s=0.05)
+        try:
+            async with asyncio.timeout(5):
+                with pytest.raises(ParseTimeout):
+                    await service.parse(Path("a.pdf"), "", _connected)
+            assert service._lane.in_flight == 0
+        finally:
+            stuck.set()
+            converter.gate.set()
+
+    @pytest.mark.parametrize("name", ["a.pdf", "bad.pdf"])
+    async def test_release_error_is_only_logged(self, make_service, monkeypatch, caplog, name):
+        calls: list[int] = []
+
+        def broken() -> None:
+            calls.append(1)
+            raise RuntimeError("CUDA error")
+
+        service = make_service()
+        monkeypatch.setattr(sys.modules["torch"].cuda, "empty_cache", broken)
+        with caplog.at_level(logging.WARNING, logger="gpu_service"):
+            if name == "bad.pdf":
+                with pytest.raises(RuntimeError, match="convert failed"):
+                    await service.parse(Path(name), "", _connected)
+            else:
+                result = await service.parse(Path(name), "", _connected)
+                assert result["markdown"] == "# ok"
+        assert calls == [1]
+        assert "gpu memory release failed" in caplog.text
+
+    async def test_without_gpu_parse_still_succeeds(self, make_service, monkeypatch, events):
+        # GPU가 없으면 PyTorch의 empty_cache는 초기화 여부만 보고 그냥 돌아온다
+        calls: list[int] = []
+        service = make_service(parse_device="cpu")
+        monkeypatch.setattr(sys.modules["torch"].cuda, "empty_cache", lambda: calls.append(1))
+        result = await service.parse(Path("a.pdf"), "", _connected)
+        assert result["markdown"] == "# ok"
+        assert result["device"] == "cpu"
+        assert (events, calls) == (["convert"], [1])
+
+    async def test_without_torch_parse_still_succeeds(self, make_service, monkeypatch):
+        service = make_service()
+        monkeypatch.setitem(sys.modules, "torch", None)  # import torch가 ImportError가 된다
+        result = await service.parse(Path("a.pdf"), "", _connected)
+        assert result["markdown"] == "# ok"
