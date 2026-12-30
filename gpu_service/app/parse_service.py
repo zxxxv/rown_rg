@@ -19,11 +19,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import queue
 import threading
 import time
+import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,8 @@ logger = logging.getLogger("gpu_service")
 # 데몬 스레드 결과 큐 폴링 간격. 앱 pdf.py의 값과 같은 근거 - 짧을수록 데드라인
 # 반응이 빠르지만 이벤트 루프를 자주 깨운다.
 _POLL_INTERVAL_S = 0.2
+# 시간 초과의 원인이 멈춘 GPU라면 메모리 반납도 멈춘다. 그때 레인까지 묶이지 않게 한다.
+_RELEASE_WAIT_S = 5.0
 
 
 class ParseTimeout(Exception):
@@ -43,6 +48,24 @@ class ParseTimeout(Exception):
 
 class ClientGone(Exception):
     """클라이언트가 응답을 기다리다 떠남 — 레인만 반납하고 조용히 정리한다."""
+
+
+def _release_gpu_memory(exc: BaseException | None = None) -> None:
+    """PyTorch가 쥔 빈 캐시를 드라이버에 돌려준다 — 같은 카드의 onnxruntime이 쓰게.
+
+    exc의 traceback은 변환 결과를 지역 변수로 붙들고, docling의 실패 항목은 예외와
+    서로를 가리킨다. 둘 다 끊어야 empty_cache가 돌려줄 것이 생긴다.
+    """
+    try:
+        while exc is not None:
+            traceback.clear_frames(exc.__traceback__)
+            exc = exc.__cause__ or exc.__context__
+        gc.collect()
+        import torch
+
+        torch.cuda.empty_cache()  # CUDA를 쓴 적이 없으면 아무 일도 하지 않는다
+    except Exception:  # noqa: BLE001 — 반납 실패가 해석 결과를 버리게 하면 안 된다
+        logger.warning("gpu memory release failed", exc_info=True)
 
 
 class ParseService:
@@ -127,7 +150,10 @@ class ParseService:
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             logger.info(
                 "parse done: pages=%s images=%d chars=%d elapsed_ms=%s",
-                page_count, image_count, len(markdown), elapsed_ms,
+                page_count,
+                image_count,
+                len(markdown),
+                elapsed_ms,
             )
             return {
                 "markdown": markdown,
@@ -154,10 +180,15 @@ class ParseService:
         q: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1)
 
         def worker() -> None:
+            item: tuple[str, object]
+            error: BaseException | None = None
             try:
-                q.put(("ok", self._convert(path, placeholder)))
+                item = ("ok", self._convert(path, placeholder))
             except BaseException as exc:  # noqa: BLE001 — 예외를 호출자 스레드로 넘긴다
-                q.put(("err", exc))
+                item, error = ("err", exc), exc
+            # put보다 먼저다 - 결과를 넘기는 순간 레인이 풀려 다음 해석이 시작될 수 있다.
+            _release_gpu_memory(error)
+            q.put(item)
 
         t = threading.Thread(target=worker, daemon=True, name="gpu-parse")
         t.start()
@@ -183,6 +214,11 @@ class ParseService:
                     raise payload
                 assert isinstance(payload, tuple)
                 return payload  # type: ignore[return-value]
+        except (ParseTimeout, ClientGone):
+            # 버려진 변환이 쓰는 몫은 그 워커가 끝날 때 돌려준다. 여기서는 빈 몫만이다.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.to_thread(_release_gpu_memory), _RELEASE_WAIT_S)
+            raise
         finally:
             if t.is_alive():
                 self._drain_abandoned(t, q, path)
