@@ -11,7 +11,6 @@ import {
 import { type ReactNode, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useDrift } from "@/api/drift";
-import { useInsights } from "@/api/insights";
 import type { ProgressSnapshot } from "@/api/progress";
 import { useProjectSections } from "@/api/sections";
 import { useProjectSources } from "@/api/sources";
@@ -59,7 +58,6 @@ export function StatePanel({
   const drift = useDrift(projectId);
   const verify = useVerifyReport(projectId);
   const versions = useReportVersions(projectId);
-  const insights = useInsights(projectId);
   const { download, pending: downloading } = useDownload();
 
   const items = sources.data?.items ?? [];
@@ -77,7 +75,6 @@ export function StatePanel({
   const nVersions = versions.data?.length ?? 0;
   // 목록은 최신순 - 마지막에 무슨 일이 있었는지가 한눈에 들어와야 한다.
   const latest = versions.data?.[0];
-  const hasInsights = Boolean(insights.data?.content);
   const [versionsOpen, setVersionsOpen] = useState(false);
 
   return (
@@ -178,7 +175,7 @@ export function StatePanel({
         badge={
           nCritical > 0 ? (
             <Badge className="border-fg-danger/30 bg-bg-danger font-normal text-fg-danger">
-              critical {nCritical}
+              심각 {nCritical}
             </Badge>
           ) : null
         }
@@ -212,7 +209,7 @@ export function StatePanel({
       <Row
         icon={<Download className="h-4 w-4" aria-hidden />}
         label="산출물"
-        detail={`HWPX${hasInsights ? " · 시사점 요약" : ""}`}
+        detail="HWPX"
         action={
           <Button
             variant="outline"

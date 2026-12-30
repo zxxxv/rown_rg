@@ -218,6 +218,22 @@ class ParseCache:
         result.cached = True
         return result
 
+    def evict(self, file_path: Path) -> bool:
+        """이 파일의 캐시본을 지운다 - 원본을 지우기 **전에** 불러야 한다.
+
+        키가 경로+수정시각이라 파일이 사라진 뒤에는 캐시를 찾을 수 없다. 프로젝트를
+        지워도 해석된 전문이 캐시에 남던 구멍을 막는다(2026-12-02 보안 점검).
+        """
+        try:
+            cache_file = self._path_for(self._key(file_path))
+        except OSError:
+            return False
+        try:
+            cache_file.unlink()
+        except OSError:
+            return False
+        return True
+
     def store(self, file_path: Path, result: ParseResult) -> None:
         try:
             key = self._key(file_path)

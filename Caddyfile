@@ -14,6 +14,29 @@ www.rowninsight.cloud {
 	root * /srv
 	encode zstd gzip
 
+	# --- 보안 헤더 (2026-12-02 보안 점검) ---
+	header {
+		# HTTPS 강제 기억(1년). 하위 도메인은 넣지 않는다 - 다른 서비스가 생길 수 있다.
+		Strict-Transport-Security "max-age=31536000"
+		# 파일 형식 추측 금지 - 업로드 파일이 선언과 다른 형식으로 실행되는 것을 막는다.
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# 다른 사이트가 이 화면을 틀 안에 넣지 못하게 한다(클릭 가로채기 방지).
+		X-Frame-Options "SAMEORIGIN"
+		# 강제 적용은 깨질 위험이 없는 항목만. 스크립트·연결 제한은 아래 Report-Only로
+		# 먼저 내보내 브라우저 콘솔에 위반이 없는지 본 뒤 강제로 올린다.
+		Content-Security-Policy "frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; object-src 'self' blob:"
+		-Server
+	}
+
+	# --- 요청 본문 크기 상한 ---
+	# 앱의 업로드 상한은 50MB(max_upload_bytes)인데 그 검사는 본문을 다 받은 뒤에 돈다.
+	# 여기서 먼저 끊지 않으면 수 GB 요청 하나가 디스크를 채운다. 파일 하나 + 양식 필드 여유.
+	request_body {
+		max_size 60MB
+	}
+
 	# --- API ---
 	@api path /api/*
 	handle @api {

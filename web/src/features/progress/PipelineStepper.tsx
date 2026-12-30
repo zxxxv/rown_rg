@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { PIPELINE_STAGES, type PipelineStageKey } from "./stages";
+import { friendlyStepLabel } from "./stepLabels";
 
 // 파이프라인 순서 - 사람 결정이 필요한 단계(자료 검토)는 도달 시 강조되고 해당
 // 작업 화면으로 가는 버튼이 붙는다. 본문 검토(QA) 게이트는 제거됨(2026-08-07) -
@@ -269,7 +270,7 @@ export function PipelineStepper({ projectId, snapshot, stalled = false }: Pipeli
                     : [snapshot.active_step as string]
                   ).map((label) => (
                     <p key={label} className="text-xs text-fg-tertiary">
-                      {label}
+                      {friendlyStepLabel(label)}
                     </p>
                   ))}
                 </div>

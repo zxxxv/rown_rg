@@ -479,9 +479,9 @@ function TopicOwnership({ brief }: { brief: DesignBriefPayload }) {
         </HelpTip>
       </div>
       <p className="text-xs text-fg-secondary">
-        절들은 <b>서로 무엇을 쓰는지 모른 채 동시에</b> 작성됩니다. 그래서 되풀이될 위험이 있는
-        소재마다 <b>정본으로 쓸 절 하나</b>를 정해 작성 지시에 실었습니다 - 담당 절은 개요·수치·
-        맥락을 여기서 완결하고, 나머지 절은 참조 한 문장으로 대체합니다.
+        절은 앞에서부터 차례로 작성되고 뒤 절은 앞 절의 내용을 이어받습니다. 그래도 같은 소재가 여러
+        절에서 되풀이될 수 있어, 소재마다 <b>정본으로 쓸 절 하나</b>를 정해 작성 지시에 실었습니다 -
+        담당 절은 개요·수치·맥락을 여기서 완결하고, 나머지 절은 참조 한 문장으로 대체합니다.
       </p>
       <p className="text-[11px] text-fg-tertiary">
         자료 단위 담당(어느 자료를 어느 절이 정본으로 쓸지)은 자료 검토가 끝난 뒤 작성 직전에 따로
@@ -1030,8 +1030,8 @@ export default function BriefPage() {
                 <div className="border-b border-border px-4 py-2">
                   <p className="text-xs font-medium text-fg">장별 실행 계획</p>
                   <p className="text-[11px] text-fg-tertiary">
-                    수집 질의(장마다 1회)는 주제란 문장이 쓰이는 유일한 자리입니다. 절의 검색:은
-                    모은 자료 안에서 근거를 찾는 실제 문자열입니다.
+                    수집 질의(장마다 1회)는 보고서 제목과 장 제목으로 웹에서 자료를 모읍니다. 절의
+                    검색:은 모은 자료 안에서 근거를 찾는 실제 문자열입니다.
                   </p>
                 </div>
                 {chapterGroups.map((group) => {

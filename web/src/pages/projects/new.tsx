@@ -56,7 +56,8 @@ export default function NewProjectPage() {
         const reason = err.message?.trim();
         if (err.status === 422) {
           toast.error(reason || "입력값을 다시 확인해 주세요.", {
-            description: reason ? "입력값을 고친 뒤 다시 시도해 주세요." : `code: ${err.code}`,
+            // 사유가 없을 때 내부 코드(code: ...)를 보여 주던 자리 - 사용자에게는 뜻이 없다.
+            description: "입력값을 고친 뒤 다시 시도해 주세요.",
             duration: 10_000,
           });
         } else if (err.status === 429) {

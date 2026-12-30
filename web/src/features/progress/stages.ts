@@ -6,9 +6,9 @@ export const PIPELINE_STAGES = [
   { key: "brief", label: "설계 검토 · 확정" },
   { key: "collect", label: "자료 수집" },
   { key: "review", label: "자료 검토 · 확정" },
-  { key: "index", label: "색인 · 리허설" },
+  { key: "index", label: "자료 정리" },
   { key: "write", label: "본문 작성" },
-  { key: "assemble", label: "조립 · PM 검증" },
+  { key: "assemble", label: "조립 · 최종 점검" },
   { key: "done", label: "완성 검토" },
 ] as const;
 

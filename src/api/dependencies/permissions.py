@@ -67,6 +67,25 @@ def assert_can_assign_role(actor: User, target_role: str) -> None:
         )
 
 
+def assert_can_reset_credentials(actor: User, target: User) -> None:
+    """남의 비밀번호를 재설정할 자격 - 일반 관리(assert_can_manage_user)보다 좁다.
+
+    재설정은 그 계정으로 로그인할 수 있게 되는 일이라 사실상 계정 인수다. 같은 등급
+    관리자끼리 허용하면 admin 한 명이 다른 admin 계정을 가져갈 수 있다(2026-12-02
+    보안 점검). 그래서 자기보다 **낮은** 역할만 허용한다. 예외 둘: 본인 계정, 그리고
+    최상위(super_admin)는 누구든 - 그 위가 없어 막으면 분실 복구 수단이 사라진다.
+    """
+    if actor.id == target.id or actor.role == Role.SUPER_ADMIN:
+        return
+    if ROLE_LEVEL.get(actor.role, -1) <= ROLE_LEVEL.get(target.role, len(ROLE_LEVEL)):
+        raise AuthorizationError(
+            message=(
+                f"'{actor.role}'은(는) '{target.role}' 사용자의 비밀번호를 재설정할 수 없습니다"
+            ),
+            code="FORBIDDEN",
+        )
+
+
 def assert_can_manage_user(actor: User, target: User) -> None:
     """
     호출자(actor)는 자기보다 높은 역할의 유저를 수정/관리할 수 없음
